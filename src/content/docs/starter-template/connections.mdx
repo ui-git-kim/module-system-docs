@@ -27,7 +27,9 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 **Shipped in v2.18.14:** phase B2, [actions](#b2-actions). A module declares what an outside tool may ask it to do; a tool runs it at `POST /api/v1/automation/actions/:id` with an access key given the action's scope, and a retried call with the same `Idempotency-Key` is answered the same instead of acting twice. The starter declares one of its own, **Send me a notification**, so keys can be tried before any module declares one. See [B2 as built](#b2-as-built).
 
-**Everything else on this page is the agreed design and is not built yet:** resources inside a service connection, triggers, Zapier, incoming webhooks and SMS. Names and types of the unbuilt parts may still change.
+**Shipped in v2.18.15:** phase B3, [triggers](#b3-triggers). A module declares which of its events a tool may subscribe to and announces them with `emitTrigger`; a tool subscribes at `POST /api/v1/automation/hooks` and each event is delivered signed (Standard Webhooks), retried for about three days, and never to a private address. The person sees each key's subscriptions and deliveries on the Devices and keys page; three admin settings sit under **Deliveries to outside tools**. The starter's own trigger is **New notification**. See [B3 as built](#b3-as-built).
+
+**Everything else on this page is the agreed design and is not built yet:** resources inside a service connection, Zapier, incoming webhooks and SMS. Names and types of the unbuilt parts may still change.
 </Aside>
 
 ## The decision this page designs to
@@ -1034,6 +1036,30 @@ model WebhookDelivery {
   @@index([status, nextAttemptAt])
 }
 ```
+
+#### B3 as built
+
+Shipped in v2.18.15, in `features/automation`.
+
+- **Declaring.** `automationRegistry.registerTrigger({ id, moduleId, scope, label, description, schema, sample })`, with an access key scope the module registers ("reviews:triggers"). Announce an event with `await emitTrigger(id, { tenantId, data })`: it never throws; a trigger nobody declared, or data that doesn't fit the schema, is logged and nothing is sent.
+- **Code in this app** hears a trigger with `automationRegistry.onTrigger(id, owner, handler)` (it returns a function that stops listening). A handler that throws is logged; the others still run.
+- **Subscribing.** `POST /api/v1/automation/hooks` with `{ triggerId, targetUrl }` and a key given the trigger's scope answers `{ id, triggerId, secret }` once (201). `DELETE /api/v1/automation/hooks/:id` with the same key unsubscribes. `GET /api/v1/automation/triggers/:id/sample` answers the person's latest real events (up to three) or the declared sample. One key holds at most 50 subscriptions.
+- **The address.** It must be `https` (`http` too while developing), hold no user name or password, and not be an internal name (`localhost`, `*.local`, `*.internal`…) or a private, loopback or link-local IP. Its host is resolved when the tool subscribes, and again as each delivery connects: when any address it resolves to is refused, nothing is sent, and the connection goes to an address that was checked. Redirects are not followed. The address and the secret are kept encrypted with the user's key, with the host beside them for the person's list.
+- **The event** is sent as `{ id, type, timestamp, data }`, `id` the same on every retry. Its headers follow the Standard Webhooks specification: `webhook-id`, `webhook-timestamp` and `webhook-signature` (`v1,` and a base64 HMAC-SHA256 over `id.timestamp.body`, keyed with the bytes after `whsec_` in the secret). `verifyWebhook` in the automation feature is the receiver's check.
+- **Delivering.** Each event writes one row per active subscription (`WebhookDelivery`, the event encrypted) and hands it to the jobs seam (`automation.deliver`: at once on the inline runner, durably with pg-boss). The rows are the queue: a row is claimed with a lease, so two server instances never send the same one, and the `automation.deliver` sweep sends whatever is due every minute. A 2xx answer is delivered. **410 Gone** ends the subscription. Anything else is retried after 5 seconds, 5 and 30 minutes, then 2, 5, 10, 14, 20 and 24 hours (give or take a tenth), then failed. After the admin's number of failed deliveries in a row, the subscription is paused and the person told, in the app; they resume it on the Devices and keys page. A revoked or expired key's subscriptions end.
+- **The person's view.** On the Devices and keys page, **See what it did** on a key opens its subscriptions (trigger, host, Active or Paused, with Resume and Remove) and its latest deliveries (trigger, time, result in words, tries). Behind it: `GET /api/v1/automation-log?keyId=`, `POST /api/v1/automation-log/subscriptions/:id/resume`, `DELETE /api/v1/automation-log/subscriptions/:id`, all with a web session.
+- **The audit trail** gets `automation.subscribed`, `automation.unsubscribed` and `automation.paused` (ids, the trigger and the host only).
+- **The starter's own trigger.** The notifications feature registers `notifications:read` ("Notifications: hear about your new notifications") and the trigger `notifications.notification.created`, **New notification**, with the notification's `id`, `title`, `body`, `category` and `createdAt`. A notification an outside tool sent is not announced, so a Zap can't loop on itself.
+
+**The admin's settings**, under **Deliveries to outside tools** on the admin Integrations page, kept in the reserved `_automation` record of `ServiceConnectionConfig`:
+
+| Setting | Starting value |
+|---|---|
+| Keep the delivery log for | 30 days |
+| Show in a key's delivery log | 50 deliveries |
+| Pause a tool's updates after | 3 failed deliveries |
+
+The tables as built add, to the design above: `targetHost` and `targetUrlCiphertext` in place of `targetUrl` (the address is a bearer address for most tools, so it is kept encrypted), and `accessKeyId` and `leaseUntil` on each delivery.
 
 ### B4. One catalogue for every tool
 
