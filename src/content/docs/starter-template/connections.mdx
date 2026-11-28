@@ -25,7 +25,9 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 **Shipped in v2.18.13:** phase B1, [access keys](#b1-access-keys). A user creates a key on the **Devices and keys** settings page so an outside tool can act for them, for only what they ticked; a route takes a key only when it asks with `requireAccessKey`. Four admin settings sit under **Access keys** on the admin Integrations page. See [B1 as built](#b1-as-built).
 
-**Everything else on this page is the agreed design and is not built yet:** resources inside a service connection, triggers and actions, Zapier, incoming webhooks and SMS. Names and types of the unbuilt parts may still change.
+**Shipped in v2.18.14:** phase B2, [actions](#b2-actions). A module declares what an outside tool may ask it to do; a tool runs it at `POST /api/v1/automation/actions/:id` with an access key given the action's scope, and a retried call with the same `Idempotency-Key` is answered the same instead of acting twice. The starter declares one of its own, **Send me a notification**, so keys can be tried before any module declares one. See [B2 as built](#b2-as-built).
+
+**Everything else on this page is the agreed design and is not built yet:** resources inside a service connection, triggers, Zapier, incoming webhooks and SMS. Names and types of the unbuilt parts may still change.
 </Aside>
 
 ## The decision this page designs to
@@ -944,6 +946,25 @@ automationRegistry.registerAction({
 ```
 
 Outside tools call `POST /api/v1/automation/actions/reviews.request.create`. The starter checks the key and its scope, validates the input against the schema, honours an `Idempotency-Key` header so a retried call does not act twice, runs the action inside the tenant of the key's user, and records it in the audit trail.
+
+#### B2 as built
+
+Shipped in v2.18.14, in `features/automation` (backend). The automation API that tools call, `GET /me` included, moved there from the access keys feature.
+
+- **Declaring.** `automationRegistry.registerAction({ id, moduleId, scope, label, description, input, sample, run })`. The `scope` is an access key scope the module registers with `accessKeyScopes.register` (B1); only a key given it may run the action. The id looks like `module.thing.what`, lower case. A malformed declaration, or a second one with the same id, is refused and logged.
+- **Running.** `run(input, ctx)` gets the checked input and `{ tenantId, userId, accessKeyId?, source }` (`source` is `access-key` or `in-app`). Scope every query with `owned(ctx.tenantId)`. To refuse with a reason, throw an `AppError` such as `BadRequestError` or `NotFoundError`: the tool sees its message and code. Any other error is logged and answered with a plain "The action failed. Try again." (`automation_action_failed`, 500), never the error's own text.
+- **The answer.** What `run` returns, as JSON (an object as it is, anything else under `result`), at most 256 KB.
+- **Refusals.** `automation_unknown_action` (404), `access_key_scope` (403, with `details.scope`), `automation_invalid_input` (400, with `details.issues`, each a `path` and a `message`).
+- **Repeat-safe calls.** With an `Idempotency-Key` header (1 to 200 characters), the first call's answer is kept for a day, encrypted with the user's key, in the new `AutomationRequest` table. A repeat with the same key gets the same answer, with `Idempotent-Replayed: true`, and nothing runs again. The same key for a different call is refused (`idempotency_key_reused`, 422); a repeat while the first still runs is told to wait (`idempotency_in_progress`, 409). A failure on the server's side gives the key back, so a retry runs the call; a call that never finished frees its key after five minutes. The `automation.prune` sweep removes records older than a day.
+- **Code in this app** runs an action with `runAction(id, input, { tenantId, userId })`: the same checks, no HTTP and no key.
+- **The audit trail** gets `automation.actionRun` for each call a tool makes (ids and the answer's status only; not for a repeat).
+- **The starter's own action.** The notifications feature registers the scope `notifications:send` ("Notifications: send you a notification", it can change data) and the action `notifications.notification.send`, **Send me a notification**: a `title` (up to 200 characters) and an optional `body` (up to 2,000) become a notification in the user's list, in the app only.
+
+```bash
+curl -X POST https://your-app.example.com/api/v1/automation/actions/notifications.notification.send \
+  -H "Authorization: Bearer ak_…" -H "Idempotency-Key: try-1" \
+  -H "Content-Type: application/json" -d '{"title":"Hello from a tool"}'
+```
 
 ### B3. Triggers
 
