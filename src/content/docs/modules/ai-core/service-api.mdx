@@ -12,8 +12,8 @@ This is the reference for `aiCoreService` — the single object AI Core register
 
 > **Consumers name jobs, never models.** No model id string appears anywhere in this surface.
 
-<Aside type="note" title="Last checked against v1.78.0">
-This page describes AI Core as checked against module v1.78.0 (September 2026). Sections marked with a later version were written for that version. The module installs into a real app, type-checks clean there, its admin page serves these records, and every method here — `run`, `embed`, `rerank`, `retrieve`, `runEval`, and the `ensure*` seed helpers — has been exercised end-to-end against live providers. Since v1.23.0 the surface has grown provider-native Tools (web search / fetch), the operation input contract and its `ai_input_type` catalogue, first-class Contexts (the `ai_context` table, in `foundation` and `background` kinds — a context is its own record binding no model, not an operation), and the module-level zero-retention override (`ai_policy`). The semantic cache and a re-embedding migration remain planned; where a method touches them it is marked inline. See the [Roadmap](/modules/ai-core/roadmap/) for status.
+<Aside type="note" title="Last checked against v1.81.23">
+This page describes AI Core as checked against module v1.81.23 (November 2026). Sections marked with a later version were written for that version. The module installs into a real app, type-checks clean there, its admin page serves these records, and every method here — `run`, `embed`, `rerank`, `retrieve`, `runEval`, and the `ensure*` seed helpers — has been exercised end-to-end against live providers. Since v1.23.0 the surface has grown provider-native Tools (web search / fetch), the operation input contract and its `ai_input_type` catalogue, first-class Contexts (the `ai_context` table, in `foundation` and `background` kinds — a context is its own record binding no model, not an operation), and the module-level zero-retention override (`ai_policy`). The semantic cache and a re-embedding migration remain planned; where a method touches them it is marked inline. See the [Roadmap](/modules/ai-core/roadmap/) for status.
 </Aside>
 
 ---
@@ -45,6 +45,10 @@ This page describes AI Core as checked against module v1.78.0 (September 2026). 
 | [`getCurrentUsage`](#getcurrentusage) | The billing callback — AI Core counts, billing asks | `Promise<CurrentUsage>` |
 | [`getOperationInfo`](#getoperationinfo) | Public metadata about a job | `Promise<OperationInfo>` |
 | [`listOperations`](#listoperations) | The jobs a module can pick from (v1.81.5) | `Promise<OperationSummary[]>` |
+| [`listCitationFormats`](#listcitationformats--formatcitations--ensurecitationformat) | The citation formats the admin has (v1.81.14) | `Promise<ai_citation_format[]>` |
+| [`formatCitations`](#listcitationformats--formatcitations--ensurecitationformat) | Write a run's citations in a format (v1.81.14) | `Promise<FormattedCitations>` |
+| [`ensureCitationFormat`](#listcitationformats--formatcitations--ensurecitationformat) | Seed a citation format if absent (**seed**, v1.81.14) | `Promise` — see below |
+| `pipeStreamToUiMessageResponse` / `streamToUiMessageResponse` | Hand a `stream()` to a chat screen: pipe it into an Express response, or make a web `Response` (v1.79.0); the barrel exports them as `pipeRunStreamToUiMessageResponse` / `runStreamToUiMessageResponse` | `void` / `Response` |
 
 `registerFlowHandler` **registers** code that runs; `ensureOperation` and `ensureSegment` **seed** records that persist. That distinction is the architecture — the mechanics of both live in [Registering & Seeding](/modules/ai-core/registering-and-seeding/), which this page links to rather than repeats. The paid methods sit behind two spending brakes (v1.61.0): an optional usage gate your app registers, and a per-user rate limit on the HTTP routes — see [Usage gate and rate limit](#usage-gate-and-rate-limit-v1610).
 
@@ -470,7 +474,7 @@ registerFlowHandler(
 type FlowHandler = (
   state: Record<string, unknown>,
   previous: unknown,
-  ctx: FlowHandlerContext, // { userId, tenantId, flowRunId, flowId } — from the session
+  ctx: FlowHandlerContext, // { userId, tenantId, flowRunId, flowId, spaceId } — from the session (spaceId: the flow's primary scope, v1.80.1)
 ) => Promise<Record<string, unknown>>;
 ```
 
@@ -670,6 +674,7 @@ What each field does: see [Registering & Seeding → `ensurePromptVariable`](/mo
 
 ```ts
 ensureContext(spec: {
+  refresh?: 'if-seeded';          // v1.81.12: keep one no admin has edited up to this spec
   id: string;                     // namespace it, e.g. 'ai-chat/reply-context'
   kind: 'foundation' | 'background';
   description?: string;
@@ -678,7 +683,7 @@ ensureContext(spec: {
 }): Promise<{ created: boolean; context: ai_context }>
 ```
 
-A context has no separate name: its id is what the admin sees. `blocks` takes the same blocks as the admin and the [config file](/modules/ai-core/json-reference/) (Text, Shared segment, Retrieval, Memory, Conversation, Supplied list, Communication style, Caller material), checked by the same rules, and a foundation holds only Text and Shared segment blocks. The spec is checked on every install, even where the context already exists, so a mistake shows up straight away. Every shared segment and marker a block names must already exist, so seed those first with [`ensureSegment`](#ensuresegment) and [`ensureMarker`](#ensuremarker). Then bind the context to an operation with `ensureOperation`'s `foundationContextId` or `backgroundContextId`.
+A context has no separate name: its id is what the admin sees. `blocks` takes the same blocks as the admin and the [config file](/modules/ai-core/json-reference/) (Text, Shared segment, Retrieval, Memory, Conversation, Supplied list, Communication style, Structure entries, Caller material), checked by the same rules, and a foundation holds only Text and Shared segment blocks. The spec is checked on every install, even where the context already exists, so a mistake shows up straight away. Every shared segment and marker a block names must already exist, so seed those first with [`ensureSegment`](#ensuresegment) and [`ensureMarker`](#ensuremarker). Then bind the context to an operation with `ensureOperation`'s `foundationContextId` or `backgroundContextId`.
 
 **Throws** `BadRequestError` when the spec breaks a rule, or names a segment or marker that doesn't exist; the message names the context and what is wrong. Nothing is written.
 
@@ -756,6 +761,8 @@ getCurrentUsage(args: { tenantId: string; since?: Date }): Promise<CurrentUsage>
 **Returns** — a [`CurrentUsage`](#currentusage): totals (`operations`, `inputTokens`, `outputTokens`) plus a per-operation breakdown in `byOperation`. Unknown token counts contribute zero to the sums but are never invented.
 
 Since v1.66.0 it also returns `cost` (US dollars, the sum of the rows that have a cost), `uncostedOperations` (calls that reached, or may have reached, a model but have no cost: no price, no usage reported, or written before v1.66.0), and `cacheReadTokens` / `cacheWriteTokens` — both overall and per operation. Refusals, and failures before a model was chosen, are left out of `uncostedOperations` because they made no provider call.
+
+**Over HTTP (for the signed-in user's own figures):** `GET /usage/current?since=<date>` answers the same `CurrentUsage` for the user who asks; `since` is optional.
 
 ```ts
 const usage = await ai?.getCurrentUsage({ tenantId, since: startOfMonth });
@@ -1348,6 +1355,10 @@ interface CurrentUsage {
 
 ---
 
+## User model choice over HTTP
+
+`GET /operations/:id/model-choices` answers `{ operationId, userModelChoice, choices: [{ id, displayName }] }`: the models the signed-in user may pick for that operation, by record id and display name. An operation that grants no choice (or has an empty allow-list) answers an empty list, not an error; an unknown operation is a 404. Pass a chosen id as `userSelectedModelRecordId` on the run.
+
 ## Admin HTTP routes
 
 The admin page's own routes (record CRUD, the usage ledger, the review queue and eval history) are not part of this service surface; they need an admin and exist for the admin page. Since v1.65.0 `GET /admin/usage` and `GET /admin/review-items` return one page, `{ items, total, page, pageSize }`, when asked with `?page` or `?pageSize`, and the same bare array as before otherwise. `GET /admin/eval-runs` and `POST /admin/review-items/resolve` are new. The parameters, sort fields and limits are in [Configuration → Admin list endpoints](/modules/ai-core/configuration/#admin-list-endpoints-v1650).
@@ -1385,6 +1396,14 @@ Since v1.70.0 (the framework editor, layout settings and evidence):
 - `POST /admin/operations/:id/preview` and the framework preview return `promptLayout` (the [layout report](#runaudit), or `null` when the framework has no layout settings) and add plain notes saying what the layout did.
 - `GET /admin/models` rows carry `instructionChannel` for language models (`system-parameter`, `developer-message`, `system-message`, `system-instruction`, `first-user-message` or `provider-default`; `null` for other kinds) — how the AI SDK sends the instructions to that model, as information only.
 - Models are bound to a framework with the existing `PUT /admin/models/:id` (`{ frameworkId }`); the editor's **Add models** and **Move to…** call it once per model. No new event: framework writes fire `ai-core.framework.updated` (`'upserted'` or `'deleted'`) and model changes `ai-core.model.updated`, as before.
+
+Since v1.81.23 (export what belongs to one app or module): `GET /admin/config/export` takes `?belongsTo=<app or module>` (lowercase letters, digits and hyphens) and returns only that app's or module's records, every segment its operations use and the approaches, disciplines and guardrails those segments use, stamped `belongsTo`. `POST /admin/config/import?mode=replace` refuses a file carrying `belongsTo` (400, `config-partial-replace`).
+
+Since v1.81.21 (each user's data): `POST /admin/maintenance/prune` returns `heldUsersKept`, the users whose rows were kept because they put a hold on their records.
+
+Since v1.81.17 (the v1.81.16 audit fixes): `POST /admin/config/import`, `POST /admin/maintenance/prune` and `PUT /admin/policy` ask for a fresh sign-in check (the starter's step-up, at the hardened and strict security levels); the admin screens show the prompt and carry on.
+
+Since v1.81.16 (rules, searches and entries from Structure): `GET /admin/structure-merge-fields?nodeType=` lists a node type's fields for the rules editor (secret fields never listed), and `POST /admin/structure-formula-check` (`{ expression }`) checks a formula with Structure's engine.
 
 Since v1.81.14 (citation formats):
 
