@@ -27,7 +27,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 **Shipped in v2.18.14:** phase B2, [actions](#b2-actions). A module declares what an outside tool may ask it to do; a tool runs it at `POST /api/v1/automation/actions/:id` with an access key given the action's scope, and a retried call with the same `Idempotency-Key` is answered the same instead of acting twice. The starter declares one of its own, **Send me a notification**, so keys can be tried before any module declares one. See [B2 as built](#b2-as-built).
 
-**Shipped in v2.18.15:** phase B3, [triggers](#b3-triggers). A module declares which of its events a tool may subscribe to and announces them with `emitTrigger`; a tool subscribes at `POST /api/v1/automation/hooks` and each event is delivered signed (Standard Webhooks), retried for about three days, and never to a private address. The person sees each key's subscriptions and deliveries on the Devices and keys page; three admin settings sit under **Deliveries to outside tools**. The starter's own trigger is **New notification**. See [B3 as built](#b3-as-built).
+**Shipped in v2.18.15:** phase B3, [triggers](#b3-triggers). A module declares which of its events a tool may watch and announces them with `emitTrigger`; a tool starts watching at `POST /api/v1/automation/hooks` and each event is delivered signed (Standard Webhooks), retried for about three days, and never to a private address. The person sees each key's watches and deliveries on the Devices and keys page; three admin settings sit under **Deliveries to outside tools**. The starter's own trigger is **New notification**. See [B3 as built](#b3-as-built).
 
 **Shipped in v2.18.16:** phase B4, [one catalogue for every tool](#b4-one-catalogue-for-every-tool): `GET /api/v1/automation/catalog` lists the actions and triggers a key may use, each with its fields (drawn from the module's own schemas) and a sample. See [B4 as built](#b4-as-built).
 
@@ -109,7 +109,7 @@ Three things need tidying so that this is true in practice and visibly so:
 | **Permission** | A named thing a service connection may do, in plain words ("See and edit your calendars"). Each maps to the service's own scopes. |
 | **Requirement** | A module's statement: "I need this service with these permissions". |
 | **Access key** | A key the app issues so an outside tool can call it (Part B). |
-| **Trigger** | An event in the app that outside tools can subscribe to. |
+| **Trigger** | An event in the app that outside tools can watch. |
 | **Action** | Something outside tools can ask the app to do. |
 
 On screen, "Connected services" is used for Part A so it cannot be confused with the sign-in methods on the Security page.
@@ -974,7 +974,7 @@ curl -X POST https://your-app.example.com/api/v1/automation/actions/notification
 
 ### B3. Triggers
 
-A module declares which of its events outside tools may subscribe to, and announces them:
+A module declares which of its events outside tools may watch, and announces them:
 
 ```typescript
 automationRegistry.registerTrigger({
@@ -989,19 +989,19 @@ automationRegistry.registerTrigger({
 await emitTrigger('reviews.review.received', { tenantId, data: { reviewId, rating, site } });
 ```
 
-**Subscribing** follows the common "REST hooks" pattern every one of these tools understands:
+**Watching** follows the common "REST hooks" pattern every one of these tools understands:
 
 | Call | Purpose |
 |---|---|
-| `POST /api/v1/automation/hooks` | Subscribe: a trigger id and an address to deliver to. Answers with the subscription id and its signing secret (shown once). |
-| `DELETE /api/v1/automation/hooks/:id` | Unsubscribe. |
+| `POST /api/v1/automation/hooks` | Start a watch: a trigger id and an address to deliver to. Answers with the watch's id and its signing secret (shown once). |
+| `DELETE /api/v1/automation/hooks/:id` | Stop the watch. |
 | `GET /api/v1/automation/triggers/:id/sample` | Recent real events, or the declared sample, so a tool can show its user what the data looks like. |
 
 **Delivering:**
 
-- `emitTrigger` writes one delivery row per subscription, with the payload encrypted under the tenant's key. **The rows are the queue**, so deliveries survive a restart on any runner; with pg-boss wired they are also handed to it at once.
-- Each delivery is **signed**, with a per-subscription secret, over the id, timestamp and body, so the receiver can check it and reject replays.
-- **Retried with back-off** over about three days, then marked failed. A subscription whose deliveries keep failing is paused and the user is told; an address that answers "410 Gone" is unsubscribed at once (the convention these tools use).
+- `emitTrigger` writes one delivery row per watch, with the payload encrypted under the tenant's key. **The rows are the queue**, so deliveries survive a restart on any runner; with pg-boss wired they are also handed to it at once.
+- Each delivery is **signed**, with a per-watch secret, over the id, timestamp and body, so the receiver can check it and reject replays.
+- **Retried with back-off** over about three days, then marked failed. A watch whose deliveries keep failing is paused and the user is told; a watch whose address answers "410 Gone" ends at once (the convention these tools use).
 - **Never sent to internal or private addresses.** The address must be `https` in production; the host is resolved and every address it resolves to is checked against the refused ranges (the starter's `isRefusedAddress`), the connection is made to the checked address, redirects are not followed, and the response is time- and size-limited.
 - **A delivery log the user can see**, on the Devices and keys page under each key: trigger, time, result, attempts. Kept for 30 days.
 
@@ -1009,7 +1009,7 @@ await emitTrigger('reviews.review.received', { tenantId, data: { reviewId, ratin
 model WebhookSubscription {
   id                  String    @id @default(cuid())
   tenantId            String
-  accessKeyId         String    // revoking the key ends its subscriptions
+  accessKeyId         String    // revoking the key ends its watches
   triggerId           String
   targetUrl           String
   secretCiphertext    String    // the signing secret, encrypted
@@ -1047,11 +1047,11 @@ Shipped in v2.18.15, in `features/automation`.
 
 - **Declaring.** `automationRegistry.registerTrigger({ id, moduleId, scope, label, description, schema, sample })`, with an access key scope the module registers ("reviews:triggers"). Announce an event with `await emitTrigger(id, { tenantId, data })`: it never throws; a trigger nobody declared, or data that doesn't fit the schema, is logged and nothing is sent.
 - **Code in this app** hears a trigger with `automationRegistry.onTrigger(id, owner, handler)` (it returns a function that stops listening). A handler that throws is logged; the others still run.
-- **Subscribing.** `POST /api/v1/automation/hooks` with `{ triggerId, targetUrl }` and a key given the trigger's scope answers `{ id, triggerId, secret }` once (201). `DELETE /api/v1/automation/hooks/:id` with the same key unsubscribes. `GET /api/v1/automation/triggers/:id/sample` answers the person's latest real events (up to three) or the declared sample. One key holds at most 50 subscriptions.
+- **Watching.** `POST /api/v1/automation/hooks` with `{ triggerId, targetUrl }` and a key given the trigger's scope answers `{ id, triggerId, secret }` once (201). `DELETE /api/v1/automation/hooks/:id` with the same key stops watching. `GET /api/v1/automation/triggers/:id/sample` answers the person's latest real events (up to three) or the declared sample. One key holds at most 50 watches.
 - **The address.** It must be `https` (`http` too while developing), hold no user name or password, and not be an internal name (`localhost`, `*.local`, `*.internal`…) or a private, loopback or link-local IP. Its host is resolved when the tool subscribes, and again as each delivery connects: when any address it resolves to is refused, nothing is sent, and the connection goes to an address that was checked. Redirects are not followed. The address and the secret are kept encrypted with the user's key, with the host beside them for the person's list.
 - **The event** is sent as `{ id, type, timestamp, data }`, `id` the same on every retry. Its headers follow the Standard Webhooks specification: `webhook-id`, `webhook-timestamp` and `webhook-signature` (`v1,` and a base64 HMAC-SHA256 over `id.timestamp.body`, keyed with the bytes after `whsec_` in the secret). `verifyWebhook` in the automation feature is the receiver's check.
-- **Delivering.** Each event writes one row per active subscription (`WebhookDelivery`, the event encrypted) and hands it to the jobs seam (`automation.deliver`: at once on the inline runner, durably with pg-boss). The rows are the queue: a row is claimed with a lease, so two server instances never send the same one, and the `automation.deliver` sweep sends whatever is due every minute. A 2xx answer is delivered. **410 Gone** ends the subscription. Anything else is retried after 5 seconds, 5 and 30 minutes, then 2, 5, 10, 14, 20 and 24 hours (give or take a tenth), then failed. After the admin's number of failed deliveries in a row, the subscription is paused and the person told, in the app; they resume it on the Devices and keys page. A revoked or expired key's subscriptions end.
-- **The person's view.** On the Devices and keys page, **See what it did** on a key opens its subscriptions (trigger, host, Active or Paused, with Resume and Remove) and its latest deliveries (trigger, time, result in words, tries). Behind it: `GET /api/v1/automation-log?keyId=`, `POST /api/v1/automation-log/subscriptions/:id/resume`, `DELETE /api/v1/automation-log/subscriptions/:id`, all with a web session.
+- **Delivering.** Each event writes one row per active watch (`WebhookDelivery`, the event encrypted) and hands it to the jobs seam (`automation.deliver`: at once on the inline runner, durably with pg-boss). The rows are the queue: a row is claimed with a lease, so two server instances never send the same one, and the `automation.deliver` sweep sends whatever is due every minute. A 2xx answer is delivered. **410 Gone** ends the watch. Anything else is retried after 5 seconds, 5 and 30 minutes, then 2, 5, 10, 14, 20 and 24 hours (give or take a tenth), then failed. After the admin's number of failed deliveries in a row, the watch is paused and the person told, in the app; they resume it on the Devices and keys page. A revoked or expired key's watches end.
+- **The person's view.** On the Devices and keys page, **See what it did** on a key opens its watches (trigger, host, Active or Paused, with Resume and Remove) and its latest deliveries (trigger, time, result in words, tries). Behind it: `GET /api/v1/automation-log?keyId=`, `POST /api/v1/automation-log/subscriptions/:id/resume`, `DELETE /api/v1/automation-log/subscriptions/:id`, all with a web session.
 - **The audit trail** gets `automation.subscribed`, `automation.unsubscribed` and `automation.paused` (ids, the trigger and the host only).
 - **The starter's own trigger.** The notifications feature registers `notifications:read` ("Notifications: hear about your new notifications") and the trigger `notifications.notification.created`, **New notification**, with the notification's `id`, `title`, `body`, `category` and `createdAt`. A notification an outside tool sent is not announced, so a Zap can't loop on itself.
 
@@ -1069,7 +1069,7 @@ The tables as built add, to the design above: `targetHost` and `targetUrlCiphert
 
 `GET /api/v1/automation/catalog` lists the triggers and actions the key may use, with labels, descriptions, input fields (from the schemas) and samples. `GET /api/v1/automation/me` confirms a key works and names the account.
 
-**The same declarations serve in-process subscribers.** `emitTrigger` also calls handlers registered with `automationRegistry.onTrigger(…)`, and `runAction(id, input, ctx)` runs an action without HTTP. That is the seam the future Automations module sits on: it is one more subscriber and one more caller, whichever engine it ends up using.
+**The same declarations serve in-process listeners.** `emitTrigger` also calls handlers registered with `automationRegistry.onTrigger(…)`, and `runAction(id, input, ctx)` runs an action without HTTP. That is the seam the future Automations module sits on: it is one more subscriber and one more caller, whichever engine it ends up using.
 
 #### B4 as built
 
@@ -1089,12 +1089,12 @@ Checked against Zapier's developer docs on 19 November 2026.
 | | The starter provides, once | Each app owner does, on Zapier's side |
 |---|---|---|
 | Keys | Access keys the user creates, and `/automation/me` for Zapier's "test this key" | Nothing |
-| Triggers | Subscribe and unsubscribe, the sample endpoint, deliveries with a unique `id` and ISO dates, several subscriptions per user, unsubscribe on "410 Gone" | Nothing |
+| Triggers | Start and stop a watch, the sample endpoint, deliveries with a unique `id` and ISO dates, several watches per user, stop watching on "410 Gone" | Nothing |
 | Actions | The action route and the catalogue, with input fields Zapier can draw | Nothing |
 | The integration itself | **A ready-made Zapier project in the repo** (Zapier's CLI format, key sign-in with an "App address" field, one "New event" trigger and one "Run action" action, both filled from the app's catalogue) | Create a free Zapier developer account; register and upload the project under **their own** name and logo; invite their users |
 | Running costs | None | None to build or share. Their users pay for their own Zapier plans |
 
-Zapier does not sign or check incoming hooks. The shipped project checks the app's signature itself, using the signing secret it received when it subscribed.
+Zapier does not sign or check incoming hooks. The shipped project checks the app's signature itself, using the signing secret it received when it started watching.
 
 **Private or publicly listed.**
 
@@ -1110,14 +1110,14 @@ Two things follow for a starter that many app owners build on:
 - **Each app owner publishes their own integration.** One shared public integration for every app built on the starter would break Zapier's rule that the publisher owns the API, and would put one party on the hook for supporting everybody's apps.
 - **An unknown.** Zapier does not allow "separate integrations for the same app brand". Its docs do not say whether sibling apps built from one template would be treated as duplicates in the public directory. Private integrations are unaffected.
 
-**With no integration at all.** A user on a paid Zapier plan can already use the generic "Webhooks by Zapier" steps with an access key: paste a Zap's address into a subscription, or call an action from a Zap. This works from the end of phase B3, before the Zapier project exists.
+**With no integration at all.** A user on a paid Zapier plan can already use the generic "Webhooks by Zapier" steps with an access key: paste a Zap's address into a watch, or call an action from a Zap. This works from the end of phase B3, before the Zapier project exists.
 
 #### B5 as built
 
 Shipped in v2.18.17, in `automation/zapier/` at the root of every app (Zapier's CLI format, plain JavaScript, one package: `zapier-platform-core` 19.3.0). It has no tool's name in the app's own code: it reads the app's catalogue.
 
 - **Sign-in:** custom authentication with two fields, **App address** and **Access key** (a password field). Zapier tests it with `GET /api/v1/automation/me` and names the connection after the person's email and the key's name. A 401 marks the connection as needing a new key.
-- **New Event** (a REST hook): the person picks an event from the catalogue's triggers. Turning the Zap on subscribes the Zap's address (`POST /api/v1/automation/hooks`) and Zapier keeps the answered id and signing secret; turning it off unsubscribes. **Each delivery's signature is checked before the Zap runs**, the timestamp within five minutes (Zapier doesn't check incoming hooks itself). A Zap gets `{ id, event_type, occurred_at, data }`; while building, it lists recent real events or the declared sample.
+- **New Event** (a REST hook): the person picks an event from the catalogue's triggers. Turning the Zap on starts a watch for the Zap's address (`POST /api/v1/automation/hooks`) and Zapier keeps the answered id and signing secret; turning it off stops watching. **Each delivery's signature is checked before the Zap runs**, the timestamp within five minutes (Zapier doesn't check incoming hooks itself). A Zap gets `{ id, event_type, occurred_at, data }`; while building, it lists recent real events or the declared sample.
 - **Run Action:** the person picks an action from the catalogue; its fields are drawn from the catalogue's `inputFields`. Values are sent with their types (numbers, booleans, JSON for a nested field), and an empty optional field is left out. The app's own refusal ("title: Required") reaches the Zap's owner as it is.
 - **Tests:** `npm test` (Node's own runner) runs Zapier's own check of the definition (what `zapier validate` runs) and each part against a stand-in of the automation API.
 - **Publishing:** the folder's `README.md` takes an app owner through it in plain steps: `zapier login`, `npm install`, `npm test`, `zapier register "Your App Name"` (commit the `.zapierapprc` it makes), `zapier push`, then a logo, a description and invitations in Zapier's developer platform. It also covers new versions (`zapier push`, `zapier promote`), a public listing's requirements, and what to do when a key or a signature is refused.
@@ -1256,7 +1256,7 @@ Part A first, then Part B. Each phase ends with something to see or test, then o
 | **A5. Recurring work** (shipped, v2.18.11) | `registerSweep`; the keep-alive refresh, with its admin setting. | Leave a test service connection unused and watch the sweep refresh it (its activity list notes "Access renewed while unused"). Microsoft's window opens 60 days after the last renewal, so a quick test needs a test account whose `refreshTokenExpiresAt` is moved closer. |
 | **B1. Devices and keys** | The key table; create / list / revoke; `requireAccessKey`; the Linked devices page becomes Devices and keys. | Create a key, call `/automation/me` with it, revoke it, call again and get refused. |
 | **B2. Actions and the catalogue** | `registerAction`, the action route, idempotency, the catalogue. | Call a sample action with a key from a command line. |
-| **B3. Triggers** | `registerTrigger`, `emitTrigger`, subscriptions, signed deliveries with retries, the private-address check, the delivery log. | Subscribe a test address, fire a sample trigger, see it arrive signed and appear in the log; point it at a private address and see it refused. |
+| **B3. Triggers** | `registerTrigger`, `emitTrigger`, watches, signed deliveries with retries, the private-address check, the delivery log. | Start a watch for a test address, fire a sample trigger, see it arrive signed and appear in the log; point it at a private address and see it refused. |
 | **B4. Zapier** | The ready-made Zapier project; the admin and user guides for it; notes for Make, n8n and Activepieces. | Build a Zap against the test app with a trigger and an action, including one that starts from Xero's "New Payment". |
 | **W1. Incoming webhooks** | The receiver registry; replay rejection in a table; queued handling; the admin status line and the "wait for a delivery" guide step. | Register a test receiver, send it a signed delivery and then the same one again, and see the second refused. |
 | **S1. SMS** | The SMS seam with Twilio; its setup guide with a test message; delivery reports and STOP replies through W1. | Send yourself a text from the guide and type the code back. |
