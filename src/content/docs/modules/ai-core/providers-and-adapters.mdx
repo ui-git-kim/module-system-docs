@@ -85,7 +85,7 @@ interface ProviderStream {
 | `RerankResult` | `ranking: RerankEntry[]` (each `{ originalIndex, score }`), optional `tokens`, `latencyMs` |
 | `MediaAttachment` | `mediaType`, `data` (base64 bytes, or an https URL **the module downloads itself** — bounded at 25MB per attachment / 50MB per request under a 20s timeout, redirects refused — and hands to the SDK as bytes, v1.52.0; since v1.61.0 at most 20 links per call sharing one 60s deadline, the resolved address checked at connect time, and size limits applied after decompression — see [Downloading attachment links](#downloading-attachment-links-v1610); only Voyage's multimodal-embed path still passes the provider an `image_url` to fetch), optional `name` |
 | `ResolvedParameters` | `maxOutputTokens?`, `temperature?`, `topP?`, `topK?`, `stopSequences?`, `seed?` — the values after explicit validation |
-| `ResolvedTool` | `id`, `name`, `kind` (`provider-native` · `function`), `providerToolId` (the provider tool key, e.g. `web_search`; `null` for a function tool), `config`, `egress` (`true` when using the tool sends content to a third party — the sensitivity gate covers it) |
+| `ResolvedTool` | `id`, `name`, `kind` (`provider-native` · `function`), `providerToolId` (the provider tool key, e.g. `web_search`; `null` for a function tool), `config`, `egress` (`true` when using the tool sends content to a third party — the sensitivity gate covers it), and (v1.81.26, a function tool) `functions`: the `ToolFunction`s the run engine set for the call |
 
 Two design commitments are baked into these shapes:
 
@@ -241,6 +241,20 @@ Three rules keep the translation honest:
 - **A tool the provider cannot host is skipped, not faked.** OpenAI hosts no URL-fetch tool, so a `web_fetch` opt-in resolved onto an OpenAI model is dropped with a log line **and** a named `ProviderWarning` (`tool "…" is not hosted by provider …`) — an answer produced without a tool the operation was configured to use is a degraded answer, so the run names the shortfall rather than leaving it in a server log the caller never sees. Anthropic is the verified path.
 - **A tool option the provider cannot apply is never dropped silently (v1.61.0).** Each option set on the tool record that the provider does not apply becomes a named `ProviderWarning` in the run's feedback, and the tool still runs without it (for example `maxUses` on OpenAI). A **domain restriction** is different: if `allowedDomains` or `blockedDomains` cannot be applied (any Google tool, say), the tool is **skipped** with a warning, because a tool never runs without the restriction it was configured with. A value with the wrong shape — a `maxUses` of 0, a domain list holding a non-string — counts as not applied. A tool the operation opted into that is now disabled or deleted is reported as `tool-unavailable:<id>` in feedback and in the admin preview.
 - **The search-and-read loop is bounded.** A tool run takes more than one step (the model searches, reads what comes back, then answers), so the SDK loop is allowed up to `TOOL_STEP_CAP` (5) steps via `stopWhen: stepCountIs(TOOL_STEP_CAP)`. This is a cost safety bound — each step is another model call — not an autonomous agent loop; the tool's own config (e.g. web search `maxUses`) is the finer, admin-set control.
+
+### Tools AI Core runs itself — the entry search (v1.81.26)
+
+A `function` tool is run by AI Core, not by the provider, so it works the same on every provider. The run engine gives it its functions for the call (`ResolvedTool.functions`: each a `ToolFunction` with a name, a description, an input shape, how many calls it allows, and a `run` that answers in text); the adapter turns each into an SDK tool whose `execute` is that `run`. A function tool with nothing to run on the call is skipped with a named warning. With function tools, the step limit rises by the calls they allow (`min(10, 5 + maxCalls)`), and the last step offers no tool (`prepareStep` → `toolChoice: 'none'`), so the model answers there.
+
+The one built in is **Search the app's entries** (`entry-search`, seeded by `seed-60`): `search_entries({ query })` and `read_entry({ entry })`.
+
+- **It searches as the call's user**, with Structure's own read gates and the call's [primary scope wall](/modules/ai-core/integration/#the-primary-scope-wall-v1801): the call's primary scope, or only the shared types when it cannot be confirmed; nothing when the wall is closed.
+- **The model sees handles** (E1, E2…), never Structure's ids, and can open only an entry a search on the call found.
+- **What it returns is material:** hidden characters taken out, label-shaped text rewritten when the call cites, and each entry's words fenced behind a tag the words cannot produce. Each entry gets one citation label for the call, after the prompt's own.
+- **Structure's error words never reach the model**; a failure is named in feedback (`entry-search-failed`, `entry-read-failed`).
+- **Settings** (`config`): `maxSearches` (1–10, default 3), `resultsPerSearch` (1–20, default 10), `maxReads` (0–10, default 3), `readChars` (200–20000, default 4000).
+- It needs Structure v1.129.10 or later (`searchEntries`; reading also needs `getEntryText`). An older Structure is named, `tool-unavailable:entry-search:structure-too-old`, and the tool is not sent. A `function` tool AI Core has no code for is named `tool-unavailable:<id>:no-handler`.
+- It sends nothing out of the app (`egress: false`), so a sensitive operation may use it.
 
 ### Call timeouts (v1.61.0)
 
