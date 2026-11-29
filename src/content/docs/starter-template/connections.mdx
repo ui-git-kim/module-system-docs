@@ -33,7 +33,9 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 **Shipped in v2.18.17:** phase B5, [the ready-made Zapier project](#b5-as-built) in `automation/zapier/`: an app owner publishes it under their own name, privately and free, in a few commands. Part B is complete.
 
-**Everything else on this page is the agreed design and is not built yet:** resources inside a service connection, incoming webhooks and SMS. Names and types of the unbuilt parts may still change.
+**Shipped in v2.18.19:** phase W1, [incoming webhooks](#incoming-webhooks-for-the-apps-own-providers): one registry for every provider that sends the app events, each delivery checked against its raw bytes, a repeat spotted from a table, the work done from a queue, and an **Incoming webhooks** card on the admin Integrations page. See [W1 as built](#w1-as-built).
+
+**Everything else on this page is the agreed design and is not built yet:** resources inside a service connection, events from connected services, and SMS. Names and types of the unbuilt parts may still change.
 </Aside>
 
 ## The decision this page designs to
@@ -722,6 +724,41 @@ Two notes:
 
 Events from connected services (above) are receivers with one extra step: finding the service connection. Moving Billing's Stripe receiver onto the registry is a change in Billing's own repo.
 
+#### W1 as built
+
+**Shipped in v2.18.19** (`backend/src/features/webhooks`, frontend `features/webhooks`).
+
+```typescript
+import { webhooksRegistry } from '../webhooks/index.js';
+
+webhooksRegistry.registerReceiver({
+  id: 'stripe', // POST /api/v1/webhooks/stripe
+  moduleId: 'billing',
+  name: 'Stripe',
+  description: 'Payments and subscription changes',
+  secret: { env: 'STRIPE_WEBHOOK_SECRET' }, // or pasted in the setup guide
+  verify: { scheme: 'timestamped-hmac', header: 'stripe-signature' },
+  eventKey: (event) => event.id, // spots a repeat
+  eventType: (event) => event.type, // for the status line and the hook
+  guide: { consoleUrl: 'https://dashboard.stripe.com/webhooks', consoleLabel: 'Developers → Webhooks' },
+  handler: async ({ event, attempt }) => {
+    // Runs once, from the queue, after Stripe has had its answer.
+  },
+});
+```
+
+- **The address** is mounted when the receiver registers, as a public route: no Origin needed, its own raw body reader (256 KiB unless the receiver asks for up to 1 MiB) and its own per-IP limiter (the global one skips it, because providers send from a few shared addresses). Register at import time, from a registration file.
+- **`verify`** is `{ scheme: 'hmac', header, prefix?, encoding?, algorithm? }` (the header is the HMAC of the body), `{ scheme: 'timestamped-hmac', header, toleranceSeconds? }` (Stripe's `t=…,v1=…`, 300 seconds unless said otherwise), or a function `({ rawBody, headers, secret, addresses }) => boolean` for a provider with a scheme of its own. `addresses` lists the receiver's full address from `PUBLIC_API_URL` first, then the one the request arrived at, for providers that sign the address (Twilio).
+- **Answers:** 200 for a delivery kept or recognised as a repeat (`answer` gives a receiver's own reply, such as Twilio's empty TwiML); 400 for an empty or unreadable body; 413 for one too large; 401 for a signature that doesn't check out; 503 while it can't be checked or kept yet (no signing secret, the database not updated, no encryption key), so the provider tries again later. A refusal never says why to the sender; the admin's status line does.
+- **Repeats:** `IncomingWebhook` has a unique `(receiverId, eventKey)`. `eventKey` returns the provider's own event id; when it returns nothing, a hash of the body is used. A repeat gets the same 200 and is neither kept nor run.
+- **The queue:** the row is the queue, claimed with a lease. The handler is tried again after 30 seconds, 2 minutes, 10 minutes, then 1, 3, 6, 12 and 24 hours, then the delivery counts as failed. It must be safe to run twice for the same delivery. A delivery whose receiver is no longer registered fails at once. The sweeps `webhooks.handle` (every minute) and `webhooks.prune` (hourly) do the rest.
+- **What a delivery held** is encrypted with the app-wide key and cleared once it is handled or has failed. The rows are the app's, not a user's, so they have no deletion or export handler: the record is removed after the admin's number of days.
+- **Signing secrets** are pasted in the receiver's setup guide (encrypted, kept in the Integrations settings store as `_webhook.<id>`, never sent back) or set in the environment variable the receiver names, which wins. Saving or removing one asks for a step-up where the app requires it.
+- **The `webhook.received` action hook** fires the first time a delivery is kept: `{ receiverId, moduleId, deliveryId, eventType }`, never what it held.
+- **The admin page:** an **Incoming webhooks** card on the admin Integrations page, with each receiver's status, its status line and its setup guide in a side sheet, and the setting for how long a delivery's record is kept (7 days, from 3 to 90). The list refreshes every 15 seconds while a receiver waits for its first delivery, so the guide's last step ticks by itself.
+- **Not built:** events from connected services (A7) reuse this with one more step, finding the service connection, and come with the first service that sends events (Xero). The Neon Auth receiver stays as it is, as the design said: it decides inside the request.
+
+
 ### Recurring work
 
 **Shipped in v2.18.11** (see [Jobs](/starter-template/jobs-feature/#recurring-work-sweeps)). Before it, the jobs seam could run something once, later, but not **every hour**, and the default runner forgets delayed work on restart. Three parts of this foundation need recurring work (the keep-alive refresh, the incoming-event sweeper, the outgoing-delivery sweeper), and the consumers need more (polling for reviews, renewing calendar watches, scheduled document pulls).
@@ -1235,7 +1272,7 @@ cog-ingest requires `google` or `microsoft` with a read-files permission and pul
 | The callback does not assume a login | It lands on the app's page, which completes with the person's own login |
 | One refresh in flight per service connection | In-process single flight plus a row lease; new tokens written with the lease release |
 | Disconnect revokes, then deletes; account deletion removes service connections and keys | Disconnect route; `credential`-phase handler at order 5 |
-| Webhooks in: raw-body signature, replay rejection, fast answer, work in a job | A7 |
+| Webhooks in: raw-body signature, replay rejection, fast answer, work in a job | [W1](#w1-as-built) (`features/webhooks`); A7 reuses it |
 | Webhooks out: signed, retried with back-off, never to private addresses | B3 |
 | Built-in services off until configured; a fresh app shows nothing broken | Catalogue filter; the existing empty state |
 
@@ -1258,7 +1295,7 @@ Part A first, then Part B. Each phase ends with something to see or test, then o
 | **B2. Actions and the catalogue** | `registerAction`, the action route, idempotency, the catalogue. | Call a sample action with a key from a command line. |
 | **B3. Triggers** | `registerTrigger`, `emitTrigger`, watches, signed deliveries with retries, the private-address check, the delivery log. | Start a watch for a test address, fire a sample trigger, see it arrive signed and appear in the log; point it at a private address and see it refused. |
 | **B4. Zapier** | The ready-made Zapier project; the admin and user guides for it; notes for Make, n8n and Activepieces. | Build a Zap against the test app with a trigger and an action, including one that starts from Xero's "New Payment". |
-| **W1. Incoming webhooks** | The receiver registry; replay rejection in a table; queued handling; the admin status line and the "wait for a delivery" guide step. | Register a test receiver, send it a signed delivery and then the same one again, and see the second refused. |
+| **W1. Incoming webhooks** (shipped, v2.18.19) | The receiver registry; replay rejection in a table; queued handling; the admin status line and the "wait for a delivery" guide step. | Register a test receiver, send it a signed delivery and then the same one again, and see the second refused. |
 | **S1. SMS** | The SMS seam with Twilio; its setup guide with a test message; delivery reports and STOP replies through W1. | Send yourself a text from the guide and type the code back. |
 | **Later, when wanted** | Xero (organisations and events); renewable calendar watches (with Tasks); Facebook (with Reviews). | |
 | **Finish** | Version bump (minor: a new subsystem and a new registry), the docs, the roadmap entries, the propagation notes. | The published pages. |
@@ -1275,6 +1312,7 @@ Part A first, then Part B. Each phase ends with something to see or test, then o
 4. **v2.18.1 needs no migration.** The update adds a commented `SECURITY_RLS` line to `backend/.env`, and on its next start the backend applies the row-level-security policy to the two service connection tables (see [what shipped](#row-level-security-what-shipped)).
 5. **v2.18.3 needs no migration either.** The update adds commented Microsoft lines to `backend/.env`. Accounts connected before it stay open to every module until the person switches one off.
 6. **v2.18.4 adds one table** (`ServiceConnectionEvent`, the activity log). The update adds it to the schema and applies its migration, the same drift-immune way as the first three. Until that has run, everything works and there is simply no log.
+7. **v2.18.19 adds one table** (`IncomingWebhook`) the same way, and a commented `PUBLIC_API_URL` line to `backend/.env`. Until the migration has run, a receiver answers 503 and the provider tries again later.
 
 ---
 
