@@ -91,7 +91,7 @@ interface SemanticSearchOptions {
   nodeTypes?: string[];        // filter by node type slugs
   status?: string[];           // default ['active']
   // Consumer contract — see "Read enforcement for retrieval consumers" below
-  scopeRootId?: string;        // confine to the space with this rootNodeId (rows with a null rootNodeId are excluded)
+  scopeRootId?: string | null; // confine to the primary scope whose entry id this is (its rootNodeId; rows with a null rootNodeId are excluded); null: outside every primary scope
   excludeNodeTypes?: string[]; // node types the end user may not read — the caller supplies them
 }
 
@@ -114,7 +114,7 @@ Method semantics:
   - **Calling it on a timer?** Pause the timer while the backend is idle, with `whenBackendActive` or `onBackendIdleChange` (starter v2.16.10, [the backend's idle mode](/starter-template/data-fetching/#the-backends-idle-mode)). The same goes for `listChunksNeedingEmbedding`. Structure runs no timers of its own.
 - **`semanticSearchNodes`** requires `userId` scoping, uses the cosine operator (`<=>`), over-fetches 2× `topK` and tunes `hnsw.ef_search` per query (shared-table recall), then converts distance to score and applies `minScore`.
 - **`findSimilarNodes`** joins target against source inside the database, so the stored vector is never round-tripped. Throws `NotFoundError` if the node doesn't exist; returns `[]` if it has no embedding yet, and `[]` outright when the **source** node's own type is listed in `excludeNodeTypes` — a read-restricted node never leaks its existence through its neighbourhood.
-- **`nodeSimilarity`** returns the cosine similarity in `[0,1]` between two owned nodes' embeddings, computed in-DB like `findSimilarNodes` (the vectors never leave the database). Returns `null` when either node is missing, not owned by `userId`, or has no embedding yet, and `1` when both ids are the same. It powers the formula field's `semanticSimilarity(a, b)` function — see [Formula fields](/modules/structure/fields/).
+- **`nodeSimilarity`** returns the cosine similarity in `[0,1]` between two entries' embeddings, computed in-DB like `findSimilarNodes` (the vectors never leave the database). Both must be readable by `userId`: their own, or entries of a global type. Returns `null` when either is missing, not readable, or has no embedding yet, and `1` when both ids are the same. It powers the formula field's `semanticSimilarity(a, b)` function — see [Formula fields](/modules/structure/fields/).
 
 ### Discovery
 
@@ -148,14 +148,14 @@ if (embeddings) {
 The retrieval methods on `structureEmbeddings` — and `structureService.expandGraph` — are **`serviceRegistry`-only (system-tier)**: they trust their caller and deliberately do *not* resolve the end user's permissions themselves. A consumer that serves results to a person (cognitive-pipeline, ai-core, any RAG arm) must therefore pass two things on **every** retrieval call:
 
 - **`excludeNodeTypes`** — the node types the end user may not read. Resolve them with `structureService.getUnreadableTypes(userId, { isAdmin, isSystem })`, which returns the slugs whose per-type `read` permission is `admin` or `system` (and `[]` for an admin or system caller). Listed types are dropped from results with a SQL `"nodeType" NOT IN (…)`.
-- **`scopeRootId`** — the root node id of the active enforced space, when the account has enforced spaces configured. Resolve it with **`structureService.getActiveScope(userId)`** → `{ mode, scopeRootId? }` (v1.36.4), which reports Structure's *own* decision so a consumer matches it exactly: `'allow'` → pass `scopeRootId`; `'none'` → don't confine; **`'deny'`** → the account enforces spaces but the user has **no active space selected**, so a user-facing read must return **nothing**. That last state is the one a retrieval arm cannot detect on its own — Structure's own reads deny there, and without matching it the arm would surface the user's content across *every* space. Rows with a `null` `rootNodeId` are excluded whenever `scopeRootId` is set. (Shared/global types are space-exempt in every mode, so a consumer confines only its non-global content.)
+- **`scopeRootId`** — the entry id of the current primary scope, when the app has an enforced primary scope. Resolve it with **`structureService.getActiveScope(userId)`** → `{ mode, scopeRootId? }` (v1.36.4), which reports Structure's *own* decision so a consumer matches it exactly: `'allow'` → pass `scopeRootId`; `'none'` → don't confine; **`'deny'`** → the app enforces a primary scope but the user has **none chosen**. In that state Structure's own lists and keyword search show only entries of global types and the user's entries in no primary scope, never an entry isolated to a primary scope. A retrieval arm cannot detect that state on its own, and without matching it the arm would surface the user's content across *every* primary scope. The safe answer for an arm that can't tell those entries apart is to return **nothing**. Rows with a `null` `rootNodeId` are excluded whenever `scopeRootId` is set. (Global types are exempt from the primary scope in every mode, so a consumer confines only its non-global content.)
 
 ```typescript
 // Serving retrieval results to an end user? Resolve their read-restricted types
-// and their active-space decision first.
+// and their primary scope decision first.
 const unreadable = await structureService.getUnreadableTypes(endUserId, { isAdmin, isSystem });
 const scope = await structureService.getActiveScope(endUserId);
-if (scope.mode === 'deny') return []; // enforced spaces, none active — return nothing
+if (scope.mode === 'deny') return []; // an enforced primary scope, none chosen — return nothing
 
 const hits = await embeddings.semanticSearchNodes(endUserId, queryVector, {
   topK: 10,
@@ -164,9 +164,9 @@ const hits = await embeddings.semanticSearchNodes(endUserId, queryVector, {
 });
 ```
 
-Both options are accepted by `semanticSearchNodes`, `findSimilarNodes`, `semanticSearchChunks`, `lexicalSearchChunks`, `hybridSearchNodes` and `hybridSearchChunks`; `expandGraph` takes `excludeNodeTypes` (its space anchoring is automatic — see [Graph expansion](#graph-expansion)). `structureService.searchNodes` is the exception: it is a user-facing method, so it resolves the read gate itself and takes `isAdmin` / `isSystem` instead.
+Both options are accepted by `semanticSearchNodes`, `findSimilarNodes`, `semanticSearchChunks`, `lexicalSearchChunks`, `hybridSearchNodes`, `hybridSearchChunks` and `expandGraph` (whose primary scope anchoring is automatic when `scopeRootId` is left out — see [Graph expansion](#graph-expansion)). `structureService.searchNodes` is the exception: it is a user-facing method, so it resolves the read gate itself and takes `isAdmin` / `isSystem` instead.
 
-Since v1.45.0 every one of these reads, `expandGraph` included, takes `scopeRootId` only as a non-empty string, `undefined` or `null`. `undefined` means no confinement. `null` keeps its meaning: "outside every section" on `semanticSearchNodes`, `findSimilarNodes` and `expandGraph` (see [Isolation Sections](/modules/structure/integration/#isolation-sections-v1390)), and no confinement on the chunk and hybrid searches. Anything else, an empty string or an object, is a `400` `Invalid scope for this request` before anything is read, for system callers too. In mode `'none'`, `getActiveScope` returns no `scopeRootId`, so the example's `scope.scopeRootId` is `undefined` and passes straight through.
+Since v1.45.0 every one of these reads, `expandGraph` included, takes `scopeRootId` only as a non-empty string, `undefined` or `null`. `undefined` means no confinement. `null` keeps its meaning: "outside every primary scope" on `semanticSearchNodes`, `findSimilarNodes` and `expandGraph` (see [Isolation to the primary scope](/modules/structure/integration/#isolation-sections-v1390)), and no confinement on the chunk and hybrid searches. Anything else, an empty string or an object, is a `400` `Invalid scope for this request` before anything is read, for system callers too. In mode `'none'`, `getActiveScope` returns no `scopeRootId`, so the example's `scope.scopeRootId` is `undefined` and passes straight through.
 
 <Aside type="caution">
 Omitting `excludeNodeTypes` is **not** a safe default — it means *no* exclusion. A retrieval arm that forgets it will surface read-restricted nodes to users who cannot open them.
@@ -174,20 +174,20 @@ Omitting `excludeNodeTypes` is **not** a safe default — it means *no* exclusio
 
 ### Shared node types in retrieval
 
-A node type whose config carries **`primaryScope.global: true`** is **read-shared**: every user reads the same rows for it, whoever created them. It is a deliberate widening of the user filter that every retrieval method applies, so a consumer's recall changes the moment an admin flags a type. The toggle, its guards, and the write rules live on [Configuration](/modules/structure/configuration/) and [Usage](/modules/structure/usage/); what follows is only what a retrieval arm has to reason about.
+A node type whose config carries **`primaryScope.global: true`** (the type form's **Global: every user sees its entries**) is a **global** type: every user reads the same rows for it, whoever created them. It is a deliberate widening of the user filter that every retrieval method applies, so a consumer's recall changes the moment an admin makes a type global. The toggle, its guards, and the write rules live on [Configuration](/modules/structure/configuration/) and [Usage](/modules/structure/usage/); what follows is only what a retrieval arm has to reason about.
 
 Exactly two filters relax:
 
-| Filter | Ordinary type | Shared type |
+| Filter | Ordinary type | Global type |
 |--------|---------------|-------------|
 | Whose it is (`userId`) | The caller's rows only | Every user's rows of that type |
-| Enforced-space confinement (`scopeRootId`) | Rows outside the space are dropped | **Exempt** — a shared node belongs to every space |
+| Primary scope confinement (`scopeRootId`) | Rows outside the primary scope are dropped | **Exempt** — a global entry belongs to every primary scope |
 
-Nothing else moves. `excludeNodeTypes` still applies (a shared type named there is dropped like any other), `status` still applies, and the widening is keyed on the **node type**, never on the row — another user's rows of an ordinary type stay invisible, so a shared node is never a back door into a private one. With no type flagged shared, every predicate is byte-identical to the plain `userId` equality it replaced: no `OR` clause, no extra round trip, no behaviour change at all.
+Nothing else moves. `excludeNodeTypes` still applies (a global type named there is dropped like any other), `status` still applies, and the widening is keyed on the **node type**, never on the row — another user's rows of an ordinary type stay invisible, so a global entry is never a back door into a private one. With no type made global, every predicate is byte-identical to the plain `userId` equality it replaced: no `OR` clause, no extra round trip, no behaviour change at all.
 
-**Where the space exemption lands.** `scopeRootId` compiles to `("rootNodeId" = $n OR "nodeType" IN (…shared…))` on `semanticSearchNodes`, `findSimilarNodes`, `hybridSearchNodes`, and on the joined source node of `semanticSearchChunks`, `lexicalSearchChunks` and `hybridSearchChunks`. The two methods that resolve the space themselves degrade rather than empty out: `structureService.searchNodes` returns **shared rows only** where it would previously have returned `[]` (no valid active space), and `expandGraph` never anchors on a shared seed — with *every* seed shared it falls back to the user's persisted active space, and to shared-only when there is no valid one.
+**Where the primary scope exemption lands.** `scopeRootId` compiles to `("rootNodeId" = $n OR "nodeType" IN (…global…))` on `semanticSearchNodes`, `findSimilarNodes`, `hybridSearchNodes`, and on the joined source node of `semanticSearchChunks`, `lexicalSearchChunks` and `hybridSearchChunks`. The two methods that resolve the primary scope themselves degrade rather than empty out: `structureService.searchNodes` returns **global rows and the caller's entries in no primary scope** where it would otherwise return nothing (no valid current primary scope), and `expandGraph` never anchors on a global seed — with *every* seed global it falls back to the user's saved current primary scope, and to global entries only when there is no valid one.
 
-**The other user view.** A row the caller does not own is sanitised before it leaves the service, on every surface — node detail, list, tree, children, descendants, connection endpoints, and every semantic, lexical and hybrid result:
+**The other user view.** A row that belongs to another user is sanitised before it leaves the service, on every surface — node detail, list, connection endpoints, and every semantic, lexical and hybrid result (and the tree, children and descendants reads that remain for older data):
 
 | Field | What another user gets |
 |-------|----------------------|
@@ -198,19 +198,19 @@ Nothing else moves. `excludeNodeTypes` still applies (a shared type named there 
 
 `embeddingText` is the one a retrieval consumer feels. It is the exact text that was embedded, built **from** the node's fields with secrets included and rendered nowhere, so it goes wholesale even though `data` is only filtered key by key. Before v1.45.0 only another user's row had it blanked. Since v1.45.0 **no** read or write answer returns `embeddingText` or `embeddingModel` on any row, the user's own included: node detail, lists and the children they load, path, children, descendants, node context, connection endpoints, semantic and hybrid search, and `listNodesNeedingEmbedding`. Keyword search and the tree never selected them. A consumer that runs staleness checks against the embedded text keeps its own copy of what it embedded. `embeddingModel IS NULL` still marks a node as needing embedding on the server, so the backfill query works as before. Action-hook payloads are the one place the stored row, with both columns, still reaches in-process code.
 
-**Chunks of a shared node.** Chunk readability follows the **source node's** type, so a chunk of a shared node is readable by every user. But a chunk's `content` is prose: it cannot be filtered key by key the way `data` can, and a secret's plaintext may sit inside it. The rule is therefore coarser than the node rule — for another user's chunk:
+**Chunks of a global entry.** Chunk readability follows the **source node's** type, so a chunk of a global entry is readable by every user. But a chunk's `content` is prose: it cannot be filtered key by key the way `data` can, and a secret's plaintext may sit inside it. The rule is therefore coarser than the node rule — for another user's chunk:
 
 - **`metadata` is blanked** (`{}`), exactly as on a node row.
 - **The whole chunk is omitted** when the source node's type declares **any** secret field. Not redacted, not truncated — dropped from the result set.
 
 <Aside type="caution" title="Chunk omission fails closed">
-Both unknowns omit. A chunk whose **source type cannot be resolved** is dropped, and a shared type whose **field definitions will not resolve** is recorded as secret-bearing, so its chunks are dropped too. The rule only engages once some shared type declares a secret field — with none declared anywhere there is nothing to protect and chunks are served (with `metadata` still blanked). A retrieval arm should therefore expect **fewer chunk hits than node hits** for a shared, secret-bearing type, and must not read an empty chunk result as "this node has no spans".
+Both unknowns omit. A chunk whose **source type cannot be resolved** is dropped, and a global type whose **field definitions will not resolve** is recorded as secret-bearing, so its chunks are dropped too. The rule only engages once some global type declares a secret field — with none declared anywhere there is nothing to protect and chunks are served (with `metadata` still blanked). A retrieval arm should therefore expect **fewer chunk hits than node hits** for a global, secret-bearing type, and must not read an empty chunk result as "this node has no spans".
 </Aside>
 
-**Write paths never widen.** `setNodeEmbedding`, `clearNodeEmbedding`, `replaceNodeChunks`, `setChunkEmbedding` and `deleteNodeChunks` keep their strict user filters, and so do the backfill queries — `listNodesNeedingEmbedding` and `listChunksNeedingEmbedding` return the caller's own rows only. An ingest job running as one user therefore never embeds or re-chunks another user's rows of a shared type: each shared node is embedded once, by its creator, and read by everyone. `nodeSimilarity` and `findSimilarNodes` accept a shared node as their source, so similarity still works across the boundary the write path does not cross.
+**Write paths never widen.** `setNodeEmbedding`, `clearNodeEmbedding`, `replaceNodeChunks`, `setChunkEmbedding` and `deleteNodeChunks` keep their strict user filters, and so do the backfill queries — `listNodesNeedingEmbedding` and `listChunksNeedingEmbedding` return the caller's own rows only. An ingest job running as one user therefore never embeds or re-chunks another user's rows of a global type: each global entry is embedded once, as the user who created it, and read by everyone. `nodeSimilarity` and `findSimilarNodes` accept a global entry as their source, so similarity still works across the boundary the write path does not cross.
 
-<Aside type="note" title="Telling an owned row from a shared one">
-`StructureNode.userId` is projected by every retrieval method, so a consumer distinguishes the two with `node.userId !== callerId` — no extra lookup. Newly sharing a type is additive and reaches other processes within a **15-second** per-process config cache window (un-sharing is refused outright while another user holds a live node of the type, so a reader is never stranded mid-window).
+<Aside type="note" title="Telling the caller's own row from another user's global one">
+`StructureNode.userId` is projected by every retrieval method, so a consumer distinguishes the two with `node.userId !== callerId` — no extra lookup. Making a type global is additive and reaches other processes within a **15-second** per-process config cache window (turning global off is refused outright while another user has a live entry of the type, so a reader is never stranded mid-window).
 </Aside>
 
 ### Opting in later
@@ -227,7 +227,7 @@ pgvector's `vector` type caps HNSW (and IVFFlat) indexes at **2000 dimensions**.
 
 ## Chunk storage
 
-Nodes carry one embedding of the whole record; retrieval-augmented workflows also need **sub-node spans** — the paragraphs or sections a node's content was split into — each embedded on its own. Structure v1.22.0 adds a dedicated **`structure_chunk`** table for exactly that. As with node embeddings, the division holds: **Structure owns chunk storage and search; the engine owns chunking and generation** (it splits the text, writes the spans, and embeds each one).
+Nodes carry one embedding of the whole entry; retrieval-augmented workflows also need **sub-node spans** — the paragraphs or passages a node's content was split into — each embedded on its own. Structure v1.22.0 adds a dedicated **`structure_chunk`** table for exactly that. As with node embeddings, the division holds: **Structure owns chunk storage and search; the engine owns chunking and generation** (it splits the text, writes the spans, and embeds each one).
 
 Chunk storage **rides the same `enableEmbeddings` opt-in** — no extra prompt, and the same `embeddingDimensions`. When embeddings are enabled the install adds the `structure_chunk` model, a partial HNSW index (`structure_chunks_embedding_hnsw_idx`, module migration `1.22.0__chunk-storage.sql`), and a chunk-scoped erasure handler; when they are not, none of it is generated.
 
@@ -280,7 +280,7 @@ interface ChunkSearchOptions {
   nodeIds?: string[];          // restrict to chunks of these source nodes
   nodeTypes?: string[];        // restrict to chunks whose source node is one of these types
   status?: string[];           // source-node status filter (default ['active'])
-  scopeRootId?: string;        // confine to the space with this rootNodeId (matched on the source node)
+  scopeRootId?: string;        // confine to the primary scope whose entry id this is (matched on the source node's rootNodeId)
   excludeNodeTypes?: string[]; // source-node types the end user may not read
 }
 
@@ -304,7 +304,7 @@ Method semantics:
 - **No database cascade.** `nodeId` is a plain FK. A node's `deleteNode` is a *soft* delete (`status: 'deleted'`), and chunk search filters the parent node's status — so a soft-deleted (or archived) node's chunks simply stop surfacing, and `restoreNode` brings them back. Re-chunking is `replaceNodeChunks` (delete + insert). Chunks are hard-removed only when their node is removed for good: when the user **permanently deletes** it from the Deleted list (`POST /nodes/purge`, v1.38.0), when its node type is deleted (which clears out that type's soft-deleted entries), or at **account erasure**, via the `structure.chunks` deletion handler (generated only on embeddings-enabled installs).
 - **Account export.** On embeddings-enabled installs a `structure.chunks` export handler adds the user's chunk text and provenance — never the vectors — to their account data export (v1.38.0).
 - **Runtime self-heal.** `ensureInfrastructure()` also creates the chunk HNSW index, so the same lazy, idempotent repair covers chunk search.
-- **Shared source nodes.** Chunk readability follows the source node's type, so the chunks of a node whose type is shared are readable by every user — with the creator's `metadata` blanked, and the chunk omitted outright when that type declares any secret field. See [Shared node types in retrieval](#shared-node-types-in-retrieval).
+- **Global source nodes.** Chunk readability follows the source node's type, so the chunks of an entry whose type is global are readable by every user — with `metadata` blanked for everyone but the user who created it, and the chunk omitted outright when that type declares any secret field. See [Shared node types in retrieval](#shared-node-types-in-retrieval).
 
 ## Lexical & hybrid search
 
@@ -322,18 +322,22 @@ structureService.searchNodes(
     topK?: number;        // default 20, max 200
     nodeTypes?: string[]; // filter by node type slugs
     status?: string[];    // default ['active']
-    scopeRootId?: string; // confine to one enforced space (its root node id)
+    scopeRootId?: string; // confine to one enforced primary scope (its entry id)
     isAdmin?: boolean;    // admin caller — read-restricted types are not filtered out
-    isSystem?: boolean;   // trusted system caller — bypasses the read gate and space resolution
+    isSystem?: boolean;   // trusted system caller — bypasses the read gate and primary scope resolution
+    badges?: boolean;     // each result with its type's badge, worked out for userId as the person looking (off by default)
+    valueSectionId?: string | null; // whose per-primary-scope values the results carry; the search never matches on them
   }
 ): Promise<{ node: StructureNode; score: number }[]>;
 ```
 
 It **auto-indexes** `name` + `description` + **every string value in the node `data` JSON** (via `jsonb_to_tsvector`) into a **trigger-maintained `structure_node.searchVector` tsvector column**, served by a **GIN** index. Queries run `websearch_to_tsquery` and rank by **Lakebase BM25** (`<@>` / `to_bm25query`) when the `lakebase_bm25` index is available, otherwise **`ts_rank_cd`** — either way `score` is higher-is-better and unbounded (**not** a 0..1 similarity like the cosine `score`). A blank query returns `[]`. There is no per-type configuration knob: a database trigger maintains the column on every insert/update, so keyword search works out of the box across name, description, and custom-field content.
 
-**Server-side gates.** When the account has enforced spaces configured, `searchNodes` confines results to the active space and returns `[]` when no space can be resolved (fail-closed); pass `scopeRootId` to name the space explicitly, or `isSystem` for a trusted caller that should bypass it. For callers that are neither admin nor system it also excludes node types the user may not read — unlike the `structureEmbeddings` methods, `searchNodes` resolves that gate itself, so a caller never passes `excludeNodeTypes` here.
+**Server-side gates.** When the app has an enforced primary scope, `searchNodes` confines results to the user's current primary scope. With none chosen it fails closed: it returns only entries of global types and the user's entries in no primary scope (and `[]` when there are neither). Pass `scopeRootId` to name the primary scope explicitly, or `isSystem` for a trusted caller that should bypass it. For callers that are neither admin nor system it also excludes node types the user may not read — unlike the `structureEmbeddings` methods, `searchNodes` resolves that gate itself, so a caller never passes `excludeNodeTypes` here.
 
 This is the **ranked upgrade** of the `listNodes` `search` substring filter, and it is what `getCognitiveCapabilities().lexical.enabled` (now always `true`) reports.
+
+**The search box in the top bar (v1.128.11).** The app's own search box sits beside the primary scope switcher and needs no embeddings and no other module. It calls `POST /api/v1/structure/search` with `{ query, limit? }` (a query of up to 200 characters, `limit` at most 50), which runs `searchNodes` for the signed-in user across every type they may read, in their current primary scope, live entries only. Connections are never listed. Each hit carries only `{ id, name, nodeType, slug, reference, description }` (the start of the description), never an entry's field values, so it never shows a secret. An admin can hide the box like any header item.
 
 ### Chunk keyword + hybrid (embeddings-tier)
 
@@ -370,7 +374,7 @@ interface ChunkLexicalOptions {
   nodeIds?: string[];          // restrict to spans of these source nodes
   nodeTypes?: string[];        // restrict to chunks whose source node is one of these types
   status?: string[];           // source-node status filter (default ['active'])
-  scopeRootId?: string;        // confine to the space with this rootNodeId (matched on the source node)
+  scopeRootId?: string;        // confine to the primary scope whose entry id this is (matched on the source node's rootNodeId)
   excludeNodeTypes?: string[]; // source-node types the end user may not read
 }
 
@@ -381,7 +385,7 @@ interface HybridSearchOptions {
   semanticWeight?: number;     // weight on the semantic arm (default 1)
   nodeTypes?: string[];
   status?: string[];           // default ['active']
-  scopeRootId?: string;        // confine to the space with this rootNodeId
+  scopeRootId?: string;        // confine to the primary scope whose entry id this is (its rootNodeId)
   excludeNodeTypes?: string[]; // node types the end user may not read
 }
 
@@ -423,6 +427,7 @@ const reached = await structureService.expandGraph(userId, seedIds, {
   connectionTypes: ['relates-to'],  // only traverse these connection type slugs
   limit: 500,                       // cap on returned neighbours (default 500, max 5000)
   excludeNodeTypes: unreadable,     // reached nodes of these types are dropped
+  scopeRootId,                      // optional: walk one primary scope (null: outside every one); omitted: anchored on the seeds
 });
 // → [{ nodeId: string, hopDistance: number }, …]  (ordered by hopDistance; seeds excluded)
 ```
@@ -431,11 +436,11 @@ Behaviour:
 
 - **Undirected.** A connection matches as either endpoint (`fromNodeId` *or* `toNodeId`) — traversal ignores direction.
 - **`userId`-scoped, one recursive CTE.** The whole neighbourhood is a single parameterised recursive query; every caller value is bound.
-- **Minimum hop distance.** A node reachable by several paths reports its shortest. Seeds are excluded from the results, and only **active, owned** nodes come back.
+- **Minimum hop distance.** A node reachable by several paths reports its shortest. Seeds are excluded from the results, and only **active** entries come back: the caller's own, and entries of global types.
 - **Filters.** `origin` and `connectionTypes` choose which edges are walked; `status` picks which connection rows count (active only by default — pass `pending` to traverse unpromoted discovered edges).
-- **Scope-anchored.** When the account has enforced spaces configured, traversal is confined to the space the seeds sit in — the anchor is the first seed carrying a `rootNodeId`, and the confinement applies only when that root is an enforced one. There is no caller option; it is automatic.
+- **Primary scope.** Pass `scopeRootId` to walk one primary scope explicitly: only connections labelled with it, and only entries isolated to it or of a global type. Pass `null` to walk outside every primary scope: no connection or entry that is in one, global entries still returned. Leave it out and traversal is anchored automatically: when the app has an enforced primary scope, it is confined to the primary scope the seeds are isolated to — the anchor is the first seed carrying a `rootNodeId`, and the confinement applies only when that entry is an enforced primary scope.
 - **Read-gated on request.** `excludeNodeTypes` — resolved by the consumer via `structureService.getUnreadableTypes`, see [Read enforcement for retrieval consumers](#read-enforcement-for-retrieval-consumers) — filters the *reached* nodes only: traversal still passes *through* an excluded node, it just never surfaces.
-- **Shared types cross users; edges never do.** A reached node of a shared type surfaces whoever created it, and is exempt from the space anchor above — but traversal always runs over the caller's **own** connections, so a shared node is reachable only through an edge the caller owns. A shared seed never anchors the traversal. See [Shared node types in retrieval](#shared-node-types-in-retrieval).
+- **Global types cross users; edges never do.** A reached entry of a global type surfaces whoever created it, and is exempt from the primary scope anchor above — but traversal always runs over the caller's **own** connections, so a global entry is reachable only through one of the caller's connections. A global seed never anchors the traversal. See [Shared node types in retrieval](#shared-node-types-in-retrieval).
 - **Strictly a query primitive.** Orchestration, reranking, and budgets live upstream (cognitive-pipeline / the engine). Graph distance is a **structural** relevance signal — never a temporal one.
 
 ## Bi-temporal (`observedAt`)
@@ -488,7 +493,7 @@ A connection created with `status: 'pending'` is **not live**: it fires `structu
 - **Replace, not merge.** The caller does its own read-modify-write and passes the *full* merged object; Structure sets the field to exactly what is passed. (Read the current connection via `getConnection(id, userId)` — or `getNodeConnections` — change what you need, pass the whole `data` back.)
 - **`userId`-scoped, no silent no-op.** A missing or foreign connection id throws `NotFoundError` — it never quietly does nothing.
 - **Secret fields are re-sealed.** `getNodeConnections` returns *unsealed* `data`, so a round-tripped secret value is sealed again on write (already-sealed envelopes are skipped) — a read-modify-write never persists a plaintext secret.
-- **Requests are checked more strictly than in-process calls (v1.38.0).** Through `PATCH /connections/:id` the payload is validated against the connection type's fields as a whole record (required fields included), and a locked field cannot be changed. An in-process call keeps the value-shape rules only, with odd values coerced rather than refused — see [In-process writes](#in-process-writes).
+- **Requests are checked more strictly than in-process calls (v1.38.0).** Through `PATCH /connections/:id` the payload is validated against the connection type's fields as a whole (required fields included), and a locked field cannot be changed. An in-process call keeps the value-shape rules only, with odd values coerced rather than refused — see [In-process writes](#in-process-writes).
 - Fires `structure.connection.updated` (`{ userId, connection }`), with secret values removed from `connection.data` — listeners never receive plaintext; the caller still gets the unsealed data.
 
 ### Cascade behaviour
@@ -516,12 +521,12 @@ New and extended endpoints (internal API, session-authed, relative to `/api/v1/s
 | `GET` | `/connections?status=active,pending&origin=discovered&connectionType=&page=&limit=` | List connections with provenance filters (paginated) |
 | `GET` | `/connections/:id` | Read one connection by id (userId-scoped; 404 on a foreign, absent or soft-deleted id, or an edge with an endpoint the caller may not read) |
 | `POST` | `/connections/:id/promote` | Promote a pending connection to active |
-| `PATCH` | `/connections/:id` | Replace a connection's `data` and/or `metadata` (userId-scoped; 404s a foreign id; validated as a whole record) |
+| `PATCH` | `/connections/:id` | Replace a connection's `data` and/or `metadata` (userId-scoped; 404s a foreign id; validated as a whole) |
 | `GET` | `/nodes/:id/connections?status=&origin=` | Node connections; `status` comma-separated, default `active` |
 
 ### Relation kinds on connection types
 
-**Since v1.128.3 the `hierarchical` kind has rules** (one-way from the holder to the part, one holder for a part, no loops: see [Parts](/modules/structure/integration/#parts-a-record-and-what-it-holds-v11283)). None of the engine's own connection types is hierarchical, so nothing of the engine's changes. The other kinds are still stored only.
+**Since v1.128.3 the `hierarchical` kind has rules** (one-way from the holder to the part, one holder for a part, no loops: see [Parts](/modules/structure/integration/#parts-a-record-and-what-it-holds-v11283)). None of the engine's own connection types is hierarchical, so nothing of the engine's changes. The Assembled list joins its entries with the built-in **List parts** connection type (`list-parts`), which is of this kind: that is how it keeps its outline now that entries no longer sit inside other entries. The other kinds are still stored only.
 
 `ConnectionTypeConfig` carries **`relationClass`** (`'associative' | 'sequential' | 'hierarchical' | 'descriptive'`) and **`superProperty`** (a parent connection-type slug) — the edge analogue of a node type's `superClasses`. When the engine grows a relationship vocabulary (organic-growth `relationClass`), it persists the kind onto the connection type via `updateConnectionType`; both are stored as nullable columns and clear to `null` (from the admin editor, the API, or the engine).
 
@@ -530,8 +535,8 @@ New and extended endpoints (internal API, session-authed, relative to `/api/v1/s
 cognitive-db's ingest pipeline discovers the same real-world entity more than once and, over time, condenses the graph. Three service methods cover that — two of which already existed:
 
 - **`archiveNode(id, userId, options?)`** — soft-hide a node (`status: 'archived'`). Already shipped; serviceRegistry-callable.
-- **`moveNode(id, userId, newParentId, sortOrder?, options?)`** — re-parent a node and its subtree, enforcing the type's hierarchy rules and the enforced-space boundary. Already shipped; serviceRegistry-callable. Since v1.42.0 a move that changes the subtree's isolation section re-stamps every link touching the moved rows with the section its endpoints now give it, for every caller, so `expandGraph` with that section's `scopeRootId` walks them. An explicit S2 link between two moved rows is re-filed into the new section with its label; any other explicit link keeps its label. A non-system move that would leave a reference or link crossing a section is refused — see [The Section Wall](/modules/structure/integration/#the-section-wall-v1420).
-- **`mergeNode(fromId, intoId, userId, options?)`** — fold a duplicate node into a canonical one. Added in v1.36.13.
+- **`moveNode(id, userId, newParentId, sortOrder?, options?)`** — re-parent an entry and what older data nests under it (also `POST /nodes/:id/move`). Already shipped; serviceRegistry-callable. Entries are no longer meant to sit inside other entries, and the app's own screens no longer move one; the stored hierarchy rules (`allowedParents`, `allowedChildren`, `maxChildren`, `maxDepth`) apply nothing since v1.129.8. The primary scope wall still applies. Since v1.42.0 a move that changes the moved rows' primary scope re-stamps every link touching them with the primary scope its endpoints now give it, for every caller, so `expandGraph` with that primary scope's `scopeRootId` walks them. An explicit S2 link between two moved rows is re-filed into the new primary scope with its label; any other explicit link keeps its label. A non-system move that would leave a reference or link crossing the wall is refused — see [The primary scope wall](/modules/structure/integration/#the-section-wall-v1420).
+- **`mergeNode(fromId, intoId, userId, options?)`** — fold a duplicate entry into a canonical one. Added in v1.36.13.
 
 So the "archive / merge / re-parent" capability the engine needs is: `archiveNode` (archive), `moveNode` (re-parent), and `mergeNode` (merge). Only merge was new.
 
@@ -547,24 +552,25 @@ await structureService.mergeNode(duplicateId, canonicalId, userId, {
 
 In a single transaction, `mergeNode`:
 
-1. **Re-points every connection** touching the duplicate onto the canonical. An edge that would become a self-loop (it ran between the two merged nodes) is dropped; an edge that would duplicate one the canonical already has is collapsed. Bidirectional connection types are compared as unordered pairs.
-2. **Re-parents the duplicate's direct children** under the canonical (subtree paths cascade). A child whose name collides with an existing child of the canonical is suffixed (`… (merged)`), never dropped — the `(userId, parentId, name)` unique constraint can never abort the merge.
-3. **Backfills the canonical's empty `data` fields** from the duplicate — a populated canonical field always wins, and secret values are re-sealed on write (legacy plaintext is never relocated in the clear).
-4. **Retires the duplicate** — archived by default, or soft-deleted with `retire: 'delete'`, which also cascades the duplicate's remaining subtree and sweeps every edge touching it or a descendant (mirroring `deleteNode`).
+1. **Re-points every connection** touching the duplicate onto the canonical. An edge that would become a self-loop (it ran between the two merged nodes) is dropped; an edge that would duplicate one the canonical already has is collapsed. Bidirectional connection types are compared as unordered pairs. A connection a link field made stays with the link it stands for.
+2. **Re-points the links** in the user's other entries that pointed at the duplicate, so they point at the canonical.
+3. **Re-parents what older data nests under the duplicate** under the canonical (paths cascade). A name that collides with one already under the canonical is suffixed (`… (merged)`), never dropped. Entries are no longer meant to sit inside other entries, so new data has nothing here.
+4. **Fills in the canonical's values** from the duplicate: by default its empty `data` fields, with a populated canonical field winning. `options.choices` picks, per field that differs, the canonical's value (`'kept'`), the duplicate's (`'other'`) or both (`'both'`, a list's items together). Secret values are re-sealed on write (legacy plaintext is never relocated in the clear).
+5. **Retires the duplicate** — archived by default, or soft-deleted with `retire: 'delete'`, which also sends anything still nested under it to Deleted and sweeps every edge touching them (mirroring `deleteNode`).
 
-Preconditions (each throws `BadRequestError` / `NotFoundError`): both nodes exist and are owned by `userId`, are the **same node type**, are **not** a shared/global type, sit in the **same space**, neither is an **ancestor/descendant** of the other, and neither is soft-deleted. `mergeNode` fires `structure.node.merged` (`{ userId, fromId, intoId, node, reparentedChildren, repointedConnections, droppedConnections }`) and returns the canonical node.
+Preconditions (each throws `BadRequestError` / `NotFoundError`): both entries exist and belong to `userId`, are the **same node type**, neither is in Deleted or in no primary scope, neither is nested under the other, and they are in the **same primary scope** unless the type is global. Entries of a **global** type merge too (since v1.86.0), as long as no other user links to, connects to or keeps values for either. `mergeNode` fires `structure.node.merged` (`{ userId, fromId, intoId, node, mergeId, undoable, reparentedChildren, repointedConnections, droppedConnections, repointedReferences, … }`, with the ids moved or dropped, each list capped at 1,000) and returns the canonical entry with its `mergeId`.
 
 <Aside type="note">
-`mergeNode` is a serviceRegistry-only service primitive — no HTTP route, no built-in UI. Hierarchy rules (`maxChildren` / `maxDepth`) are deliberately **not** re-checked on the re-parented children: a merge combines two same-type nodes whose children were already valid, and enforcing `maxChildren` here would reject merges a plain move never would.
+The app has its own merge: an entry's "…" menu, **Merge with another…**, or two entries ticked in a list and **Merge these two**. Behind them are `GET /nodes/:id/merge-preview?with=` (what the merge would do and what blocks it; nothing is written), `POST /nodes/:id/merge` (body `{ from, choices?, sectionChoices?, expect?, link? }`) and `POST /merges/:id/undo`. A merge can be undone for 30 days, until anything it changed is edited; an undo fires `structure.node.unmerged` (`{ userId, mergeId, fromId, intoId }`). See [Merging entries](/modules/structure/integration/#preview-choices-and-undo-v1860). The stored hierarchy rules (`maxChildren` / `maxDepth`) apply nothing since v1.129.8, so they are not checked here either.
 </Aside>
 
 ### Exact-name lookup (dedup)
 
-The exact-name dedup stage needs to find an existing node by name, confined to a scope. `listNodes` supports this directly:
+The exact-name dedup stage needs to find an existing entry by name, confined to a primary scope or a type. `listNodes` supports this directly:
 
-- **`name`** — exact-equality filter on the node name. Combined with `parentId` it is served by the `(userId, parentId, name)` index.
-- **`nameInsensitive: true`** — case-insensitive match (`"Acme"` matches `"acme"`). LIKE metacharacters in the value are escaped, so a name such as `node_1` matches literally rather than as a wildcard. Pair it with a `parentId` / `pathPrefix` scope (the insensitive form is unindexed).
-- **`options.scopeRootId`** — for a trusted (`isSystem`) caller, confines the list to one enforced space, matching the retrieval arm. `parentId` and `pathPrefix` confine unconditionally for any caller.
+- **`name`** — exact-equality filter on the entry name. Combined with `parentId` it is served by the `(userId, parentId, name)` index.
+- **`nameInsensitive: true`** — case-insensitive match (`"Acme"` matches `"acme"`). LIKE metacharacters in the value are escaped, so a name such as `node_1` matches literally rather than as a wildcard. Pair it with a narrowing filter, such as a type, `scopeRootId`, or `parentId` / `pathPrefix` for older nested data (the insensitive form is unindexed).
+- **`options.scopeRootId`** — for a trusted (`isSystem`) caller, confines the list to one enforced primary scope, matching the retrieval arm. `parentId` and `pathPrefix` confine unconditionally for any caller; they read stored parent links, which new entries no longer have.
 
 ```typescript
 const existing = await structureService.listNodes(
@@ -587,9 +593,9 @@ Cognitive modules write through the `serviceRegistry` rather than the HTTP route
 
 The same `secret` and `node-reference` rules apply to cells inside field-group rows. Coercion covers node creates (single and bulk), `updateNode`, the data overrides of `duplicateNode`, `createConnection` and `updateConnection`. Every dropped or reshaped value, and every skipped pattern test, is logged as a warning naming the fields. On an update, a value the write leaves **exactly as stored** is never coerced or re-checked, so a read-modify-write that echoes back an older value keeps working. Anything else that does not fit — an object or a list in a `secret` field, say — is still refused.
 
-A few checks are request-only, because in-process callers are trusted module code: the `allowedTypes` check on reference targets, field locks on creates, duplicates and connection writes (`updateNode` applies field locks to every caller), and whole-record validation of connection data. Since v1.42.0 the [section wall](/modules/structure/integration/#the-section-wall-v1420) and a reference field's `filter` bind in-process writes too, unless they pass `isSystem: true`, which a write that labels a section with `scopeRootId` needs anyway.
+A few checks are request-only, because in-process callers are trusted module code: the `allowedTypes` check on reference targets, field locks on creates, duplicates and connection writes (`updateNode` applies field locks to every caller), and validation of connection data as a whole. Since v1.42.0 the [primary scope wall](/modules/structure/integration/#the-section-wall-v1420) and a reference field's `filter` bind in-process writes too, unless they pass `isSystem: true`, which a write that files an entry into a primary scope with `scopeRootId` needs anyway.
 
-Since v1.45.0 three field settings bind every write, `isSystem: true` included, because they are part of the type's data definition: a field's [value rules](/modules/structure/fields/#set-automatically-setwhen) (`setWhen`), whose value replaces the one the engine writes while a rule holds; [one per section](/modules/structure/fields/#one-per-section-uniqueinscope) (`uniqueInScope`), which turns a yes/no field off on the section's other entries when a write turns it on; and a multiple reference field's `maxItems`, a `400` when exceeded. See [Value Rules, One per Section and Reference Limits on Writes](/modules/structure/integration/#value-rules-one-per-section-and-reference-limits-on-writes-v1450).
+Since v1.45.0 three field settings bind every write, `isSystem: true` included, because they are part of the type's data definition: a field's [value rules](/modules/structure/fields/#set-automatically-setwhen) (`setWhen`), whose value replaces the one the engine writes while a rule holds; [one per primary scope](/modules/structure/fields/#one-per-section-uniqueinscope) (`uniqueInScope`), which turns a yes/no field off on the other entries in its primary scope when a write turns it on; and a multiple reference field's `maxItems`, a `400` when exceeded. See [Value Rules, One per Section and Reference Limits on Writes](/modules/structure/integration/#value-rules-one-per-section-and-reference-limits-on-writes-v1450).
 
 ## Node-type proposals
 
@@ -597,7 +603,7 @@ A cognitive module that keeps meeting an entity with no matching node type can *
 
 <Steps>
 
-1. **Propose.** The module calls `POST /types/proposals` (or `structureService.proposeNodeType`). The proposal is stored as a `structure_node_type` row with `proposalStatus: 'pending'` and `isEnabled: false`, owned by the user, with `moduleId` set to the proposer.
+1. **Propose.** The module calls `POST /types/proposals` (or `structureService.proposeNodeType`). The proposal is stored as a `structure_node_type` row with `proposalStatus: 'pending'` and `isEnabled: false`, belonging to the user, with `moduleId` set to the proposer.
 
 2. **Review.** An admin lists **every user's** pending proposals (`GET /types/proposals`) and approves or rejects each one.
 
@@ -618,7 +624,7 @@ Semantics:
 - **Slug holding.** A pending proposal holds its slug for the proposing user — `proposeNodeType` raises distinct duplicate errors for a clash with a live type versus a pending proposal, and that user's `createNodeType` cannot claim the slug either. Slugs are per user, so several users can each have a proposal pending under the same slug (see `proposalId` below).
 - **Invariant: pending proposals are invisible everywhere else.** Every other node-type query filters `proposalStatus: null` — `listNodeTypes`, `getNodeType`, `updateNodeType`, `deleteNodeType`, JSON import (merge matching and replace-mode deletion both leave proposals alone), and the node create/update type lookups. A proposal cannot affect any behaviour until approved.
 - **Who can review what (v1.38.0).** The admin routes reach **every user's** pending proposals — the reviewing admin is rarely the proposer — by calling the list and review methods with `allOwners: true`. Without it, an in-process call reaches only the caller's own (and app-level) proposals, which is the per-user queue the cognitive pipeline works from.
-- **`approveNodeTypeProposal(slug, userId, { scope?, proposalId?, allOwners? })`** — `scope: 'user'` (default) keeps the type owned by the proposing user; `scope: 'system'` promotes it to a shared system type (`userId: null`). `proposalId` (the proposal's `id`) picks one proposal when the slug is pending for more than one user; without it an ambiguous slug is refused with a `ConflictError` (`409` over HTTP) rather than acting on whichever row comes first. Both scopes re-check the slug against **live** types first — one can appear between propose and approve (e.g. via JSON import) — and a `'system'` approval is also refused when **another user** already owns a type with that slug, because an app-level type would shadow theirs. Validation patterns are re-checked too (see [Proposal limits](#proposal-limits)). Approval **drops the proposal's `reason` and `sourceContext`** — they served the review only, and an approved app-level type outlives the proposer's account — so the live type's `proposalMeta` keeps only `{ proposedBy, approvedAt }`. Fires `structure.nodeType.proposalApproved` **and** `structure.nodeType.created` — the type goes live now.
+- **`approveNodeTypeProposal(slug, userId, { scope?, proposalId?, allOwners? })`** — `scope: 'user'` (default) keeps the type with the proposing user; `scope: 'system'` promotes it to an app-level type (`userId: null`) that every user can use. `proposalId` (the proposal's `id`) picks one proposal when the slug is pending for more than one user; without it an ambiguous slug is refused with a `ConflictError` (`409` over HTTP) rather than acting on whichever row comes first. Both scopes re-check the slug against **live** types first — one can appear between propose and approve (e.g. via JSON import) — and a `'system'` approval is also refused when **another user** already has a type with that slug, because an app-level type would shadow theirs. Validation patterns are re-checked too (see [Proposal limits](#proposal-limits)). Approval **drops the proposal's `reason` and `sourceContext`** — they served the review only, and an approved app-level type outlives the proposer's account — so the live type's `proposalMeta` keeps only `{ proposedBy, approvedAt }`. Fires `structure.nodeType.proposalApproved` **and** `structure.nodeType.created` — the type goes live now.
 - **`rejectNodeTypeProposal(slug, userId, { proposalId?, allOwners? })`** — deletes the row, freeing the slug; `proposalId` works as for approve. The full proposed config rides on the `structure.nodeType.proposalRejected` hook, because "don't re-propose" memory belongs to the proposing module, not Structure. Both review hooks carry the **proposing user** as `userId` and the **reviewer** as `actorId` (the same user in-process), plus the `proposalId` — so a proposing module records the outcome against the user it proposed for, not the admin who reviewed it.
 - **`listNodeTypeProposals(userId, { allOwners? })`** — the caller's own (and app-level) pending proposals, oldest first, as `NodeTypeProposal`: the config subset plus `id` (the proposal row id), `proposedBy` (the proposing **user's** id) and `proposalMeta` (`{ proposedBy, reason?, sourceContext?, proposedAt }`, where `proposedBy` names the proposing **module**). The admin route lists every user's proposals, at most 200 at a time — reviewing them makes room for the next.
 
