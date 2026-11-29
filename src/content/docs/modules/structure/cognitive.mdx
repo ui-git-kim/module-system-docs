@@ -128,6 +128,7 @@ const caps = await structureService.getCognitiveCapabilities();
 //     chunks:     { enabled: boolean },
 //     lexical:    { enabled: true },
 //     graph:      { enabled: true },
+//     entrySearch: { enabled: true },  // v1.129.10: searchEntries + getEntryText
 //   }
 // chunks.enabled mirrors embeddings.enabled — chunk storage rides the opt-in.
 // lexical.enabled is ALWAYS true: node keyword search (structureService
@@ -337,7 +338,42 @@ It **auto-indexes** `name` + `description` + **every string value in the node `d
 
 This is the **ranked upgrade** of the `listNodes` `search` substring filter, and it is what `getCognitiveCapabilities().lexical.enabled` (now always `true`) reports.
 
-**The search box in the top bar (v1.128.11).** The app's own search box sits beside the primary scope switcher and needs no embeddings and no other module. It calls `POST /api/v1/structure/search` with `{ query, limit? }` (a query of up to 200 characters, `limit` at most 50), which runs `searchNodes` for the signed-in user across every type they may read, in their current primary scope, live entries only. Connections are never listed. Each hit carries only `{ id, name, nodeType, slug, reference, description }` (the start of the description), never an entry's field values, so it never shows a secret. An admin can hide the box like any header item.
+### Entry search for other modules (v1.129.10)
+
+`searchNodes` needs every word in one entry, so a question ("help me understand parenting arrangements after separation") usually finds nothing, and its hits carry the stored row, not text an AI can read. **`structureService.searchEntries`** is the entries-only search for other modules (AI Core's retrieval and search tool) and the search box. It keeps `searchNodes`' rules: the reader's primary scope (`scopeRootId`), only the types they may read, live entries unless `status` says otherwise, `nodeTypes`, `topK` (at most 200). It never returns a connection.
+
+```typescript
+structureService.searchEntries(userId, query, {
+  match?: 'all' | 'any',   // 'all' (default): every word. 'any': any word; more of the words, and rarer ones, first
+  prefix?: boolean,        // the last word may be the start of a longer one ("adjou" finds "adjourned")
+  withText?: boolean,      // each entry's text (as getEntryText gives it)
+  textChars?: number,      // how much text: default 4000, at most 20000
+  snippet?: boolean,       // where it matched: { field, text }
+  timeZone?: string,       // for a moment in the text; default UTC
+  // and searchNodes' topK, nodeTypes, status, scopeRootId, isAdmin, isSystem, valueSectionId, activeValueSection
+}): Promise<EntrySearchHit[]>;
+// EntrySearchHit: { id, nodeType, typeName, name, slug, reference, description,
+//   path, score, snippet?, text?, truncated? }
+
+structureService.getEntryText(nodeId, userId, { scopeRootId?, isAdmin?, isSystem?, textChars?, timeZone? });
+// → { id, nodeType, typeName, name, reference, path, text, truncated }
+```
+
+- **How the words are read.** `"quoted phrases"` match as a phrase. `OR` between words matches either. `NOT word` or `-word` leaves out entries holding it. `AND` adds nothing, since every word is needed anyway. With `match: 'all'` and an `OR`, the text is read as written. With `prefix`, the last word is also tried less its last one or two letters (while four are left), so "heari" finds "hearing", which Postgres keeps as "hear".
+- **Ranking with `match: 'any'`.** With the BM25 index, BM25 ranks. Without it, each word weighs `ln(1 + matches / matches holding it)`, counted over the first 5,000 matches in one more read, and an entry scores the weights of the words it holds. So entries holding more of the words, and the rarer ones, come first.
+- **The text.** The entry's name, `Type: <node type name>`, `Reference: …` and `Description: …`, then `Label: value` for each field that keeps a value, in the type's field order. Values are as shown: option labels, linked entries' names (a linked entry the reader may not open shows as "an entry you cannot open"), formats, and a field group's rows one a line (`- Cell: value; Cell: value`). Secret fields, secret cells, blank fields and stored values the type does not name are left out. Per-primary-scope values are the reader's. The text is cut at `textChars`, and `truncated` says so.
+- **The snippet.** The first of the description and the fields, in that order, whose text holds the search, as `{ field: label, text }`, with about 18 words around the match (`ts_headline`, nothing marked). It is `null` when only the name matched. One read covers every hit.
+- **`path`** is the address of the entry's page in the app, as the browser's `nodePath` makes it: `/:type/:slug`, or `/:type/:id` for an entry of a global type or one whose slug looks like an id.
+- **Detecting it.** `getCognitiveCapabilities().entrySearch.enabled` is `true` from v1.129.10, or check that `searchEntries` exists.
+- **Not searched:** per-primary-scope values (the search vector holds only the entry's own data) and meaning ("car" does not find "vehicle").
+
+**The search box in the top bar (v1.128.11, v1.129.10).** The app's own search box sits beside the primary scope switcher and needs no embeddings and no other module. It calls `POST /api/v1/structure/search` with `{ query, limit? }` (up to 200 characters, `limit` at most 50), which runs `structureService.searchBox`: `searchEntries` with every word needed, the last word read as the start of a word, and a snippet, for the signed-in user across every type they may read, in their current primary scope, live entries only. It returns `{ hits, closest, types }`:
+
+- **`hits`.** Each is `{ id, name, nodeType, slug, reference, description, path, snippet }` (the start of the description, and where it matched). It never carries an entry's field values, so it never shows a secret. The box shows `Field: passage` under the name, or the start of the description.
+- **`types`.** Words that name a node type list it: the start of its name or plural (three letters or more), or its name followed by more words. Each comes as `{ nodeType, name, namePlural, path, hits }`: `path` is its list page, and `hits` are its five latest changed entries, or with more words, its entries matching them. At most three types; only types that are on and that the reader may read. An entry listed under its type is not in `hits` again. The box shows a **Node types** group first, whose rows open the list page.
+- **`closest`.** When no type is named and no entry holds every word (two or more typed), the entries holding the most of the words come back with `closest: true`. The box shows them in one group headed "No entry has every word. Closest matches:".
+
+`structureService.searchRecords` (v1.128.11) still returns the hits alone. An admin can hide the box like any header item.
 
 ### Chunk keyword + hybrid (embeddings-tier)
 
