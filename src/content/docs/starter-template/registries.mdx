@@ -919,6 +919,113 @@ The props contract is **unchecked across the seam** (the component is stored as 
 | `<EmbeddedSlot id props? loading? fallback? />` | Safe wrapper — ErrorBoundary + Suspense + null-degrade |
 | `<SlotBoundary loading? fallback?>` | v2.14.0 — the per-item ErrorBoundary + Suspense that `EmbeddedSlot` and the host's registry slots use (`@/components/SlotBoundary`). Both props default to `null`; the error is reported either way. Use it around items of your own registries |
 
+### Quick Access Registry
+
+**Quick access** is one section at the top of the navigation that holds what the signed-in user has pinned, from every module together: a Structure entry, a task, a document (v2.19.0). The shell owns the section. A module owns its pins: it stores them, and registers a **source** that answers "what has this user pinned?" and "unpin this one".
+
+```typescript
+// features/structure/registrations/quick-access.registration.ts
+import { quickAccessRegistry } from '@/config/quick-access.registry';
+import { usePinnedEntries, unpinEntry } from '../hooks/usePinnedEntries';
+
+quickAccessRegistry.register({
+  id: 'structure.entries',        // part of every item's saved key: never rename it
+  moduleId: 'structure',
+  order: 30,
+  useItems: usePinnedEntries,     // a hook: () => ({ items, isLoading? })
+  unpin: (id) => unpinEntry(id),  // may return a promise
+});
+```
+
+Each item a source answers:
+
+| Field | What it is |
+|-------|------------|
+| `id` | Unique within the source, and the same every time (a database id, not a list position). The user's saved order is keyed on it |
+| `label` | What the row says |
+| `href` | Where the row goes: a path in the app |
+| `icon?` | Drawn before the label. With neither `icon` nor `color`, a pin |
+| `color?` | The item's own colour (any CSS colour). The icon is drawn in it; with no icon, a swatch stands in |
+| `note?` | A few words of context, such as which primary scope an entry belongs to. Shown as the row's tooltip |
+
+**What the shell does with the sources:**
+
+- **One list.** Every source's items together, in the order the user chose. A new pin goes to the end. The order is saved in the user's preferences (`quickAccessOrder`, keys of the form `<source id>:<item id>`), so it follows them to any device.
+- **Each row is a link with a menu:** Move up, Move down and Unpin. Unpin calls the source's `unpin`; if that fails the user is told, and the item stays.
+- **Where it is drawn:** a group above the main navigation in the sidebar (collapsed to icons with the rest), and in the top layout a pin button in the top bar that opens the same list, plus the group in the phone menu.
+- **Two admin settings**, on Admin → Navigation: whether the section shows at all (it starts on), and how many items show before **Show all** (it starts at 7). They are kept in `navigationOverrides.quickAccess`.
+- **Nothing is drawn** when the admin has it switched off or the user has nothing pinned, heading included.
+
+**Rules for a source:**
+
+- `useItems` is a **React hook**. The shell calls it from one component per source, inside the signed-in shell, and only while the section is switched on. Answer the same `items` array until the pins change (a query's `data`, or a memo).
+- **One source that throws or is slow costs only its own items.** Each sits in its own boundary; the rest of the navigation is untouched.
+- **Never draw a pinned list of your own in the navigation**, and don't call it anything but Quick access (see the [Glossary](/reference/glossary/#starter-template)). The control that pins something ("Pin to Quick access") is your module's, on its own pages.
+- A source's `id` and each item's `id` are part of the saved order. Renaming either loses the user's place for those items (they go to the end).
+
+| Method / Hook | Description |
+|--------|-------------|
+| `quickAccessRegistry.register(source)` | Add a source: `{ id, moduleId?, order?, useItems, unpin }` |
+| `useQuickAccessRegistry()` | The registered sources, sorted by `order` |
+
+### Start Screen Registry
+
+A **start screen** is a screen that sits over the whole app and asks the signed-in user to choose something before they carry on, the way a streaming service asks who is watching (v2.19.0). Structure uses one for the primary scope. The shell owns the screen and decides when it shows; a module registers what is on it.
+
+```typescript
+// features/structure/registrations/start-screen.registration.ts
+import { lazy } from 'react';
+import { startScreenRegistry } from '@/config/start-screen.registry';
+import { usePrimaryScopeStartStatus } from '../hooks/usePrimaryScopeStartStatus';
+
+startScreenRegistry.register({
+  id: 'structure.primary-scope',
+  moduleId: 'structure',
+  title: 'Choose a matter',
+  description: 'Pick the matter to work in.',
+  switchLabel: 'Switch matter',                // the header button that reopens it
+  component: lazy(() => import('../components/PrimaryScopeChooser')),
+  useStatus: usePrimaryScopeStartStatus,       // a hook: () => ({ when, hasChoice, isLoading? })
+});
+```
+
+The chooser is an ordinary component. The shell hands it two props:
+
+```tsx
+function PrimaryScopeChooser({ onDone, reason }: StartScreenProps) {
+  // reason: 'start' (the first page of a session) or 'switch' (the user opened it)
+  const choose = async (id: string | null) => {
+    await setCurrentScope(id);   // your module saves the choice
+    onDone();                    // the shell closes the screen
+  };
+  return (/* your cards, "Work without one", "New…" */);
+}
+```
+
+**When it shows:**
+
+- **At the first page of a session**, when `useStatus` says it is wanted: `when: 'every-time'`, or `when: 'when-none-chosen'` while `hasChoice` is false. The app is not drawn until the user is done, and then opens on the page they were going to (the address never changes). Once per browser tab session.
+- **On demand**, from the **Switch…** button the shell puts in the header for a screen with a `switchLabel` (in the top layout it sits in the top bar), or from your own control with `openStartScreen(id)`. The app stays as it was underneath, **Cancel** and Escape go back to it with nothing changed, and focus returns to the button that opened the screen.
+- **`when: 'never'`** means on demand only.
+
+**When to show it is your module's own admin setting**, not the starter's: it is a judgement call ([LLM Rule 11](/getting-started/llm-rules/#11-a-judgement-call-is-the-admins-make-it-a-setting)), which is why the status comes from a hook and not from the registration.
+
+**What the shell guarantees:**
+
+- **It never traps the user.** A chooser that fails to load or throws shows a line saying so and a **Continue** button. A `useStatus` that throws counts as `'never'`.
+- **It never keeps the app waiting for long.** While a status is on its way (`isLoading`), the app is held back behind a loading state so it doesn't flash up and then get covered, for 4 seconds at most. After that the app opens, and a late answer does not pull it away.
+- **It never drops what the user was doing.** Opened on demand, the app underneath stays mounted with its state (a half-filled form is still there on Cancel); it is only made inert, so the keyboard and screen readers stay in the screen.
+- **One at a time, in `order`,** when more than one screen is registered.
+
+**Rules for a start screen:** draw the choices only (the shell draws the heading and Cancel); always offer a way on (a "work without one" where that makes sense); save the choice yourself before calling `onDone`; and never mount a full-screen chooser of your own from a shell-init component.
+
+| Method / Hook | Description |
+|--------|-------------|
+| `startScreenRegistry.register(screen)` | Add a screen: `{ id, moduleId?, order?, title, description?, switchLabel?, switchIcon?, component, useStatus }` |
+| `openStartScreen(id)` | Open a screen over the app. Answers `false` when no screen has that id |
+| `closeStartScreen()` | Close the screen that was opened on demand |
+| `useStartScreenRegistry()` | The registered screens, sorted by `order` |
+
 ---
 
 ## Backend Registries
@@ -1647,6 +1754,8 @@ When the app imports the feature (in `main.tsx` or `app.ts`), registrations happ
 | `styleRegistry` | Runtime CSS + components.json contributions | BaseRegistry |
 | `shellInitRegistry` | Post-auth init components mounted in the shell | BaseRegistry |
 | `componentRegistry` | Cross-module embeddable component slots | BaseRegistry |
+| `quickAccessRegistry` | Sources of what the user has pinned, for the navigation's Quick access section (v2.19.0) | BaseRegistry |
+| `startScreenRegistry` | Full-screen choosers the shell shows before the app, or over it on demand (v2.19.0) | BaseRegistry |
 | `filterRegistry` | Data transformation | Custom |
 | `actionRegistry` | Side effects | Custom |
   </TabItem>
