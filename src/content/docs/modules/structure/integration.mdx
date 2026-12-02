@@ -1438,7 +1438,7 @@ Every hook's `Context` below is a **named, exported interface** in Structure's `
 | `structure.nodeType.proposed` | `{ userId, proposal }` | A node type proposal is created (awaiting admin approval) |
 | `structure.nodeType.proposalApproved` | `{ userId, actorId, proposalId, nodeType, scope }` | A proposal is approved (fires alongside `structure.nodeType.created`). `userId` is the proposing user and `actorId` the reviewer — the same in-process, different when an admin reviews another user's proposal |
 | `structure.nodeType.proposalRejected` | `{ userId, actorId, proposalId, slug, config, meta }` | A proposal is rejected — the row is deleted; the full proposed config rides on the payload. `userId` / `actorId` as for approval |
-| `structure.nodeType.updated` | `{ userId, slug, changes }` | A node type is updated, including by a stage source's `stages.registerTypeStages` or `stages.releaseTypeStages` (v1.40.0+), where `userId` is the acting id |
+| `structure.nodeType.updated` | `{ userId, slug, changes }` | A node type is updated, including by a stage source's `stages.registerTypeStages` or `stages.releaseTypeStages` (v1.40.0+), where `userId` is the acting id. A level change (v1.129.57) fires it for the primary scope node type too, when its Scoped types change |
 | `structure.nodeType.deleted` | `{ userId, slug, purgedNodes? }` | A node type is deleted. Its entries already in Deleted are permanently removed with it, and `purgedNodes` counts them |
 | `structure.nodeType.sharingChanged` | `{ userId, slug, sharing }` | A type starts (`'enabled'`) or stops (`'disabled'`) being global (every user sees its entries) — fired by create, update, the admin configuration import and `importNodeTypes` |
 | `structure.nodeType.imported` | `{ userId, stats, mode, stagesKept?, fieldsKept? }` | Node types are imported (`merge` or `replace`) in process through `structureService.importNodeTypes` — the path modules seed their types with. `stagesKept` (v1.40.0+) lists the types whose stage set the import kept because a live stage source supplies it; `fieldsKept` (only when there are some) the types whose live field-source set it kept |
@@ -1619,7 +1619,7 @@ Then pass that array as `excludeNodeTypes` on every retrieval call:
 
 ### Global Node Types: Read Across Users, Write User-Only (v1.34.27+)
 
-An admin can make a node type **global** with **Global: every user sees its entries** in the Scope section of its admin form — `primaryScope.global: true` on `NodeTypeConfig`. Any module that reads nodes, search results, or retrieval results has to account for this, even if your own module never sets the flag: on a global type the rows Structure hands back are no longer guaranteed to be the caller's own. See [Configuration](/modules/structure/configuration/) for turning it on and [Usage](/modules/structure/usage/) for what an end user sees.
+An admin can make a node type **global** with **Who sees its entries: Every user** in the Scope section of its admin form (v1.129.57; a switch, **Global: every user sees its entries**, before) — `primaryScope.global: true` on `NodeTypeConfig`. Any module that reads nodes, search results, or retrieval results has to account for this, even if your own module never sets the flag: on a global type the rows Structure hands back are no longer guaranteed to be the caller's own. See [Configuration](/modules/structure/configuration/) for turning it on and [Usage](/modules/structure/usage/) for what an end user sees.
 
 The whole contract is one sentence: **every user reads a global type's entries, and only the user an entry belongs to changes it.**
 
@@ -2692,7 +2692,7 @@ Without `appLevel`, `createNodeType(userId, config)` writes the `userId` straigh
 </Aside>
 
 <Aside type="note" title="App-level is not global">
-A `userId: null` type row is an app-level **configuration** — every user sees the same type definition, but each still has their own private entries of it. That's different from the **Global: every user sees its entries** switch (`primaryScope.global`), which makes the *entries* readable across users. Seeding with `importNodeTypes` gives you the app-level row that switch requires. A seed payload that leaves `primaryScope.global` unset never makes the entries global, and it should stay that way — leave the switch to the admin. (A payload that *does* set it is a full global switch, guards and all.) See [Global Node Types](#global-node-types-read-across-users-write-user-only-v13427) above for what it changes for consumers.
+A `userId: null` type row is an app-level **configuration** — every user sees the same type definition, but each still has their own private entries of it. That's different from **Who sees its entries: Every user** (Global, `primaryScope.global`), which makes the *entries* readable across users. Seeding with `importNodeTypes` gives you the app-level row that setting requires. A seed payload that leaves `primaryScope.global` unset never makes the entries global, and it should stay that way — leave the switch to the admin. (A payload that *does* set it is a full global switch, guards and all.) See [Global Node Types](#global-node-types-read-across-users-write-user-only-v13427) above for what it changes for consumers.
 </Aside>
 
 <Aside type="note" title="Don't seed hierarchy rules">
@@ -2722,6 +2722,22 @@ const structure = serviceRegistry.get('structure');
 // An app-level type every user can use, each with their own entries
 await structure.createNodeType('my-module-init', config, { appLevel: true, isSystem: true });
 ```
+
+### A type's level: who sees its entries (v1.129.57)
+
+A type's level is **Global**, **Shared** or **Scoped** (see the [Glossary](/reference/glossary/)). It is read from the type's `primaryScope.global` and the primary scope node type's `primaryScope.scopedTypes` (the rules are on the [JSON reference](/modules/structure/json-reference/#who-sees-its-entries-v112957)). To change it, set the level, not the two settings one at a time:
+
+| Method | What it does |
+|--------|--------------|
+| `setTypeLevel(userId, slug, level)` | Sets `level`: `'global'`, `'shared'` or `'scoped'`. The same as `updateNodeType(slug, userId, {}, { level })`, which is what the type form's save does. Returns the type's config |
+| `getTypeLevel(userId, slug, { isAdmin, isSystem })` | `{ level, entries, filed }`: the level as stored (`null` for the primary scope node type and connections), the type's live entries, and how many are filed in a primary scope. Needs `isAdmin` or `isSystem`, or it is a `403` |
+| `createNodeType(userId, data, options)`, `updateNodeType(slug, userId, data, options)` | Take `options.level` as well |
+
+- **One transaction.** The type's `global` flag goes through every check a change to it gets: the slug clash, other users' entries, values kept in each primary scope, secrets. The primary scope node type's `scopedTypes` is changed in the same transaction, with its row locked first and its other settings kept. A refusal changes neither type.
+- **Both hooks.** `structure.nodeType.updated` fires for the type, and for the primary scope node type when its list changed, each with an audit line.
+- **One primary scope node type.** The level is read against the first one marked primary and switched on, in the type list's order. A type that another one with its wall on lists reads `'scoped'`, and can't be made `'shared'` until that one drops it.
+- **`setTypeScoped(userId, slug, primarySlug, scoped)`** stays, for changing one primary scope node type's list. Since v1.129.57 it refuses to take out a type that is also scoped through a type it is based on, and does nothing (`changed: false`) when scoping one already scoped that way.
+- **In the browser,** `structureService.getTypeLevel(slug)` reads it (`TypeLevelInfo`), and `CreateNodeTypeOptions` takes `level`.
 
 ### Namespaced Metadata Writes
 
