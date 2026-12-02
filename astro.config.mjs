@@ -81,6 +81,10 @@ export default defineConfig({
               slug: "getting-started/error-tracking",
             },
             { label: "LLM Rules", slug: "getting-started/llm-rules" },
+            {
+              label: "Responsibilities Map",
+              slug: "getting-started/responsibilities",
+            },
           ],
         },
         {

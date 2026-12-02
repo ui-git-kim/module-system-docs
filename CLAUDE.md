@@ -44,7 +44,8 @@ src/content/docs/
 │   ├── neon-setup.mdx           # Database setup
 │   ├── aws-kms-setup.mdx        # AWS KMS envelope-encryption setup
 │   ├── cloudflare-edge.mdx      # Cloudflare edge deployment
-│   └── llm-rules.mdx            # LLM rules (authoritative)
+│   ├── llm-rules.mdx            # LLM rules (authoritative)
+│   └── responsibilities.mdx     # Responsibilities map: who owns what, what already exists
 ├── starter-template/            # Starter template docs
 │   ├── index.mdx
 │   ├── create-script.mdx
