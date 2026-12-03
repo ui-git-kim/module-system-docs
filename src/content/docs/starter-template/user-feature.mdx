@@ -69,6 +69,7 @@ frontend/src/features/user/
 ├── settings-pages.registration.ts  # Registers settings pages
 ├── hooks/
 │   ├── useUserProfile.tsx          # Profile context and hook
+│   ├── useReportTimeZone.ts        # Tell the server this browser's time zone (v2.19.2)
 │   └── useStorageUsage.ts          # Storage usage query + refresh (v2.14.0)
 ├── lib/
 │   ├── auth-call-errors.ts         # Neon Auth failures + "Sign in again" (fresh-session 403) (v2.14.2)
@@ -79,6 +80,7 @@ frontend/src/features/user/
 │   ├── preferences-mutation.ts     # Profile query key + ordered profile/preference saves
 │   ├── session-rows.ts             # Active sessions rows (current = row id), row sign-out, device names (v2.14.2)
 │   ├── storage-usage-view.ts       # What the Storage section shows (v2.14.0)
+│   ├── time-zone-choice.ts         # What is reported, and what counts as a pick (v2.19.2)
 │   └── timezones.ts                # Time-zone list, built once per session
 ├── services/
 │   └── user.service.ts             # API client
@@ -105,6 +107,9 @@ backend/src/features/user/
 ├── user.types.ts                   # Types and Zod schemas
 ├── user.service.ts                 # Business logic
 ├── user.routes.ts                  # API endpoints
+├── user-time-zone.ts               # getUserTimeZone(): a user's time zone, for server code (v2.19.2)
+├── time-zone-settings.ts           # The admin's default time zone (v2.19.2)
+├── time-zone.admin.routes.ts       # /api/v1/admin/time-zone/settings (v2.19.2)
 ├── account-deletion.ts             # Pending-deletion lock + retry
 ├── route.registration.ts           # Route registry
 ├── service.registration.ts         # Service registry
@@ -230,7 +235,8 @@ Preferences are stored as JSON and support partial updates:
 ```typescript
 interface UserPreferences {
   theme?: 'light' | 'dark' | 'system';
-  timezone?: string;
+  timezone?: string;             // the zone the user picked
+  deviceTimezone?: string;       // the zone their browser reported, while none is picked (v2.19.2)
   language?: string;
   avatarColor?: string;
   dashboardWidgets?: DashboardWidgetPreference[];
@@ -288,6 +294,39 @@ formatNumber(19.5, { style: 'currency', currency: 'AUD' }); // "$19.50"
 ```
 
 The examples show en-AU in Sydney. A language argument (`formatDateLong(at, 'en-US')`) overrides the language for one call. Invalid dates format as `''` instead of throwing during render. Code outside React can read the settings with `getLocaleSettings()`. A component that must re-render when they change calls `useLocaleSettings()`, as `DataTable` does, so its date, number, currency and percent columns follow the user too.
+
+#### The user's time zone on the server
+
+<Badge text="v2.19.2" variant="tip" /> Code that runs without a screen (an email, a sweep, "today" in an AI prompt) asks for the user's zone instead of reading preferences itself:
+
+```typescript
+import { getUserTimeZone, getUserTimeZones } from '../user/index.js';
+
+const timeZone = await getUserTimeZone(userId);          // 'Australia/Perth'
+
+// Today's date where the user is, as YYYY-MM-DD:
+const today = new Intl.DateTimeFormat('en-CA', { timeZone }).format(new Date());
+
+// Several users (a sweep): one read for all of them.
+const zones = await getUserTimeZones(userIds);           // Map of user id to time zone
+```
+
+The answer is the first of these the server can format in:
+
+| | Where it comes from | Saved as |
+|-|---------------------|----------|
+| 1 | The zone the user picked (Settings → Personal information) | `preferences.timezone` |
+| 2 | The zone their browser last reported | `preferences.deviceTimezone` |
+| 3 | The admin's **Default time zone** (Admin → Branding → Time zone; starts at Sydney) | The admin settings store, row `_time_zone` |
+
+- **The app fills in the second one by itself.** When the profile loads and the user hasn't picked a zone, `useReportTimeZone` saves the browser's, if the server doesn't already have it. A user with devices in two zones is in the one they last opened the app on.
+- **It is not collected once the user has picked one**, and it never overwrites the pick.
+- **It isn't the user's doing**, so a save carrying only `deviceTimezone` doesn't fire `user.preferencesUpdated` and leaves no line in their Activity.
+- **A failed database read throws**, so work that depends on the hour can wait and try again instead of running at the wrong one.
+- If you already hold the preferences, `timeZoneFromPreferences(preferences)` answers without a read, or `null` when they give none.
+- To check a time zone you were given, use `isValidTimeZone()` from `lib/time-zone.js`.
+
+On a screen, keep using `lib/locale.ts` and `lib/date-format.ts`. When a browser can't say which zone it is in (rare), screens use Sydney, not the admin's default.
 
 **Saves run in order (v2.13.1).** Every preference save shares one TanStack Query mutation scope (`scope: { id: 'user-preferences' }`), so saves run one at a time in the order they were made. A colour change followed by a time-zone change can't land the wrong way round. The server answers with `{ preferences }` only (the merged preferences, not the whole profile), and the hook merges that into the cached profile. `updatePreferences()` still resolves to the full, updated `UserProfile`, so callers don't change.
 
