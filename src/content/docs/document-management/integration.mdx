@@ -1027,7 +1027,7 @@ An admin manages the mapping on `/admin/documents` (the **Node-type upload folde
 | `PUT` | `/node-upload-locations` | admin — body `{ nodeType, folderTemplate }` (upsert) |
 | `DELETE` | `/node-upload-locations/:nodeType` | admin |
 
-The template supports these variables. The **single-segment** variables describe the node itself; each value is reduced to one safe path segment (separators collapsed, traversal neutralised):
+The template takes these variables, each describing the node itself:
 
 | Variable | Resolves to |
 |----------|-------------|
@@ -1035,17 +1035,15 @@ The template supports these variables. The **single-segment** variables describe
 | `{nodeId}` | the node's id |
 | `{nodeName}` | the node's name (falls back to title / label) |
 
-The **hierarchy** variables mirror the node's position in the Structure tree. They read the node's ancestor chain from the Structure service (`getNodePath`), sanitise **each** ancestor name the same way, and join the segments with `/` — so a single variable can expand to a nested folder path:
+Since v1.28.0 it also takes **any of Structure's merge tokens**, so the admin names the folder after the entry's own values or the link they choose: a field (`{status}`), a linked entry's field (`{client->name}`), the entries of a type that link to it (`{by:matter.client->name}`) or a connection (`{connection:works-with->name}`). Document Management reads them in one `resolveTemplate(nodeId, template, userId)` call, as the person, so secret fields come out blank and only entries they can read count. At most ten merge tokens are read for one folder. Without Structure's `resolveTemplate`, or when the read fails, they come out blank and the upload still goes ahead.
 
-| Variable | Resolves to |
-|----------|-------------|
-| `{nodePath}` | the full path from the root down to **and including** the node (e.g. `Clients/Acme/Contracts`) |
-| `{parentPath}` | the ancestors only, root → parent (empty for a root node) |
-| `{parentName}` | the immediate parent's name (empty for a root node) |
+Every value is reduced to one safe folder name (slashes collapsed to `-`, traversal neutralised), so a value never adds a folder level: only the template's own `/` do. A list value (`Ann, Bob`) stays one folder name.
 
-Because every segment is individually sanitised and the whole result is canonicalised (and kept inside the user's own folder on the app storage), even a deep or maliciously named path can never escape the user's namespace. The hierarchy variables are resolved only when a template uses one, and degrade to empty when Structure is absent or the installed version does not expose `getNodePath`.
+The whole result is canonicalised and kept inside the user's own folder on the app storage, so a crafted value can never escape the user's namespace.
 
-Set `nodeType` to `*` for a catch-all default. Examples: `{nodeType}` (a flat per-type folder — `client/…`), `Clients/{nodeName}` (a per-node subfolder under a fixed root), or `{nodePath}` (reproduce the whole Structure tree as folders — `Clients/Acme/Contracts/…`).
+**`{nodePath}`, `{parentPath}` and `{parentName}` no longer work** (v1.28.0). They read the entries Structure had filed above this one, which Structure is removing. `PUT /node-upload-locations` refuses a template that uses them, with what to write instead. `GET /node-upload-locations` gives each row `oldVariables` (the ones it still uses, as written), and the admin page flags those rows and any module default that uses them. Until a setting is edited, `{nodePath}` reads as the node's own name and the other two as nothing, which is what they gave for an entry that stands on its own.
+
+Set `nodeType` to `*` for a catch-all default. Examples: `{nodeType}` (a flat per-type folder — `client/…`), `Clients/{nodeName}` (a per-node subfolder under a fixed root), or `Clients/{client->name}/{nodeName}` (each matter in its client's folder).
 
 A consumer routes an upload into the node's folder by passing `nodeId` to `uploadToDefault` (or `?nodeId=` on `POST /upload`); the Structure **Upload File** action already does. An explicit `opts.folder` still wins; otherwise the node-type template resolves the folder:
 
@@ -1115,7 +1113,7 @@ Add it as a side-effect import in your feature's `index.ts` (before the public e
 | 3 | Admin **`*`** catch-all mapping |
 | 4 | Module **`*`** catch-all registration (highest `order`) |
 
-So a module supplies defaults the admin can always override, and a module's specific default still beats an admin's generic `*`. `register()` is idempotent per `(moduleId, id)` — re-running boot never duplicates. The registry is in-memory: when a module isn't loaded, its defaults are simply absent (nothing to clean up). The admin page lists module-provided defaults read-only (**"provided by …"**) with an **Override** action. The registered `folderTemplate` flows through the **same** sanitisation and namespace guard as an admin template — it can never escape a user's namespace.
+So a module supplies defaults the admin can always override, and a module's specific default still beats an admin's generic `*`. `register()` is idempotent per `(moduleId, id)` — re-running boot never duplicates. The registry is in-memory: when a module isn't loaded, its defaults are simply absent (nothing to clean up). The admin page lists module-provided defaults read-only (**"provided by …"**) with an **Override** action. The registered `folderTemplate` is written like an admin's (merge tokens included) and flows through the **same** sanitisation and namespace guard — it can never escape a user's namespace. A registration that still uses `{nodePath}`, `{parentPath}` or `{parentName}` is kept, read the same fallback way, logged as a warning and flagged on the admin page.
 
 ---
 
@@ -1461,10 +1459,10 @@ From a browser, `POST /api/v1/document-management/generation/documents` with `{ 
 
 How it works:
 
-- **Reads go through Structure, as the person.** Every value comes from Structure's `resolveTemplate(nodeId, template, userId)`, batched under its 2,000-character limit, so Structure's access rules apply and secret fields read as blank. Document Management never uses the node's unsealed data. A merge token Structure cannot read comes out blank, with a warning. The children for a loop come from `getNodeChildren`.
+- **Reads go through Structure, as the person.** Every value comes from Structure's `resolveTemplate(nodeId, template, userId)`, batched under its 2,000-character limit, so Structure's access rules apply and secret fields read as blank. Document Management never uses the node's unsealed data. A merge token Structure cannot read comes out blank, with a warning. A list's entries come from Structure's own `{field->id}`, `{by:type.field->id}` or `{connection:slug->id}` token, read in the same call as the entry's other values, so it holds only entries the person can read (v1.28.0). A template with an old `{#children…}` list is refused before anything is read.
 - **It needs Structure's `getNode` and `resolveTemplate`.** Without them the call fails with a `400` that says so. `getMergeFieldSchema` and `listNodeTypes` are used by the automatic summary when present.
 - **The document is stored like a reference upload.** It goes through `uploadToDefault(userId, fileName, bytes, { nodeId, reference: true })`, so it lands in the upload folder set for the node's type and gets a new `documentId` every time, then it is linked to the node (`linkType: 'attachment'`). The usual `documents.document.uploaded` (with `documentId` and `nodeId`) and `documents.document.linked` events fire, then `documents.document.generated`.
-- **Limits.** One document lists at most 500 nodes and makes at most 1,500 `resolveTemplate` calls; past either, the rest is left out or blank, with a warning. A loop lists at most 200 nodes and loops nest at most 3 deep.
+- **Limits.** One document lists at most 500 nodes and makes at most 1,500 `resolveTemplate` calls; past either, the rest is left out or blank, with a warning. A list shows at most 200 entries and lists nest at most 3 deep.
 - **Who may use which Word template.** Word templates are added by admins only (the **Word templates** tab of `/admin/documents`). Anyone signed in can use an enabled template for the node's type, or an any-type (`*`) one, on a node they can open. A template for another type is refused with a `400`; a disabled or missing template is a `404`, and so is a node the person cannot open.
 - **File name.** The template's pattern, filled in with the same merge tokens. Without one it is `<record> - <template>.docx`, and the summary is `<record> - Summary.docx`.
 
