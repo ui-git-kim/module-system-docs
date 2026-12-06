@@ -165,29 +165,33 @@ interface RunStream {
 
 **The promise settles after every check has passed**, just before the provider call. So a refusal — `spend-limit-reached`, `usage-limit-reached`, `model-unpriced`, any resolution refusal — is **thrown by `stream()` itself**, exactly as `run()` throws it, before any event. So is an attachment link that would be refused (an unsafe address, too many links). An HTTP route can still answer 409 or 400 with a normal error body before it starts streaming. Only a download that fails is found later, and it arrives as an `error` event.
 
-**The events.** One `start`, then `text-delta` events as the answer is written (with `status` events between them since v1.80.0), then exactly one `finish` or one `error`.
+**The events.** One `start`, then `text-delta` events as the answer is written (with `status` events between them since v1.80.0, and the model's own thinking before and between them since v1.81.36 when the operation sends it), then exactly one `finish` or one `error`.
 
 ```ts
 type RunStreamEvent =
   | { type: 'start'; ref: string; operationId: string; modelRecordId: string; requestedModelId: string; streamed: boolean }
   | { type: 'text-delta'; delta: string }
   | { type: 'status'; status: 'thinking' | 'searching' | 'writing'; tool?: string }   // v1.80.0
-  | { type: 'finish'; outcome: 'ok' | 'cancelled'; text: string; structured: unknown; sections?: Record<string, unknown>; citations?: Citation[]; feedback: Feedback; audit: RunAudit }
+  | { type: 'reasoning-delta'; delta: string }   // v1.81.36: the model's visible thinking
+  | { type: 'reasoning-end' }                    // v1.81.36: a block of thinking ended
+  | { type: 'finish'; outcome: 'ok' | 'cancelled'; text: string; structured: unknown; sections?: Record<string, unknown>; citations?: Citation[]; cited?: CitedAnswer; formatted?: FormattedCitations; reasoning?: string; feedback: Feedback; audit: RunAudit }
   | { type: 'error'; ref: string; code: string; reason: string | null; message: string; retryable: boolean };
 
 interface RunStreamResult {
   outcome: 'ok' | 'cancelled';
-  result: { text: string; structured: unknown; sections?: Record<string, unknown> };
+  result: { text: string; structured: unknown; sections?: Record<string, unknown>; citations?: Citation[]; cited?: CitedAnswer; formatted?: FormattedCitations; reasoning?: string };
   feedback: Feedback;
   audit: RunAudit;
 }
 ```
 
-- **Skip event types you don't know.** More will be added (reasoning, tool calls, sources); this rule is what lets them arrive without breaking anyone.
+- **Skip event types you don't know.** More will be added (tool calls, sources); this rule is what let the thinking events arrive in v1.81.36 without breaking anyone.
 - `start.ref` is the ledger id the call's row will have, made before the call — the same id that ends up in `feedback.ref`.
 - `finish.text` is the answer the user read: every `text-delta` joined. `feedback` and `audit` are what `run()` returns, with `audit.streamed` and `audit.cost`.
 - **`status` (v1.80.0)** says what the model is doing, each time it changes: `thinking` when a request starts (and again after a tool ran), `searching` while a tool runs (`tool` is its name, as `audit.toolsRun` names it — never its input), `writing` just before the first text. A chat screen can show it before the words arrive. It starts after `start`: the context is built before `stream()` resolves.
 - **`finish.sections` (v1.80.0)** holds the operation's [extra sections](#runresult), when it declares any. They are written after the answer, so they arrive here, never as text.
+- **`reasoning-delta` and `reasoning-end` (v1.81.36)** carry the model's own visible thinking as the provider sends it: Anthropic's summarised thinking, OpenAI's reasoning summary, Gemini's thought summary. They come only when the operation's [**Send the model's thinking to the app**](/modules/ai-core/configuration/#send-the-models-thinking-to-the-app-v18136) is on and the call thinks (a Thinking level of Low, Medium or High, from the dial or the user's pick). The model thinks in blocks, one before a tool step and one after it: `reasoning-end` closes a block, so start a new paragraph there. `finish.reasoning` and `result.reasoning` hold the whole thinking, a blank line between blocks. The `status` events still come as before. With the setting off, nothing changes. A provider that cannot stream sends the whole thinking as one `reasoning-delta` before the answer.
+- **`RunStreamResult.result`** carries `citations`, `cited`, `formatted` and `reasoning` as `finish` does (`cited` and `formatted` were left out of it before v1.81.36).
 - `error` carries AI Core's own message (provider prose never reaches it). The call's row is written either way.
 
 **What streams.**
@@ -798,7 +802,7 @@ interface OperationInfo {
   variables: OperationVariable[];     // the declared prompt variables (v1.58.0)
   category: OperationCategory;        // 'task' | 'check' | 'system-prompt' | 'router' (v1.64.0)
   routes: string[] | null;            // a router's route names; null for any other category (v1.64.0)
-  thinking: { level: ThinkingLevel | null; userChoices: ThinkingLevel[] };  // v1.80.0
+  thinking: { level: ThinkingLevel | null; userChoices: ThinkingLevel[]; sentToApp: boolean };  // v1.80.0; sentToApp v1.81.36
   extraSections: ExtraAnswerSection[];  // v1.80.0: what result.sections holds
   citations: boolean;                   // v1.81.0: result.citations comes back
   citationFormat: string | null;        // v1.81.14: the format result.formatted is written in
@@ -871,7 +875,7 @@ interface OperationVariable {
 
 **Categories (v1.64.0).** `category` says what kind of job the operation is, so a consumer can find the **checks** and **routers** it may call: `task` does a job (the default), `check` judges another operation's answer against its source, `system-prompt` is the standing frame other operations fold in (it never runs on its own), and `router` picks which route should handle a request. For a router, `routes` lists the route names in order — they are the `enum` of its output schema's `route` field, the one place they are stored (`[]` while it lists none yet); for every other category `routes` is `null`. A Check built from the admin's starting shape answers `{ passed, score, issues, cannotJudge }` and a Router answers `{ route, reason }` — but the shape is a starting point the admin can edit, so read the operation's schema if your code depends on it. A Check that answers `cannotJudge: true` has not passed: treat it as a named gap, never as a pass. See [Operation categories](/modules/ai-core/configuration/#operation-categories-v1640).
 
-**Thinking (v1.80.0).** `thinking.level` is the operation's own [Thinking](/modules/ai-core/configuration/#execution-dials) dial (`null` = the model's own default). `thinking.userChoices` lists the levels a user may pick, in order from `off` to `high`; `[]` means users cannot choose. A chat app shows a dropdown of `userChoices` and passes the pick as `RunOptions.userSelectedThinking`.
+**Thinking (v1.80.0).** `thinking.level` is the operation's own [Thinking](/modules/ai-core/configuration/#execution-dials) dial (`null` = the model's own default). `thinking.userChoices` lists the levels a user may pick, in order from `off` to `high`; `[]` means users cannot choose. A chat app shows a dropdown of `userChoices` and passes the pick as `RunOptions.userSelectedThinking`. `thinking.sentToApp` (v1.81.36) says the admin lets the operation send the model's visible thinking (`result.reasoning`, and `reasoning-delta` events on a [stream](#stream)). It comes only on a call that thinks: a level of `low`, `medium` or `high`, from `level` or the user's pick. With `sentToApp` false, or a level of `off` or `null`, an app can say the operation won't show its thinking.
 
 **Extra sections (v1.80.0).** `extraSections` lists the parts of the reply the operation hands back beside the answer, as `result.sections` (see [`RunResult`](#runresult)). Read it to know which sections to expect, and fall back to your own way of doing that work when a section is absent.
 
@@ -1189,11 +1193,14 @@ interface RunResult<T = unknown> {
     structured: T | null;   // present when the operation declares a schema
     sections?: Record<string, unknown>;  // v1.80.0: the extra sections, when the operation declares any
     citations?: Citation[];              // v1.81.0: when the operation asks for citations
+    reasoning?: string;                  // v1.81.36: the model's visible thinking, when the operation sends it
   };
   feedback: Feedback;
   audit: RunAudit;
 }
 ```
+
+**The model's thinking (v1.81.36).** When the operation's [**Send the model's thinking to the app**](/modules/ai-core/configuration/#send-the-models-thinking-to-the-app-v18136) is on and the call thinks (Thinking Low, Medium or High), `result.reasoning` holds the model's own visible thinking, as the provider sent it, a blank line between blocks. It is only what the provider shows: Anthropic's summarised thinking, OpenAI's reasoning summary, Gemini's thought summary. AI Core makes none up, and hidden reasoning a provider does not show never arrives. It is returned, never kept: not in the ledger, the review queue or a flow's saved state. A call that came back with none names `thinking-not-shown:<why>` in `feedback.missing`.
 
 Unchanged in v1.72.0. With [JSON answer sections](/modules/ai-core/prompt-assembly/#json-answer-sections-v1720), `result` holds the answer section only: a string answer is `text` (with `structured` null), an answer with fields is `structured` — validated against the operation's schema, as before — with `text` being that answer as JSON (so a key the schema doesn't declare, which the SDK drops, is not in it). The check report is never part of the result. On **Plain text**, `text` is the model's text as written, as before.
 
@@ -1304,6 +1311,7 @@ interface Feedback {
   - Primary scope wall gaps (v1.80.1), with the context's prefix inside a run: `space-not-confirmed` (global node types only were searched), `space-not-enforced` (a primary scope was named but primary scopes aren't kept apart for this user), `retrieval-wall-unavailable` / `retrieval-wall-failed` (nothing was searched), `retrieval-no-shared-types` (no global node type to search; `:<block>` when one block asked only for types that aren't global). On `retrieve()`, a search the wall held back takes the wall's gap as its `reason`. See [the primary scope wall](/modules/ai-core/integration/#the-primary-scope-wall-v1801).
   - Supplied-list and citation gaps (v1.81.0): `supplied-list-missing:<name>` / `supplied-list-empty:<name>` (with the context's prefix — a list a Supplied list block names that the call did not send, or sent empty), `supplied-list-unused:<name>` (a list sent that no block places), `citation-unresolved:<label>` (a label the answer cites that the call never gave; the first ten, then `citation-unresolved-more:<n>`), `citation-unreadable:<n>` (citation brackets that couldn't be read, such as `[S1-S3]`), `citation-web-unresolved:<n>` (v1.81.1: web addresses the answer cites that the search never returned, counted — the addresses are not kept) and `citations-suppressed-by-override` (the model was not told how to cite). `citation-instruction-unavailable` and `citation-instruction-web-unavailable` were removed in v1.81.8: the wording is a Response Format segment the admin places.
   - `thinking-unsupported` — the operation (or the user) asked for thinking, but the model's facts say it cannot think, so no level was sent. The ledger's parameter changes record it (`thinking`, sent `null`, rule `model-cannot-think`).
+  - `thinking-not-shown:<why>` (v1.81.36) — the operation sends its thinking to the app, but this call returned none. `thinking-off`: the call's Thinking level was Off, the model's default, or one the model cannot take. `none-sent`: it thought, but the provider sent no visible thinking.
 
   Self-check and answer-section gaps (v1.72.0). See [Disciplines & Guardrails → The check report](/modules/ai-core/disciplines-and-guardrails/#the-check-report-v1720). What the model found is never in `feedback`.
   - `self-check-failed:<numbers>` — the model's check report marks these disciplines as failed, e.g. `self-check-failed:D2` or `self-check-failed:D2,D4` (the numbers the prompt gave them). Only when the operation's fail setting is **Tell the app** (the default); it also sets `reason` to `self-check-failed` when no earlier reason is set, so test for the `self-check-failed:` prefix in `missing` rather than for the reason. With **Record only** nothing is added.
