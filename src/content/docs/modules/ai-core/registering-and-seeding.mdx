@@ -53,9 +53,42 @@ The consumer's side of the line follows the same logic. What a consumer contribu
 
 ## Seeding
 
-A consumer seeds its operations and prompt segments through the idempotent `ensure*` API. Both are **create-if-absent**: if the record already exists it is returned untouched, and an admin's later edits are never overwritten. The same surface also seeds content markers (`ensureMarker` — e.g. a chat consumer's `conversation-history` marker), eval cases (`ensureEvalCase`), the two "how" record kinds — **approaches** (`ensureApproach`) and **disciplines with their guardrails** (`ensureDiscipline`, which creates the discipline and its brake(s) in one transaction; `ensureGuardrail` attaches a brake to an existing discipline — a guardrail is its **measure** (`promptText`, *how you know you've done it*, see [Disciplines & Guardrails](/modules/ai-core/disciplines-and-guardrails/)); old `kind` and `config` fields are accepted and ignored (v1.73.0). A guardrail it would create with no measure is refused before anything is written (`guardrail-measure-missing`); an `ensureDiscipline` entry naming a guardrail that already exists is only attached, so it may give just the id) — and, when a consumer needs a role the built-ins don't cover, a novel **model purpose** (`ensurePurpose`) — all on the same create-if-absent terms. `ensureOperation` also carries the operation's declared **input contract** (`inputItems` — e.g. one instruction Message plus one marked upload flagged for injection risk), its **tool opt-ins** (`toolIds`), and its own inline **`objective` / `approaches` / `disciplines`** (the per-operation slots the admin editor exposes) — so a consumer seeds a whole decomposed operation from code in one call rather than authoring shared segments and hand-composing them in the admin.
+A consumer seeds its operations and prompt segments through the idempotent `ensure*` API. Both are **create-if-absent**: if the record already exists it is returned untouched, unless the call gives a `refresh` mode (below), and never once the admin has locked it. The same surface also seeds content markers (`ensureMarker` — e.g. a chat consumer's `conversation-history` marker), eval cases (`ensureEvalCase`), the two "how" record kinds — **approaches** (`ensureApproach`) and **disciplines with their guardrails** (`ensureDiscipline`, which creates the discipline and its brake(s) in one transaction; `ensureGuardrail` attaches a brake to an existing discipline — a guardrail is its **measure** (`promptText`, *how you know you've done it*, see [Disciplines & Guardrails](/modules/ai-core/disciplines-and-guardrails/)); old `kind` and `config` fields are accepted and ignored (v1.73.0). A guardrail it would create with no measure is refused before anything is written (`guardrail-measure-missing`); an `ensureDiscipline` entry naming a guardrail that already exists is only attached, so it may give just the id) — and, when a consumer needs a role the built-ins don't cover, a novel **model purpose** (`ensurePurpose`) — all on the same create-if-absent terms. `ensureOperation` also carries the operation's declared **input contract** (`inputItems` — e.g. one instruction Message plus one marked upload flagged for injection risk), its **tool opt-ins** (`toolIds`), and its own inline **`objective` / `approaches` / `disciplines`** (the per-operation slots the admin editor exposes) — so a consumer seeds a whole decomposed operation from code in one call rather than authoring shared segments and hand-composing them in the admin.
 
-> **An existing record is never touched — admin edits always win over consumer defaults.** Since v1.81.12, `ensureOperation`, `ensureSegment`, `ensureApproach`, `ensurePromptVariable` and `ensureContext` (and, since v1.81.14, `ensureCitationFormat`) take `refresh: 'if-seeded'`: a record still `seeded: true` (no admin edit) is brought up to the spec and stays seeded; once an admin edits it, it is left alone. Each returns `{ created, refreshed }` beside the record.
+> **An existing record is left alone unless the call says otherwise.** Each `ensure…` call takes an optional `refresh` that says what to do with a record that already exists:
+>
+> - **left out**: it is returned untouched, as always.
+> - **`'if-seeded'`** (v1.81.12): it is brought up to the spec while no admin has edited it (`seeded: true`), and left alone once one has.
+> - **`'replace-admin-edits'`** (v1.81.40): it is brought up to the spec even after an admin edit. The module's values win.
+> - **`'keep-admin-edits'`** (v1.81.40): it is brought up to the spec except the fields the admin changed, which keep the admin's values.
+>
+> A record the admin has **locked** ("Keep my changes" in its editor) is never changed by any of them. Since v1.81.40 every `ensure…` call takes `refresh` (`ensurePurpose`, `ensureDiscipline`, `ensureGuardrail`, `ensureEvalCase` and `ensureMarker` gained it), and returns `{ created, refreshed }` beside the record.
+
+### What the admin changed, and what the call did (v1.81.40)
+
+To tell what the admin changed, AI Core keeps a copy of each record as the module last wrote it (`ai_module_records`). A field whose value now differs from that copy is the admin's change. An `ensure…` call that created the record, or was given a `refresh`, returns a `report`:
+
+```ts
+interface ModuleWriteReport {
+  adminChanges: AdminChange[];   // each field the admin changed: { field, adminValue, moduleValue }
+  adminChangesKnown: boolean;    // false: edited before v1.81.40, so which fields can't be told
+  kept: string[];                // 'keep-admin-edits': the fields left as the admin had them
+  locked: boolean;               // the admin locked it: nothing was written
+}
+```
+
+- **`adminChanges` is what the admin had changed before this call**, so after `'replace-admin-edits'` it lists what the module just replaced. Tell your admin about it.
+- **With `'keep-admin-edits'`** a field the admin changed stays theirs and is reported again on the next call, until the admin changes it back or a call replaces it.
+- **The fields are the record's own.** An operation also has `segmentKeys`, `toolIds`, `objective`, `approaches` and `disciplines`, and a segment `approaches` and `disciplines`. A field is kept whole: an admin change anywhere in an operation's `objective` keeps its whole objective.
+- **A record seeded before v1.81.40** has no copy. While it is still `seeded`, its current state becomes the copy. Once an admin has edited it, their changes can't be told apart: `adminChangesKnown` is `false`, `'keep-admin-edits'` leaves it alone, and `'replace-admin-edits'` writes it (and keeps a copy from then on).
+- **What each kind brings up to the spec:** every field the spec gives, except: a purpose's kind never changes, and its default model changes only when given; a discipline's guardrails and a guardrail's attachments stay as they are; whether an eval case or marker is on stays the admin's.
+- **To ask before writing**, call [`getAdminChanges(kind, id)`](/modules/ai-core/service-api/#getadminchanges): the same `adminChanges`, the lock, and when the module last wrote it.
+
+```ts
+const r = await ai.ensureOperation({ ...mergeNotesSpec, refresh: 'keep-admin-edits' });
+if (r.report?.locked) log.info('the admin locked merge-notes; left as it is');
+else if (r.report && r.report.kept.length > 0) log.info({ kept: r.report.kept }, 'kept the admin\'s changes');
+```
 
 Run the seed at boot, from a registration/seed file. Because `ensure*` is idempotent, running it on every boot is safe — the second call is a no-op.
 
@@ -133,7 +166,7 @@ For an **embedding** operation, bind the `'embedding'` purpose and pass the vect
 | `foundationContextId` / `backgroundContextId` | `string` (optional; since v1.81.11 `backgroundContextIds`, a list, in order) | Create-time (v1.81.7): the [Context builders](/modules/ai-core/context-builder/) the operation uses. Each must exist and be of that kind; seed it first with `ensureContext`. |
 | `answerRetries` | `number` (optional) | Create-time (v1.80.0): how many times a `run()` asks again for a broken answer, 0–2. Omitted = 0. |
 | `userThinkingChoices` | `ThinkingLevel[]` (optional) | Create-time (v1.80.0): the Thinking levels a user may pick (`off` · `low` · `medium` · `high`); omitted = none. The operation's own level is `dials.thinking`. |
-| `refresh` | `'if-seeded'` (optional) | v1.81.12: bring an operation no admin has edited up to this spec (see above). |
+| `refresh` | `'if-seeded' \| 'replace-admin-edits' \| 'keep-admin-edits'` (optional) | v1.81.12, v1.81.40: bring an existing operation up to this spec (see [above](#what-the-admin-changed-and-what-the-call-did-v18140)). |
 | `disciplineCheck` | `'strong' \| 'soft'` (optional) | **Ignored since v1.72.0.** It set the tone of the one lead-in above the disciplines (v1.63.0); the tone now follows importance — see [Prompt Assembly](/modules/ai-core/prompt-assembly/#the-disciplines-section). Still accepted, so older seeding code keeps working. |
 
 **Built-in defaults (v1.81.8).** A new language operation starts with what the admin's create form gives one, each visible in the builder for the admin to change or remove: the first System Prompt created (as `systemPromptOperationId`), the built-in **Today's date** segment (`ai-core/date`, unless `segmentKeys` already holds a Date segment), and, with `citations: true`, the **How to cite** segment (plus **How to cite web results** when a tool in `toolIds` reaches the web). A System prompt or embedding operation gets none of them. There is no hidden default at run time.
@@ -162,6 +195,7 @@ Most consumers just bind a built-in purpose — the seeded roles exist on every 
 | `description` | `string` (optional) | An admin note: what this purpose is for. |
 | `kind` | `'language' \| 'embedding' \| 'image' \| 'rerank'` | The model modality this purpose draws from. Immutable once the purpose exists. |
 | `defaultModelId` | `string \| null` (optional) | An optional starting default for a non-embedding purpose; usually left unset for the host admin to wire (embedding purposes carry per-width defaults instead, so leave this `null`). |
+| `refresh` | `'if-seeded' \| 'replace-admin-edits' \| 'keep-admin-edits'` (optional) | v1.81.40: bring an existing purpose's name, description and (when given) default model up to this spec. Its kind never changes. |
 
 ### `ensureSegment` — `EnsureSegmentSpec`
 
@@ -173,7 +207,7 @@ Most consumers just bind a built-in purpose — the seeded roles exist on every 
 | `content` | `string \| null` (optional) | The prompt text. Omit for a slot whose payload is its members (approaches/disciplines) or its runtime context. |
 | `contentSource` | `'static' \| 'context'` (optional) | Whether the content is static prompt text or drawn from runtime context. |
 | `injectionRisk` | `boolean` (optional) | Flags the content as an injection risk (it may contain instructions), so AI Core sanitises and fences it as material. |
-| `refresh` | `'if-seeded'` (optional) | v1.81.12: bring a segment no admin has edited up to this spec. |
+| `refresh` | `'if-seeded' \| 'replace-admin-edits' \| 'keep-admin-edits'` (optional) | v1.81.12, v1.81.40: bring an existing segment up to this spec. |
 | `marker` | `string \| null` (optional) | The marker that wraps this segment's content items. |
 | `source` | `string \| null` (optional) | v1.81.10, for a context segment: where its material came from, in plain words (*the app's entries*), shown to the model beside it as `from: …`. |
 | `userId` | `string \| null` (optional) | An authorship pointer for a future per-user builder; nothing reads it yet. |
@@ -190,7 +224,7 @@ An **approach** is an unmeasured "how" — expertise, persona, reasoning style o
 | `name` | `string` | Admin-facing label. |
 | `promptText` | `string` | The text written into the prompt. |
 | `contentSource` | `'static' \| 'context'` (optional) | Default `static`. |
-| `refresh` | `'if-seeded'` (optional) | v1.81.12: bring an approach no admin has edited up to this spec. |
+| `refresh` | `'if-seeded' \| 'replace-admin-edits' \| 'keep-admin-edits'` (optional) | v1.81.12, v1.81.40: bring an existing approach up to this spec. |
 | `flavour` | `string \| null` (optional) | **Deprecated (v1.36.0)** — stored, never read. |
 | `userId` | `string \| null` (optional) | An authorship pointer for a future per-user builder; nothing reads it yet. |
 
@@ -210,10 +244,11 @@ A **discipline** is a measured "how": a rule plus at least one guardrail with a 
 | `target` | `string \| null` (optional) | v1.74.0. The measurable value the rule aims for; it fills the `{target}` gap in an attached guardrail's measure. A full stop at its end is dropped. |
 | `guardrails` | `Array<{ id; promptText? }>` | The discipline's guardrails, in order. One that does not exist yet is created with its measure (`promptText`), and one with no measure is refused before anything is written (`guardrail-measure-missing`). One that already exists is only attached, so its `id` is enough. Old `kind` and `config` fields are accepted and ignored (v1.73.0). With no guardrail that has a measure, the discipline is written into the prompt as an approach. |
 | `userId` | `string \| null` (optional) | An authorship pointer for a future per-user builder; nothing reads it yet. |
+| `refresh` | `'if-seeded' \| 'replace-admin-edits' \| 'keep-admin-edits'` (optional) | v1.81.40: bring an existing discipline's own fields up to this spec. Its guardrails stay as they are. |
 
 ### `ensureGuardrail` — `EnsureGuardrailSpec`
 
-A **guardrail** is a reusable measure — *how you know you've done it*. Create-if-absent by `id`, optionally attached to disciplines that already exist; an existing guardrail and its attachments are never touched. Returns `{ created, guardrail }`.
+A **guardrail** is a reusable measure — *how you know you've done it*. Create-if-absent by `id`, optionally attached to disciplines that already exist; an existing guardrail's measure changes only with a `refresh` mode, and its attachments never. Returns `{ created, guardrail }`.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -221,6 +256,7 @@ A **guardrail** is a reusable measure — *how you know you've done it*. Create-
 | `promptText` | `string \| null` | The **measure**. Required for a new guardrail: without one the call is refused (`guardrail-measure-missing`, an `IntegrityError`). It may leave a `{target}` gap that each discipline fills with its own target. |
 | `disciplineIds` | `string[]` (optional) | Disciplines to attach it to. Each must exist, or the whole call is refused and nothing is written. |
 | `kind` / `config` | (optional) | Accepted and ignored since v1.73.0. |
+| `refresh` | `'if-seeded' \| 'replace-admin-edits' \| 'keep-admin-edits'` (optional) | v1.81.40: bring an existing guardrail's measure up to this spec. What it is attached to stays as it is. |
 
 ### `ensureCitationFormat` — a citation format your app ships (v1.81.14)
 
@@ -228,7 +264,7 @@ Seeds a [citation format](/modules/ai-core/configuration/#citation-formats-v1811
 
 ### `ensurePromptVariable` — a `{token}` the prompt can use
 
-Declares a [prompt variable](/modules/ai-core/integration/#prompt-variables-v1490) in the catalogue, create-if-absent by `name`; an existing variable is never touched. The **value** still arrives at run time, in `RunOptions.variables`. Returns `{ created, variable }`.
+Declares a [prompt variable](/modules/ai-core/integration/#prompt-variables-v1490) in the catalogue, create-if-absent by `name`; an existing variable changes only with a `refresh` mode. The **value** still arrives at run time, in `RunOptions.variables`. Returns `{ created, variable }`.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -244,7 +280,7 @@ Declares a [prompt variable](/modules/ai-core/integration/#prompt-variables-v149
 
 ### `ensureContext` — a Context builder (v1.81.7)
 
-Creates a [Context builder](/modules/ai-core/context-builder/) if none has that `id`; an existing one is never touched, and an admin edit makes it the admin's. Takes `id`, `kind` (`foundation` · `background`), an optional `description` and `contextBudget`, and `blocks` (the config export's `contextBlocks` shape). Seed the segments and markers its blocks name first: a missing one is refused by name. Returns `{ created, context }`. See [Service API → ensureContext](/modules/ai-core/service-api/#ensurecontext).
+Creates a [Context builder](/modules/ai-core/context-builder/) if none has that `id`; an existing one changes only with a `refresh` mode (see above). Takes `id`, `kind` (`foundation` · `background`), an optional `description` and `contextBudget`, and `blocks` (the config export's `contextBlocks` shape). Seed the segments and markers its blocks name first: a missing one is refused by name. Returns `{ created, context }`. See [Service API → ensureContext](/modules/ai-core/service-api/#ensurecontext).
 
 Flows are the exception on the seed side: there is no consumer `ensureFlow`. A flow is composed in the admin from operations the way an operation is composed from libraries — see [Usage](/modules/ai-core/usage/#flows). The consumer's job for flows is on the register side, below.
 
