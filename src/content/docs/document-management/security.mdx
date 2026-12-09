@@ -7,7 +7,7 @@ sidebar:
 
 import { Aside, Tabs, TabItem, Card, CardGrid, Steps } from '@astrojs/starlight/components';
 
-Document Management is a **connector, not a storage system**. It connects to where your files already live (S3/R2, WebDAV, the local filesystem), browses and previews them, and keeps lightweight references in the database. Because file content never lives in the app's database, the security model is built around two ideas: **delegate each security layer to the provider that does it best**, and **encrypt the small amount of sensitive data the module does hold** (storage credentials) so it is useless even with full database access.
+Document Management is a **connector, not a storage system**. It connects to where your files already live (S3/R2, WebDAV, a Samba share, the local filesystem), browses and previews them, and keeps lightweight references in the database. Because file content never lives in the app's database, the security model is built around two ideas: **delegate each security layer to the provider that does it best**, and **encrypt the small amount of sensitive data the module does hold** (storage credentials) so it is useless even with full database access.
 
 This page explains the provider-delegated philosophy, walks through every security control the module implements, and covers the legal/evidence considerations that shaped the design.
 
@@ -229,7 +229,7 @@ The tunnel hostname is also why Local Connect passes the [Storage Endpoint Guard
 
 ## Storage Endpoint Guard (SSRF)
 
-A storage provider's endpoint (an S3 `endpoint` or a WebDAV `baseUrl`) is supplied by whoever adds the provider. The server then connects to it and streams the answer back through browse, download and the storage connection test. Without a guard, a signed-in user could aim a provider at a service only the server can reach, such as a cloud-metadata endpoint, an admin console on the loopback interface or a host on the internal network, and read it through the app. This is server-side request forgery (SSRF). Since v1.18.0 every outbound storage connection is checked against an address policy.
+A storage provider's endpoint (an S3 `endpoint`, a WebDAV `baseUrl` or a Samba server) is supplied by whoever adds the provider. The server then connects to it and streams the answer back through browse, download and the storage connection test. Without a guard, a signed-in user could aim a provider at a service only the server can reach, such as a cloud-metadata endpoint, an admin console on the loopback interface or a host on the internal network, and read it through the app. This is server-side request forgery (SSRF). Since v1.18.0 every outbound storage connection is checked against an address policy.
 
 ### Two layers, one classifier
 
@@ -261,6 +261,17 @@ The flag is server-owned. The validation schema strips any client-supplied value
 ### The app owner's opt-in
 
 `DOC_ALLOW_PRIVATE_ENDPOINTS=true` lets **every** provider, whoever saved it, reach loopback and private-network addresses. It suits a development deployment, or an app whose storage all lives on a private network the app owner runs. It defaults to `false`, is read when the backend starts (restart after changing it), and never unlocks the always-refused tier. See [Configuration](/document-management/configuration/#private-network-storage-endpoints).
+
+### Samba servers (v1.30.0+)
+
+A Samba provider names a server (`host`), not a URL, and the adapter opens its own connection rather than an HTTP request, so the guard checks it with two calls of its own in `adapters/endpoint-guard.ts`:
+
+- **Save time: `assertHostAllowed`.** On `POST /providers`, `PUT /providers/:id` and **Find shares** (`POST /providers/smb-shares`). The host must be a host name or an IP address (no scheme, port or path), and it must resolve now: unlike an HTTP endpoint, a Samba server that can't be found is refused (*"The server address could not be found."*). Every address it resolves to must be allowed, by the same tiers as above.
+- **Connect time: `resolveDialAddress`.** Each time the adapter connects, it resolves the host again, refuses it unless every address is allowed, and dials that one IP address. The name is never looked up again by the library, so a DNS answer can't point the connection somewhere else afterwards.
+
+Over the internet a Samba server **must sign and encrypt** every message (SMB 3 signing and encryption set to required), whatever the provider's `requireEncryption` says. A server that can't is refused, and told so (*"The server can't encrypt the connection (that needs SMB 3)…"*), not as a wrong password. On a private network it is the server's choice unless the provider sets `requireEncryption`. A share should still never be open to the internet: reach a NAS over a VPN, or through Local Connect.
+
+The rest is as for every provider: the password lives only in the encrypted config, a refused sign-in or a missing share gives fixed words (*"The server refused the user name or password."*, *"That share was not found on the server."*), and other failures go through `safeConnectionMessage`. Paths are joined under the share and a `..` part is refused (`PathTraversalError`); the `IPC$` share can't be chosen, **Find shares** leaves out hidden `$` shares, and a folder delete refuses the share itself.
 
 ### Client-safe connection errors
 
@@ -902,6 +913,7 @@ A consolidated lookup of every control described on this page.
 | Credential redaction | `toProviderResponse()` omits `config` | `document-management.service.ts` |
 | Tamper detection | GCM auth tag throws on modified ciphertext | `utils/encryption.ts` |
 | Outbound endpoint guard (SSRF) | Address classifier + guarded HTTP/HTTPS agents (every connection, redirect and DNS answer) + save-time `400 endpoint_not_allowed`; private networks only for admin-saved providers or `DOC_ALLOW_PRIVATE_ENDPOINTS` | `adapters/endpoint-guard.ts` |
+| Samba server address | Host checked at save (`assertHostAllowed`), then resolved, checked and pinned to one IP at each connect (`resolveDialAddress`); signing and encryption required over the internet | `adapters/endpoint-guard.ts`, `adapters/smb.adapter.ts` |
 | Client-safe connection errors | Fixed refusal text; network failures collapsed to one sentence; provider answers capped | `safeConnectionMessage()` in `adapters/endpoint-guard.ts` |
 | Caller principal | `device` / `admin` derived from the session only (`attachRole` / `requireAdmin`), never the body | `principalOf()` in the controller |
 | Device tokens on the shared store | Never given the rights of the user the app storage belongs to; kept to the user's own folder like any other user | `findOwnedProviderRow`, `getProviderRow` |
@@ -932,5 +944,5 @@ A consolidated lookup of every control described on this page.
 | `DOC_THUMBNAIL_CACHE_DIR` | No | `./data/doc-thumbnails` | On-disk thumbnail cache directory |
 
 <Aside type="note" title="Per-provider credentials are not env vars">
-Storage credentials (access keys, WebDAV passwords) are not environment variables — they live encrypted in `doc_storage_provider.config`. This lets you connect multiple providers of the same type, each with its own credentials, all protected by the single `DOC_ENCRYPTION_KEY`.
+Storage credentials (access keys, WebDAV and Samba passwords) are not environment variables — they live encrypted in `doc_storage_provider.config`. This lets you connect multiple providers of the same type, each with its own credentials, all protected by the single `DOC_ENCRYPTION_KEY`.
 </Aside>

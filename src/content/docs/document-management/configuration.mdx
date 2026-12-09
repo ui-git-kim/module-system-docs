@@ -168,7 +168,7 @@ See [Usage → Local Connect card](/document-management/usage/#local-connect-lin
 
 ## Private-network storage endpoints
 
-Since v1.18.0 the server checks every storage endpoint it connects to (an S3 `endpoint` or a WebDAV `baseUrl`) against an address policy, so a provider cannot be used to reach services on the server's own network. There are three tiers:
+Since v1.18.0 the server checks every storage endpoint it connects to (an S3 `endpoint`, a WebDAV `baseUrl` or, since v1.30.0, a Samba server's `host`) against an address policy, so a provider cannot be used to reach services on the server's own network. There are three tiers:
 
 | Tier | Examples | Allowed for |
 |------|----------|-------------|
@@ -200,7 +200,7 @@ Each browse request lists the whole folder (up to `MAX_FOLDER_LISTING`) and then
 
 ## Storage Adapter Configuration
 
-A **storage provider** is a saved storage connection to one external system. Its credentials are supplied as a typed `ProviderConfig` (plaintext on input, encrypted before it touches the database). Each provider type has its own config shape, and all three are defined in `document-management.types.ts`.
+A **storage provider** is a saved storage connection to one external system. Its credentials are supplied as a typed `ProviderConfig` (plaintext on input, encrypted before it touches the database). Each provider type has its own config shape, and all four are defined in `document-management.types.ts`.
 
 The `type` discriminator selects the shape and the adapter:
 
@@ -208,7 +208,8 @@ The `type` discriminator selects the shape and the adapter:
 export type ProviderConfig =
   | ({ type: 's3' | 'r2' } & S3ProviderConfig)
   | ({ type: 'webdav' } & WebDAVProviderConfig)
-  | ({ type: 'local' } & LocalProviderConfig);
+  | ({ type: 'local' } & LocalProviderConfig)
+  | ({ type: 'smb' } & SmbProviderConfig);
 ```
 
 When you create a provider, the controller wraps your config with the right `type`, encrypts it with `encryptConfig()`, and writes the ciphertext to `doc_storage_provider.config`. The plaintext is never persisted and is **redacted** from every API response (`toProviderResponse` omits `config` entirely).
@@ -216,7 +217,7 @@ When you create a provider, the controller wraps your config with the right `typ
 ```typescript
 export interface CreateProviderInput {
   name: string;
-  providerType: ProviderType;       // 's3' | 'r2' | 'webdav' | 'local'
+  providerType: ProviderType;       // 's3' | 'r2' | 'webdav' | 'local' | 'smb'
   config: ProviderConfig;           // plaintext on input; encrypted before persistence
   isDefault?: boolean;
   isReadOnly?: boolean;
@@ -231,6 +232,9 @@ export interface CreateProviderInput {
   </Card>
   <Card title="WebDAV" icon="external">
     ownCloud, Nextcloud, and NAS appliances. Basic auth or bearer token. Bytes are proxied through the backend.
+  </Card>
+  <Card title="Samba (SMB)" icon="seti:folder">
+    A NAS or Windows share on the server's network, over SMB 2.1 to 3.1.1. Pinned to one checked address; signed and encrypted over the internet.
   </Card>
   <Card title="Local" icon="laptop">
     Node `fs` adapter for development and the companion app. Locked to a base directory; path traversal is rejected.
@@ -375,6 +379,50 @@ const tokenConfig: WebDAVProviderConfig = {
 For Nextcloud/ownCloud, generate a dedicated **app password** rather than supplying the account login. It is scoped, revocable, and limits the blast radius if the encrypted config is ever exposed.
 </Aside>
 
+### Samba (SMB)
+
+The Samba adapter (`adapters/smb.adapter.ts`, v1.30.0+) connects straight to a share on a NAS (Synology, QNAP, TrueNAS) or a Windows computer, over SMB 2.1 to 3.1.1. It uses the `smb3-client` library (pure TypeScript, no native code; pinned to `0.2.0`), signs in with NTLMv2, and streams downloads and uploads. Like WebDAV, its files are streamed through the backend `/download` and `/preview` endpoints.
+
+```typescript
+/** Samba / Windows share connection details (stored encrypted). */
+export interface SmbProviderConfig {
+  host: string;                  // nas.local or 192.168.1.20: a host name or IP address only
+  port?: number;                 // default 445
+  share: string;                 // the share's name, e.g. photos
+  domain?: string;               // domain or workgroup; empty for the server's own users
+  username: string;
+  password?: string;
+  requireEncryption?: boolean;   // sign and encrypt everything, even on the network
+  allowPrivateNetwork?: boolean; // SERVER-SET ONLY: an admin approved a private-network server
+}
+```
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `host` | ✅ | The server's host name or IP address, without `smb://`, a port or a path. It must resolve when the provider is saved. |
+| `port` | — | The SMB port, `445` unless the server uses another. |
+| `share` | ✅ | The share to connect to: its name only, no slashes, at most 80 characters. `IPC$` is refused. **Find shares** in the Add Provider dialog lists the ones the user name can see. |
+| `domain` | — | The domain or workgroup. Leave it empty for a NAS's own users. |
+| `username` | ✅ | The user name the share is opened as. Use one that can reach only the folders the app needs. |
+| `password` | — | Its password (encrypted at rest). |
+| `requireEncryption` | — | Sign and encrypt every message, even on your own network (the server must speak SMB 3). A server reached over the internet always does, whatever this says. |
+| `allowPrivateNetwork` | — | **Never sent by a client.** Server-set when an admin saves a private-network server, as for S3 and WebDAV. |
+
+```typescript
+const nasConfig: SmbProviderConfig = {
+  host: '192.168.1.20',
+  share: 'photos',
+  username: 'documents-app',
+  password: '<password>',
+};
+```
+
+<Aside type="caution" title="Where the app runs">
+The server has to reach the share: on the same network as the NAS, or over a VPN. A NAS on the LAN is a private-network address, so only an admin signed in to the web app can add it (unless the app owner sets `DOC_ALLOW_PRIVATE_ENDPOINTS=true`). Never open a share to the internet (port 445) so a hosted app can reach it: an app in the cloud reaches a NAS through Local Connect or the NAS's own WebDAV instead.
+</Aside>
+
+**Find shares** calls `POST /providers/smb-shares` with the server, user name and password. It signs in, lists the shares, and closes the connection, saving nothing. Hidden shares (names ending in `$`) and non-disk shares are left out. It follows the same rules as saving a Samba provider: the adapter must be allowed, the user's storage policy applies, and the endpoint guard checks the address.
+
 ### Local Filesystem
 
 The local adapter (`adapters/local.adapter.ts`) is for **development and the companion app**. It uses Node `fs` and is restricted to a single base directory — every requested path is resolved and verified to stay inside the base. Traversal attempts (`../`, absolute paths, drive prefixes) are rejected rather than resolved.
@@ -402,7 +450,7 @@ The local adapter logs an informational message (`log.info`, not a warning) when
 
 ### The Adapter Factory
 
-Regardless of which provider type you save, the service decrypts the config, augments it with `type`, and asks the factory for a connected adapter. The `readOnly` flag is injected here, before any I/O — that is the single enforcement point for read-only mode (see below). The S3 and WebDAV adapters' `connect()` also re-checks that the endpoint is an `http(s)` URL, and their clients dial through the endpoint guard's HTTP and HTTPS agents, which check the address of every connection and redirect (see [Private-network storage endpoints](#private-network-storage-endpoints)).
+Regardless of which provider type you save, the service decrypts the config, augments it with `type`, and asks the factory for a connected adapter. The `readOnly` flag is injected here, before any I/O — that is the single enforcement point for read-only mode (see below). The S3 and WebDAV adapters' `connect()` also re-checks that the endpoint is an `http(s)` URL, and their clients dial through the endpoint guard's HTTP and HTTPS agents, which check the address of every connection and redirect (see [Private-network storage endpoints](#private-network-storage-endpoints)). The Samba adapter's `connect()` resolves the server through the guard and dials the one address it allows (see [Samba (SMB)](#samba-smb)).
 
 ```typescript
 export async function createAdapter(
@@ -410,7 +458,7 @@ export async function createAdapter(
   config: ProviderConfig,
   options: CreateAdapterOptions = {}, // { readOnly?: boolean }
 ): Promise<StorageAdapter> {
-  const AdapterClass = getAdapterClass(type); // s3|r2 → S3Adapter, webdav → WebDAVAdapter, local → LocalAdapter
+  const AdapterClass = getAdapterClass(type); // s3|r2 → S3Adapter, webdav → WebDAVAdapter, local → LocalAdapter, smb → SmbAdapter
   const adapter = new AdapterClass();
   (adapter as unknown as { readOnly: boolean }).readOnly = options.readOnly ?? false;
   await adapter.connect({ ...(config as object), type } as ProviderConfig);
@@ -419,7 +467,7 @@ export async function createAdapter(
 ```
 
 <Aside type="note" title="All SDKs are always installed">
-The `@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner`, and `webdav` packages are installed **regardless** of your adapter selection, and all three adapter files are always generated. This is a deliberate deviation (see [Install Prompts](#install-prompts) below) so the generated app type-checks no matter what you pick. The runtime constant `ENABLED_ADAPTERS` decides which provider types the "Add Provider" UI actually offers.
+The `@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner`, `webdav` and `smb3-client` packages are installed **regardless** of your adapter selection, and all four adapter files are always generated. This is a deliberate deviation (see [Install Prompts](#install-prompts) below) so the generated app type-checks no matter what you pick. The runtime constant `ENABLED_ADAPTERS` decides which provider types the "Add Provider" UI actually offers.
 </Aside>
 
 ---
@@ -490,22 +538,22 @@ npx document-management init
 
 | Prompt | Type | Question | Options | Default |
 |--------|------|----------|---------|---------|
-| `storageAdapters` | select | Which storage providers do you want to support? | `s3` · `webdav` · `local` · `all` | `s3` |
+| `storageAdapters` | select | Which storage providers do you want to support? | `s3` · `webdav` · `local` · `smb` · `all` | `s3` |
 
 The default S3/R2 region is set by `DOC_S3_DEFAULT_REGION` (the `defaultRegion` prompt was removed in v1.23.0: that variable always overrode it). The selection is baked into `document-management.config.ts`, where a runtime constant derives the active provider set:
 
 ```typescript
-export type AdapterId = 's3' | 'webdav' | 'local';
+export type AdapterId = 's3' | 'webdav' | 'local' | 'smb';
 
-// Selected at init: 's3' | 'webdav' | 'local' | 'all'. Typed as string so the
+// Selected at init: 's3' | 'webdav' | 'local' | 'smb' | 'all'. Typed as string so the
 // 'all' comparison still type-checks when init bakes in a single adapter.
 const SELECTED: string = '{{storageAdapters|s3}}';
 
 export const ENABLED_ADAPTERS: AdapterId[] =
-  SELECTED === 'all' ? ['s3', 'webdav', 'local'] : [SELECTED as AdapterId];
+  SELECTED === 'all' ? ['s3', 'webdav', 'local', 'smb'] : [SELECTED as AdapterId];
 ```
 
-`ENABLED_ADAPTERS` controls which provider types the admin "Add Provider" UI offers and which the search aggregation iterates. Choosing `all` enables all three.
+`ENABLED_ADAPTERS` controls which provider types the admin "Add Provider" UI offers and which the search aggregation iterates. Choosing `all` enables all four (Samba since v1.30.0).
 
 ### Deliberate deviations from the design spec
 
@@ -563,7 +611,7 @@ async upload(p, file, metadata) {
 }
 ```
 
-This guard sits on `upload`, `delete`, `move`, `copy`, `createFolder`, and `deleteFolder` in all three adapters (S3/R2, WebDAV, Local). Read operations — `listFolder`, `getFileInfo`, `download`, presigned previews — are unaffected.
+This guard sits on `upload`, `delete`, `createFolder` and `deleteFolder` in all four adapters (S3/R2, WebDAV, Local, Samba). Read operations — `listFolder`, `getFileInfo`, `download`, presigned previews — are unaffected.
 
 <Aside type="caution" title="Why enforce at the adapter, not the route">
 Enforcing at the adapter means **no code path** can mutate a read-only provider — not a route, not the public service interface, not a future feature that forgets to check. Combined with server-side SHA-256 `contentHash` computed at reference creation and the `doc_recent_access` audit trail (which doubles as a chain-of-custody log), this gives evidence files integrity guarantees that survive refactors.
