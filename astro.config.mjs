@@ -172,7 +172,7 @@ export default defineConfig({
                   slug: "starter-template/usage-feature",
                 },
                 {
-                  label: "Help (Support Registry)",
+                  label: "Support Page & Help Articles",
                   slug: "starter-template/help-feature",
                 },
                 {
