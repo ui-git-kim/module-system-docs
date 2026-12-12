@@ -22,16 +22,16 @@ cloudflared on your computer  ──  forwards to http://127.0.0.1:47831
     │
     ▼
 Unique Local Connect WebDAV server
-    1. authenticate the Bearer token (timing-safe) — 401 and drop the socket otherwise
+    1. authenticate the Bearer token (timing-safe) — 401 (429 past a limit) and drop the socket otherwise
     2. is the verb allowed?
-    3. decode and confine the path (and Destination for MOVE/COPY)
-    4. is this share read-only?
+    3. decode and confine the path
+    4. may new files be added to this folder?
     5. only now touch the disk
 ```
 
 Three facts follow from that picture:
 
-- **The companion is the gate.** Anyone who can present the origin token can read your shared folders and write to the uploads folder. The token is the control; the hostname is public.
+- **The companion is the gate.** Anyone who can present the origin token can read your shared folders and add new files to the ones set to **Can add new files**. They cannot change, replace, move or delete anything. The token is the control; the hostname is public.
 - **The tunnel is transport.** It encrypts traffic to the edge and removes the need for port forwarding. It does not authenticate anyone. Document Management creates it — one per computer, on the app owner's Cloudflare account — but that changes who *runs* the tunnel, not what it protects.
 - **The companion is the only path-traversal boundary for your disk.** Document Management does not sanitise the paths it sends to your own storage provider; the companion must.
 
@@ -41,7 +41,24 @@ When the companion registers a folder it mints a random **256-bit** token with t
 
 **Why authenticate at the origin rather than with Cloudflare Access?** Document Management's WebDAV adapter can send exactly one of two things: HTTP Basic credentials, or a single `Authorization: Bearer` header. It has no field for arbitrary headers, so it cannot send the `CF-Access-Client-Id` / `CF-Access-Client-Secret` pair a Cloudflare Access **service token** requires. Putting Access in front of the hostname would block the module's own requests. The earlier description on the module's security page — Cloudflare as the gatekeeper, the local server needing no authentication of its own — has been corrected accordingly; see [Security → Cloudflare and local machines](/document-management/security/#cloudflare-zero-trust-access-for-local-machines).
 
-**What Access would have added, and what you lose without it:** MFA and device-posture policies, a per-request audit log at the edge, and a block *before* the request reaches your computer. In the origin-auth model the hostname is publicly routable and the only gate is the bearer token. The compensating controls are the token's entropy, the loopback-only bind, the absence of Basic auth, fail-fast behaviour when the app is down, and the companion's own request log. If you want an edge-side rate limit or WAF rule on the hostname, add it in Cloudflare — it does not interfere with the module's requests.
+**What Access would have added, and what you lose without it:** MFA and device-posture policies, a per-request audit log at the edge, and a block *before* the request reaches your computer. In the origin-auth model the hostname is publicly routable and the only gate is the bearer token. The compensating controls are the token's entropy, the loopback-only bind, the absence of Basic auth, the limits below, fail-fast behaviour when the app is down, and the companion's own activity list. If you want an edge-side rate limit or WAF rule on the hostname, add it in Cloudflare — it does not interfere with the module's requests.
+
+### Limits on strangers and on load
+
+Guessing a 256-bit token is hopeless, so these limits are about load and noise:
+
+| What | Limit | Answer past it |
+|---|---|---|
+| Requests with a missing or wrong token, from one address | 20 a minute | `429` with `Retry-After` |
+| The same, from everybody together | 300 a minute | `429` with `Retry-After` |
+| Connections open at once | 256 | closed |
+| Uploads arriving at once | 16 | `503` with `Retry-After` |
+| Size of one upload | 4 GB | `413` |
+| Free space left on the drive | 256 MB | `507`, and the unfinished upload is removed |
+
+- **The right token is never limited**, so a flood of wrong ones cannot lock the web app out.
+- **A flood shows as one line a minute** in the activity list, with a count, so it cannot push everything else out.
+- **Free space is checked before an upload and again every 8 MB while it arrives**, because an upload need not say how big it is. Some network drives cannot say how much is free. There the drive itself has to refuse.
 
 **Future options** (recorded on the [roadmap](/document-management/local-connect/roadmap/#cloudflare-access-options)): an Access policy that accepts the same bearer the module already sends, or a header-injecting proxy on the web app's side that adds the Access service-token headers. Both need work outside the companion.
 
@@ -68,15 +85,24 @@ The WebDAV server binds `127.0.0.1` only and the port is fixed (default `47831`,
 
 ## Path confinement is the companion's job
 
-Document Management resolves upload folders, node-type templates and stored paths for your own storage provider **without** sanitising them, so a crafted path could only be stopped at the origin. The companion therefore confines every path — including the `Destination` header of `MOVE` and `COPY` — **before** any filesystem call, mirroring the module's own `LocalAdapter.safeResolve` and adding what a public-facing origin needs:
+Document Management resolves upload folders, node-type templates and stored paths for your own storage provider **without** sanitising them, so a crafted path could only be stopped at the origin. The companion therefore confines every path **before** any filesystem call, mirroring the module's own `LocalAdapter.safeResolve` and adding what a public-facing origin needs:
 
 - percent-decoding exactly once, with double-encoding (`%252e%252e`) refused;
 - `NUL` bytes, backslashes, drive letters and UNC prefixes refused;
 - `.` and `..` segments, Windows reserved names, `< > : " | ? *`, control characters and trailing dots or spaces refused on every platform;
-- a **realpath check** so a symlink or junction inside a shared folder cannot lead outside it;
-- in-progress uploads written to a temp file beside the target and renamed atomically, so a partial file never exists at the target path.
+- a **realpath check** so a symlink or junction inside a shared folder cannot lead outside it. It fails closed: if the computer cannot say where a path really leads, the request is refused;
+- in-progress uploads written to a temp file beside the target and given their final name in one step that fails if the name is taken, so a partial file never exists at the target path and an existing file is never replaced.
 
-Refusals come in two kinds, both raised before any filesystem call. A path that tries to **leave** the shared folder — a `.` or `..` segment, a backslash, a drive letter or UNC prefix, a double-encoded escape, or a symlink or junction whose real path lands outside — is a `403`. A path that is simply **not addressable** — malformed percent-encoding, a `NUL` byte or control character, `< > : " | ? *`, a trailing dot or space, a segment over 255 characters, or a Windows reserved name — is a `400`. Error bodies never contain filesystem paths.
+Refusals come in two kinds, both raised before any filesystem call. A path that tries to **leave** the shared folder — a `.` or `..` segment, a backslash, a drive letter or UNC prefix, a double-encoded escape, or a symlink or junction whose real path lands outside — is a `403`. A path that is simply **not addressable** — malformed percent-encoding, a `NUL` byte or control character, `< > : " | ? *`, a trailing dot or space, a segment over 255 characters, or a Windows reserved name — is a `400`. A path the computer cannot resolve is a `403` when permission is the reason and a `503` otherwise. Error bodies never contain filesystem paths.
+
+## Folders that are not shared without a thought
+
+The web app can read a shared folder from top to bottom, so the companion looks at your choice before it shares it:
+
+- **Refused:** the system drive, your whole user folder, the folders where programs keep settings and saved passwords (`AppData` on Windows, `Library` on macOS, `.config` and `.local` on Linux), Windows and installed programs, and key folders such as `.ssh` or `.aws`.
+- **Asked about first:** any other whole drive or network share, and a folder with something named like a password or key file near its top, such as `.env`, `id_rsa`, `.pem` or `.kdbx`. The question names what it found, and **Cancel** is the default.
+
+It judges where the folder really is, so a shortcut to your user folder is refused as well. The search for key files looks at names only, three folders deep and for two seconds at most, so it can miss something: it is a reminder, not a scan. A folder that was shared before version 0.4.1 stays shared. If it is one that would now be refused, the activity list says so at each start, and new files cannot be allowed in it.
 
 ## Secrets live in the OS secure store
 
@@ -93,7 +119,7 @@ A `unique-local-connect://enrol?token=…` link can be crafted by anyone. A link
 - **Only open links from your own signed-in web app.** Never open a Local Connect link received by email, chat or from a web page you did not sign in to.
 - **The link does not name a web app, so you do.** What the web app mints carries the code and nothing else — there is no `api` parameter — so the companion shows *A web app wants to link this computer*, asks for the **Web app address**, and only spends the code when you press Link. The address is the only field worth trusting; the email and user id in the enrolment response are display-only, because a hostile server could return any values.
 - **An address alone can never link a computer.** A code is only ever minted from a signed-in web session, so knowing where your web app lives is not enough — and the code is single-use and short-lived.
-- **The address is validated and pinned.** It must be `https` (plain `http` is accepted only for `localhost` in development builds), carry no credentials, and is reduced to its origin. After enrolment the server must report the same origin or the tokens are discarded. A link that *does* carry an `api` parameter is still accepted, but it is held to the same rules and still confirmed by you.
+- **The address is validated and pinned.** It must be `https`, carry no credentials, and is reduced to its origin. Plain `http` is accepted for one case only: a web app on this same computer (`localhost`, `127.0.0.1` or `[::1]`), where the traffic never leaves the machine. What that does not protect against is another program on the same computer answering on that port while the web app is closed. After enrolment the server must report the same origin or the tokens are discarded. A link that *does* carry an `api` parameter is still accepted, but it is held to the same rules and still confirmed by you.
 - **It refuses links for a different server while linked.** Changing web apps always requires an explicit Unlink first.
 - **Registration is separate.** Linking never registers folders; you do that deliberately.
 
@@ -143,15 +169,45 @@ If the leak was of the **app owner's** Cloudflare API token rather than one comp
 
 For a tunnel the app owner pinned by hand under **Address for this computer (advanced)**, the old order still applies: refresh or delete the tunnel in Cloudflare first, paste the new token into that card, then rotate the access token.
 
-## Read-only is enforced at the origin
+## Nothing already in a folder can be changed
 
-Document Management refuses writes to an `isReadOnly` row inside its adapter, but the module never issues `MOVE` or `COPY` from its own services — so any such request reaching the companion comes from whoever holds the token, not from the module. The companion therefore enforces read-only itself for **every** writing verb: `PUT`, `DELETE` and `MKCOL` on a read-only share; `MOVE` unless **both** source and destination shares are writable; `COPY` unless the destination is writable, including any existing file the copy would overwrite. Share roots and the virtual listings are never writable. Each refusal is a `403` issued before any disk access.
+Each shared folder has one of two permissions, set only in the companion: **Read only**, which is how every folder starts, or **Can add new files**. Neither lets the web app change, replace, rename, move or delete anything that exists. That includes the uploads folder, and files the web app put there itself. The companion enforces it at the origin, so a fault in the web app or a stolen token cannot get around it:
+
+| Request | Read only | Can add new files |
+|---|---|---|
+| `PROPFIND`, `GET`, `HEAD` | allowed | allowed |
+| `MKCOL` (new folder) | `403` | created; `405` if something has that name |
+| `PUT` (new file) | `403` | created; `412` if something has that name, with or without `If-None-Match` |
+| `DELETE`, `MOVE`, `COPY` | `403` | `403` |
+
+- **Checking the name and creating the file are one step.** A finished upload gets its name through an operation the filesystem refuses when the name exists, so of two uploads racing for one name exactly one wins, and a file you save while an upload is arriving is never overwritten.
+- **There is no code in the companion to delete, move or replace your files.** The only file it removes is its own unfinished upload, recognised by the exact name it gave it, and never from a read only folder.
+- **The permission belongs to the real folder, not to how it is spelt.** A read only folder inside one that can have files added stays read only, even when it is reached through a Windows short name (`PRIVAT~1`) or a link.
 
 ## What is logged
 
-The companion writes structured JSON-lines logs (one file, rotated at 5 MB, three rotations kept) that you can open from **About → Open log folder**. A request line records the method, the path within the share, the share name, the status and the duration — the *what*, so you can see the web app touching your folder. What is never logged: tokens of any kind (redaction by field name, by shape — `ulc_…`, `dvc_…`, `eyJ…` — and by the `Bearer …` pattern in free text), the raw deep-link URL (only its parsed origin), process environments, or the full command line of a spawned process (arguments are logged as an array so redaction applies). Logs stay on your computer; nothing is sent anywhere.
+The companion writes structured JSON-lines logs (one file, rotated at 5 MB, three rotations kept) that you can open from **About → Open log folder**. Logs stay on your computer; nothing is sent anywhere.
 
-The dashboard itself runs sandboxed (`contextIsolation`, no Node integration, a strict content-security policy, navigation and `window.open` blocked, all permission requests denied). Every request it makes to the main process is validated there, folder and binary pickers run in the main process so the interface never supplies a filesystem path, and external links open only for the linked web app, this documentation site, Cloudflare's documentation and the project's releases.
+**Never in the log:**
+
+- **What you keep on your computer:** file names, folder names, paths, the names of your shares, the computer's name and your email address. Call sites leave them out, and everything written is searched for them again. An error the web app sent back is logged by its status and code, not its wording, because that could name a document.
+- **Tokens of any kind**, by field name, by shape (`ulc_…`, `dvc_…`, `eyJ…`) and by the `Bearer …` pattern in free text. The raw deep-link URL and process environments are not logged either.
+
+**In the log:** the app's version, when it connected and disconnected, the web app's address, this computer's public tunnel address, the account and device ids, share ids (random, such as `3f9c…`), and error codes. A copy run from source also writes one line per request, with the method, share id, status, size and duration. Which file a request was for is shown only in the **Recent activity** panel, which is kept in memory and is gone when the app closes.
+
+Versions up to 0.4.0 did write file and folder names and paths to the log. The first start of a newer version deletes those old log files.
+
+## The window and the program itself
+
+**The window** runs sandboxed: `contextIsolation`, no Node integration, a strict content-security policy, navigation and `window.open` blocked, all permission requests denied. The main process answers only the dashboard's own page, in the top frame of its own window, and validates every message. Folder and binary pickers run in the main process so the interface never supplies a filesystem path, and external links open only for the linked web app, this documentation site, Cloudflare's documentation and the project's releases.
+
+**The installed program** is closed to other programs on the same computer as far as Electron allows:
+
+- It ignores `ELECTRON_RUN_AS_NODE`, `NODE_OPTIONS` and `--inspect`, the usual ways to make an Electron app run someone else's code.
+- It does not start if its own code file has been altered, or if it is started with a debugging switch such as `--remote-debugging-port`.
+- It fingerprints the bundled `cloudflared` each time serving starts, before running it, and refuses one that is not the version it shipped with. A `cloudflared` you choose yourself under the advanced settings is yours to vouch for and is not checked this way.
+
+A program running as you can still read your files directly and ask Windows to decrypt what is stored for you. These measures stop it from doing so in Local Connect's name; they do not make a computer with malware on it safe.
 
 ## The residency promise
 
