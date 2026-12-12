@@ -18,6 +18,31 @@ A full standards audit ran on 2026-07-14 against scaffold v1.18.0/v1.18.1 and ho
 
 ## Known Issues
 
+### 2026-12-13 cleanup and security audit (v2.3.7)
+
+Found by reading all generated code and running the real service against a stand-in for Stripe and a local Postgres engine. Nothing is fixed yet. Every route scopes to the signed-in user, and no way for one user to reach another's records was found. `B` = `src/templates/backend/index.ts`, `F` = `src/templates/frontend/index.ts`.
+
+**Critical**
+
+- **Only an app admin can subscribe, and other users get no plans and no free limits.** `POST /checkout` and `POST /portal` use `requireAdmin`, which is the app's admin role (B:3526, B:3548). Plans, trial defaults, free limits and the portal configuration are read with the signed-in user's own `tenantId` (B:1269, 1315, 1830, 3351), but only the admin's row holds them. Under [one user is one tenant](/getting-started/product-model/) every user pays for their own space. The settings page also says "Your plan is managed by the account owner" (F:1854). Fix: let each user check out and open the portal for their own space, and read the catalogue and settings app-wide. The *Multi-member tenancy readiness* idea below is withdrawn by the same rule.
+- **Paid limits never end.** `getPlanLimits` adds the plan's limits whatever the subscription's status (B:1848). Cancelled, unpaid, paused and never-paid (`INCOMPLETE`) subscriptions all keep them. Fix: decide which statuses count (trialing, active, and past due for a grace period) and use the free limits for the rest.
+- **The Security Statement doesn't mention Stripe.** Billing sends a person's email address and account id to Stripe (B:1119) but registers nothing with `securityStatementRegistry`, so Stripe is missing from the statement, and AI training, admin pages and holds read "Not confirmed" because of Billing.
+
+**Moderate**
+
+- **A late message can bring a cancelled subscription back.** `handleSubscriptionDeleted` doesn't set `lastEventAt` (B:1618), so an older `customer.subscription.updated` that Stripe retries afterwards sets it to `ACTIVE` again.
+- **Somebody who cancelled can't choose their old plan again.** `isCurrent` ignores the status (B:3415), so the button reads "Current plan" and is off. `hasSubscription` is also true when cancelled (F:795), so other plans open a plan change for a subscription that has ended.
+- **Checkout has no server-side guard.** It opens for somebody who already has an active subscription, which would charge them twice, and before a webhook is connected, when the app would never record the payment (B:1193). The Plans tab says customers can't complete a subscription until then (F:3963).
+- **Each unfinished checkout leaves a Stripe customer the app has no record of** (B:1117), so account deletion can't find it. Deletion cancels only the one subscription on the row (B:3433).
+- **The free trial can be taken again and again** by cancelling and checking out again (B:1206).
+- **"Save as draft" on a published plan publishes it** (B:2848, F:3243).
+- **Screens that say something untrue about money:** "Payment received" after starting a free trial (F:1904); "Subscribe now to avoid losing access" to somebody who may already have a card that will be charged anyway (F:975); "14-day free trial" beside a plan change that has no trial (F:1357); "Nobody is on the current price" when the count failed (B:2772, F:3221); "Download all", which opens the Stripe portal (F:1964); and two verification ticks that claim more than is checked (F:2732).
+- **Account deletion hides a failure to archive plans** (B:3103) and then deletes the only record of them.
+- **`PromoCodeInput` says "Discount applied" for any text** when no `validateCode` is given, and nothing passes the code to checkout (F:1535).
+- **No continuous integration.** The repository has no workflow, so `build`, `type-check`, `check:templates` and `conformance:check` run only when somebody remembers.
+
+**To confirm with a Stripe test key:** whether Stripe refuses to archive a product's default price. If so, changing a price and archiving a plan both stop halfway, because the old price is archived before the default moves (B:2981) and `archivePlan` never clears it (B:3075). Stripe's documentation doesn't say.
+
 <Aside type="tip" title="2026-10-27 standards-alignment audit — all actionable findings fixed in v2.3.6">
 A six-dimension standards audit (module config / template structure / registries / code quality / database / security) ran on 2026-10-27 against module v2.3.5, scaffold v1.31.20 (merged the same day) and the current docs; every finding was adversarially verified. **28 actionable findings** (13 moderate, 15 minor; 0 critical) were confirmed, and **all shipped the same day in v2.3.6** (see [Completed](#completed)) — bar one that verification of the fix overturned: the "add an `init` slot to the module registration" finding was reversed after review against host source, because an empty `init` would make the host falsely report billing as gateable (recorded under Long-term as *Gateable module registration*; the conformance-contract page's internally inconsistent `init` wording was the misleading source). The fixes themselves were adversarially reviewed (11 further findings, all fixed) and the full generated output type-checked clean in `veradai` (starter v2.13.1, both sides). The **6 deliberate documented deviations** were re-confirmed as intended: `@@map("Subscription")` retention, cross-tenant `@@unique([mode, slug])` under the single-owner precondition, app-wide secret/stamping queries, HMAC keyed on `SECURITY_ENCRYPTION_KEY`, and the now-partly-resolved host-floor omissions (`preload` adopted in v2.3.6; `ownBodyParser` still gated on v2.15.0).
 </Aside>
@@ -63,6 +88,15 @@ A four-dimension audit (standards / production / performance / security) of the 
 - *Context:* the v1.4.0 pass on `veradai` surfaced the two upstream issues, both fixed in starter v1.54.0; this item closes the loop. Record the result on this page.
 
 ### Medium-term (upcoming)
+
+**Hygiene from the 2026-12-13 audit**
+- Reading `GET /plans` writes a `BillingSettings` row for whoever looked (`getCatalogueTag`). A read should not write.
+- `copy-to-live` has no button, so the documented feature can't be reached from the app. Publish, archive and import act on the live Stripe account without the step-up check that `copy-to-live` has.
+- Remove what nothing uses: `getCheckoutReference`, `deleteStripeCustomerForTenant` (or add the owner action below, with a hold check), `GET /config` and its client method, `BillingSubscription.userId` (never written), the `subscription.created` audit event (never fired), and comments about the retired Pricing Table.
+- One shared file for the repeated money, date and status helpers (ten copies).
+- The webhook address should be https only. `GET /invoices?limit=100` asks Stripe for 101, over its maximum. Validate the admin settings and plan bodies with Zod; "When a trial ends" is a free text box that silently becomes `pause`, so make it a dropdown.
+- "Most popular" is a switch the admin sets, not a measurement. "Recommended" would be true.
+- Run per-user queries through `withTenantContext` + `owned()` and declare `rowSecurity`. Webhook look-ups need `withSystemReadContext` first. `ownedModels` must then use the database's table name, `Subscription`.
 
 **Migrate webhook verification to the host security helpers**
 - Optionally replace the handler's Stripe-SDK verification (`stripe.webhooks.constructEvent`) with the host's `verifyTimestampedWebhookSignature({ payload: req.rawBody, header, secret })` from `@/features/security` (starter ≥ v1.54.0) — replay window and rotation candidates handled host-side, one less behaviour to own.
