@@ -455,7 +455,7 @@ The exact event ids and context shapes (from `action.registration.ts` and the se
 |------|---------|------------|
 | `documents.document.linked` | `{ userId, documentId, nodeId, linkType }` | A document reference is linked to a Structure node. `linkType` is `'attachment' \| 'reference' \| 'primary'`. |
 | `documents.document.unlinked` | `{ userId, documentId, nodeId }` | A document reference is unlinked from a node. |
-| `documents.document.uploaded` | `{ userId, providerId, remotePath, fileName, mimeType, size, contentHash, documentId, nodeId }` | A file is uploaded through the module, or manually re-emitted via `requestIngest`. Emitted as an **awaited async fan-out** (`doActionParallel`), so job-worker consumers receive it. `contentHash` is populated for streamed HTTP uploads (`null` for included-folder **Sync now**, which reads no bytes). **`documentId` carries the durable `doc_document` id whenever the upload creates a reference** — an upload to the app storage, an offline-staged Local Connect upload, a global upload, and the manual-ingest path — so an event-driven (auto-ingest) consumer can pull by reference and the handle survives an offline reconcile re-point. It is `null` only for a bare upload to a user's own provider (no reference is created). **`nodeId`** (v1.18.2+) is the Structure node the uploader asked to file the upload under — `opts.nodeId` on `uploadToDefault` / `uploadGlobal`, or `?nodeId=` on `POST /upload` / `POST /upload-global` — so a consumer can file what it derives into that node's isolation section. It is `null` when no node was given, and always `null` for **Sync now** and manual ingest. See [`nodeId` is the uploader's claim](#nodeid-is-the-uploaders-claim). |
+| `documents.document.uploaded` | `{ userId, providerId, remotePath, fileName, mimeType, size, contentHash, documentId, nodeId }` | A file is uploaded through the module, or manually re-emitted via `requestIngest`. Emitted as an **awaited async fan-out** (`doActionParallel`), so job-worker consumers receive it. `contentHash` is populated for streamed HTTP uploads. **`documentId` carries the durable `doc_document` id whenever the upload creates a reference** — an upload to the app storage, an offline-staged Local Connect upload, a global upload, and the manual-ingest path — so an event-driven (auto-ingest) consumer can pull by reference and the handle survives an offline reconcile re-point. It is `null` only for a bare upload to a user's own provider (no reference is created). **`nodeId`** (v1.18.2+) is the Structure node the uploader asked to file the upload under — `opts.nodeId` on `uploadToDefault` / `uploadGlobal`, or `?nodeId=` on `POST /upload` / `POST /upload-global` — so a consumer can file what it derives into that node's isolation section. It is `null` when no node was given, and always `null` for a request to ingest one file. **Choosing a file that is already there doesn't send this** (v1.34.0). See [`nodeId` is the uploader's claim](#nodeid-is-the-uploaders-claim). |
 | `documents.document.deleted` | `{ userId, documentId, providerId, remotePath }` | A document is moved to the trash (v1.20.0+; before, it was deleted outright). It is no longer listed; it can still be restored. |
 | `documents.document.restored` | `{ userId, documentId }` | A document comes back from the trash (v1.20.0+). |
 | `documents.document.purged` | `{ userId, ids, count }` | Documents are deleted permanently from the trash, with their history (v1.20.0+). |
@@ -890,7 +890,7 @@ A person can keep a document out of AI (see [Usage](/document-management/usage/#
 
 **What Document Management does**
 
-- **Never offers it.** No `documents.document.uploaded` for a document kept out: not on upload, not when it is saved again, not in an included-folder scan. `requestIngest` refuses it.
+- **Never offers it.** No `documents.document.uploaded` for a document kept out: not on upload, not when it is saved again. `requestIngest` refuses it.
 - **Refuses it at every AI call.** These answer `403` with `code: 'kept_out_of_ai'` (a `DocumentManagementError` with `status`, not `statusCode`; the message is "This document is kept out of AI."):
   - every module read: `getDownloadStream`, and `getDownloadStreamByPath` called without a principal (both also answer 404 for a document in the Trash);
   - `fieldFile`, also when Structure keeps the entry's type or the field out of AI (v1.32.3);
@@ -1033,7 +1033,6 @@ Outside of Structure, Document Management registers itself with the standard sta
 | Registry | Key values |
 |----------|------------|
 | `navigationRegistry.registerMain` | `id: document-management`, `title: Documents`, `url: /documents`, `icon: FileText`, `order: 25` |
-| `navigationRegistry.registerMain` | `id: document-management-included`, `title: Included folders`, `url: /documents/included`, `icon: FolderTree`, `order: 26` — the auto-ingest folder picker |
 | `dashboardRegistry.register` | `id: document-management-recent`, `title: Recent Documents`, `component: RecentDocumentsWidget`, `size: 2x1`, `order: 35`, `category: documents` |
 | `preferencesRegistry.register` | `id: document-management`, `title: Documents`, `component: DocumentPreferences`, `order: 60` — values (default view, sort, items per page) are persisted in the user's starter preferences under the `documentManagement` key, not in a module table |
 | `settingsPagesRegistry.register` | `id: document-storage` (→ `/settings/document-storage`), `title: Document Storage`, `icon: HardDrive`, `component: DocumentStorageSettingsPage`, `order: 60` — the user provider-CRUD page |
@@ -1049,26 +1048,6 @@ navigationRegistry.registerMain({
   url: '/documents',
   icon: FileText,
   order: 25,
-});
-
-// Navigation — the "Included folders" auto-ingest picker
-navigationRegistry.registerMain({
-  id: 'document-management-included',
-  title: 'Included folders',
-  url: '/documents/included',
-  icon: FolderTree,
-  order: 26,
-});
-
-// Dashboard — "Recent Documents" widget
-dashboardRegistry.register({
-  id: 'document-management-recent',
-  title: 'Recent Documents',
-  component: RecentDocumentsWidget,
-  size: '2x1',
-  order: 35,
-  category: 'documents',
-  canHide: true,
 });
 ```
 
@@ -1505,6 +1484,56 @@ const up = await dm.uploadToDefault(userId, fileName, buffer, {
 });
 ```
 
+### Letting the person choose files that are already there (v1.34.0+)
+
+Beside your own upload button, let the person pick files they already have, in a folder on their computer, on their own storage, or among their documents. Nothing is uploaded. Document Management fills the slot `document-management.file-picker` in the starter's [component registry](/starter-template/registries/#component-registry):
+
+```tsx
+import { useEmbeddableComponent } from '@/config/component.registry';
+
+// Your own copy of the props: they are not checked across the slot.
+interface ChosenFile {
+  documentId: string;
+  fileName: string;
+  mimeType: string | null;
+  fileSize: number | null;
+  providerId: string; // where it is, for a call that names a file by its place
+  path: string;
+}
+interface FilePickerProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onChoose: (files: ChosenFile[]) => void | Promise<void>;
+  multiple?: boolean; // default true
+  maxFiles?: number; // default 20, at most 50
+  accept?: string[]; // 'application/pdf', 'image/*' or '.docx'; omit for any
+  title?: string;
+  description?: string;
+}
+
+// null when Document Management isn't installed, or is older than v1.34.0: then show no button.
+const FilePicker = useEmbeddableComponent<FilePickerProps>('document-management.file-picker');
+const [choosing, setChoosing] = useState(false);
+
+{FilePicker ? <Button onClick={() => setChoosing(true)}>Choose files</Button> : null}
+{FilePicker && choosing ? (
+  <FilePicker
+    open
+    onOpenChange={setChoosing}
+    accept={['application/pdf', '.docx']}
+    onChoose={(files) => attach(files.map(({ documentId, fileName }) => ({ documentId, fileName })))}
+  />
+) : null}
+```
+
+- **Show your button only when the slot is filled**, as above. Its code loads when it is first shown, so wrap it in a Suspense with no fallback.
+- **Each file comes back with its `documentId`**, the same thing an upload with `reference=true` gives you. Keep `{ documentId, fileName }` and read the file as you read an upload: `getDownloadStream(documentId, userId, { source, purpose })`.
+- **`onChoose` may return a promise.** The picker waits, and if it fails it stays open and shows the error's message.
+- **It is a dialog of its own**, so render it beside your dialog's content, not inside a form.
+- **Choosing starts nothing.** No `documents.document.uploaded` is sent. If your module processes files, start it yourself for the ids you were given.
+- **The file stays where it is.** It can't be read while the person's computer is off, so a read can fail later: say so, and let them try again. Don't keep a copy of the file to get round that.
+- A document kept out of AI can be chosen. Your read of it is then refused with `kept_out_of_ai`, as for any other.
+
 ### Letting the person choose a folder (v1.18.5+)
 
 By default you choose the folder, for example `AI Chat/<conversation id>`. You can also let the person choose. Show the choice only when the capability answer has `folderChoice: true`.
@@ -1693,7 +1722,7 @@ A provider folder is listed over HTTP with `GET /browse/:providerId` (the root) 
 | `offset` | `0` or more | `0` | Entries to skip in the sorted listing. For the next page, send `offset + items.length`. |
 | `sortBy` | `name`, `date`, `size`, `type` | `name` | The sort key within each group (folders, then files). |
 | `sortOrder` | `asc`, `desc` | `asc` for every `sortBy` | Send `desc` for newest first (`date`) or largest first (`size`). |
-| `foldersOnly` | `true`, `false` | `false` | Only subfolders, as the Included folders tree uses. Must be the literal string; anything else is a `400`. |
+| `foldersOnly` | `true`, `false` | `false` | Only subfolders, for a folder tree. Must be the literal string; anything else is a `400`. |
 
 ### Response
 
