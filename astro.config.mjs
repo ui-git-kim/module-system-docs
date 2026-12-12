@@ -61,6 +61,10 @@ export default defineConfig({
               slug: "getting-started/hosting-operations",
             },
             {
+              label: "HTTPS",
+              slug: "getting-started/https",
+            },
+            {
               label: "Backup & Restore",
               slug: "getting-started/backup-restore",
             },
