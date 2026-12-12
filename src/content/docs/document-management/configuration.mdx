@@ -10,7 +10,7 @@ import { Aside, Tabs, TabItem, Card, CardGrid, Steps } from '@astrojs/starlight/
 Document Management is a **connector, not a store** — it never holds file content. What you configure here is how the backend reaches your external storage, how it protects the credentials it uses to do so, and how the install prompts shape the generated code. This page is the authoritative reference for every environment variable, every provider config shape, the credential encryption model, the install prompts, and read-only mode.
 
 <Aside type="note" title="Where credentials actually live">
-Only **one** secret belongs in your environment: `DOC_ENCRYPTION_KEY`. Per-provider credentials (S3 access keys, WebDAV passwords, bearer tokens) are **not** environment variables — they are encrypted with that key and stored in the `doc_storage_provider.config` column. This is what lets you connect multiple providers of the same type (two S3 buckets, two Nextcloud servers) without colliding env vars.
+Per-provider credentials (S3 access keys, WebDAV passwords, bearer tokens) are **not** environment variables. They are encrypted with the **app's own encryption key** (the starter's `encryptField`; AWS KMS where the app keeps its key there) and stored in the `doc_storage_provider.config` column. This is what lets you connect multiple providers of the same type (two S3 buckets, two Nextcloud servers) without colliding env vars. `DOC_ENCRYPTION_KEY` is the module's own key: since v1.33.3 it signs share link access and opens credentials saved before then.
 </Aside>
 
 ---
@@ -21,7 +21,7 @@ The backend reads twenty-two environment variables. Only `DOC_ENCRYPTION_KEY` is
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `DOC_ENCRYPTION_KEY` | ✅ Yes | — (secret) | 32+ character key used to derive the AES-256-GCM key that encrypts storage-provider credentials at rest. Generate with `openssl rand -hex 32`. Lives only in the backend environment, never in the database. |
+| `DOC_ENCRYPTION_KEY` | ✅ Yes | — (secret) | The module's own key. It signs share link access, and opens storage credentials saved before v1.33.3; newer ones use the app's encryption key. Generate with `openssl rand -hex 32`. Lives only in the backend environment, never in the database. |
 | `RECORD_SEAL_KEY` | Recommended | — (secret) | The record seal key (v1.20.0+), shared with Structure and any other module that keeps record history. It seals each version of a document so an edit made outside the app is caught. At least 32 random bytes as hex or base64: `openssl rand -hex 32`. Without it, versions are kept but not sealed. Back it up: existing seals can only be checked with it. See [Record History & Integrity](/document-management/history/#the-record-seal-key). |
 | `RECORD_SEAL_KEY_PREVIOUS` | No | — (secret) | The previous record seal key, while rotating: versions it sealed still verify. Keep it set after a rotation; a version whose key is not configured is reported as broken. |
 | `RECORD_TSA_PROVIDER` | No | `digicert` | The [independent timestamp](/document-management/history/#which-authority-stamps-v1220) provider on a starter **without** its own timestamp service (before v2.17.3; v1.22.0+): `digicert`, `globalsign`, `sectigo`, `sslcom`, or `custom` with `RECORD_TSA_URL`. Shared with Structure. A newer starter sets the provider on its Security page instead. |
@@ -79,8 +79,10 @@ DOC_S3_DEFAULT_REGION=ap-southeast-2
 DOC_LOCAL_BASE_PATH=./data/doc-local
 ```
 
-<Aside type="danger" title="Rotating DOC_ENCRYPTION_KEY is destructive">
-The key is used for both encryption and decryption. If you change `DOC_ENCRYPTION_KEY` after providers have been saved, every existing `doc_storage_provider.config` blob becomes **undecryptable** and the adapter will throw on connect. Treat the key as permanent for the life of the data, or re-enter every provider's credentials after a deliberate rotation.
+<Aside type="danger" title="Keep both keys">
+**The app's encryption key** (`SECURITY_ENCRYPTION_KEY`, or the `SECURITY_KMS_*` settings) opens every storage credential. If it changes, saved credentials can't be opened, and each storage's details must be entered again. Moving an app to AWS KMS makes a new key, so it counts as a change: set KMS up before connecting storage.
+
+**`DOC_ENCRYPTION_KEY`** still opens credentials saved before v1.33.3 until the app has started once on v1.33.3 or later and converted them. Changing it later only ends the share link sessions people have open: they enter the password again.
 </Aside>
 
 <Aside type="note" title="Settings that affect account erasure">
@@ -474,53 +476,36 @@ The `@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner`, `webdav` and `smb3-cl
 
 ## Credential Encryption Model
 
-Storage credentials are encrypted at the **application layer** with AES-256-GCM before they are written to `doc_storage_provider.config`. Even with full database access, an attacker cannot read credentials without `DOC_ENCRYPTION_KEY` — and that key lives only in the backend environment.
-
-### How the key is derived
-
-`DOC_ENCRYPTION_KEY` can be any non-empty string (a passphrase or a 32-character secret). It is hashed with **SHA-256 to produce exactly 32 bytes**, guaranteeing a valid 256-bit AES key whatever length you supply. If the variable is missing or blank, encryption and decryption throw immediately with an actionable error.
+Storage credentials are encrypted at the **application layer** before they are written to `doc_storage_provider.config`. Since v1.33.3 that is the starter's `encryptField` (AES-256-GCM), with the **app's own key**. Even with full database access, nobody can read them without that key, which is never in the database: it is in the backend's environment, or in AWS KMS.
 
 ```typescript
-const ALGORITHM = 'aes-256-gcm';
-const IV_BYTES = 12; // GCM standard nonce length
+import { decryptField, encryptField } from '../../security/index.js';
 
-function getKey(): Buffer {
-  const raw = process.env.DOC_ENCRYPTION_KEY;
-  if (!raw || raw.trim().length === 0) {
-    throw new Error('DOC_ENCRYPTION_KEY is not set. Storage credentials cannot be encrypted or decrypted. ...');
-  }
-  return crypto.createHash('sha256').update(raw, 'utf8').digest(); // 32 bytes
+/** Encrypt a storage's connection details with the app's key. */
+export async function encryptConfig(config: unknown): Promise<string> {
+  return encryptField(JSON.stringify(config)); // 'v1:<iv>:<tag>:<ciphertext>'
 }
 ```
 
-### The stored payload format
+- **The app-wide key, never a person's own.** Account deletion destroys a person's key first, and the app storage would be lost with the admin who connected it.
+- **No key, no save.** Without a working key, adding or changing storage is refused (503, `encryption_not_ready`). Nothing is ever saved another way.
+- **Credentials that no longer open** are answered with 503 `storage_details_unreadable`: enter the storage's details again.
 
-Each encrypted value is a single colon-delimited string of three hex fields — `iv:authTag:ciphertext`. A fresh random 12-byte IV is generated per encryption, and the GCM auth tag means any tampering with the stored ciphertext is detected on decrypt (it throws rather than returning corrupt data).
+### Credentials saved before v1.33.3
 
-```text
-<ivHex>:<authTagHex>:<cipherHex>
-```
+They were encrypted with `DOC_ENCRYPTION_KEY`, in the form `<ivHex>:<authTagHex>:<cipherHex>`. They still open. Ten seconds after the app starts, each is saved again under the app's key:
 
-```typescript
-export function encrypt(plaintext: string): string {
-  const iv = crypto.randomBytes(IV_BYTES);
-  const cipher = crypto.createCipheriv(ALGORITHM, getKey(), iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  return [iv.toString('hex'), authTag.toString('hex'), encrypted.toString('hex')].join(':');
-}
-```
+- it is replaced only when the new copy opens to the same details, and only if nobody changed it meanwhile;
+- one that `DOC_ENCRYPTION_KEY` doesn't open is left exactly as it is, and named in the log;
+- if the app's key can't be used, nothing changes, and it is tried again at the next start.
 
-Provider configs are encrypted as a whole object via two helpers, so the entire credential blob is a single ciphertext column:
+<Aside type="caution" title="No going back to an older version">
+Once converted, a version before v1.33.3 can't open the credentials. If you must go back, enter each storage's details again there.
+</Aside>
 
-```typescript
-export function encryptConfig(config: unknown): string {
-  return encrypt(JSON.stringify(config));
-}
-export function decryptConfig<T = Record<string, unknown>>(payload: string): T {
-  return JSON.parse(decrypt(payload)) as T;
-}
-```
+### Photo previews
+
+Previews are kept in `DOC_THUMBNAIL_CACHE_DIR`, encrypted with the same key since v1.33.3 (files ending `.enc`). One that can't be encrypted is kept in memory instead. The plain ones an earlier version kept (`.webp`) are deleted when the app starts, and made again when asked for.
 
 <Aside type="tip" title="Defence in depth">
 Application-layer encryption is one layer of the provider-delegated security model. Around it sit Cloudflare Zero Trust Access (auth, MFA, device posture, audit logs), Cloudflare Tunnel (encryption in transit, no port forwarding), and Neon PostgreSQL (encryption at rest and in transit). The encrypted `config` column means credentials stay protected even if the database layer is compromised. Credentials are never logged and are redacted from API responses.
@@ -563,7 +548,7 @@ The original design spec described `storageAdapters` as a **multi-select** and a
 
 1. **`storageAdapters` is a single select, not a multi-select.** The scaffold has no multi-select prompt type, and `{{#if}}` supports only truthiness and single-literal string equality — it cannot test array membership. So the prompt offers `s3 | webdav | local | all`, and `ENABLED_ADAPTERS` expands `all` to the full set at runtime. As a corollary, **all three adapter SDKs are always installed** (not conditionally), so the generated app type-checks no matter what you select.
 
-2. **The encryption key is a required secret env var, not a prompt.** The scaffold cannot execute code at prompt time (so it cannot auto-generate a value), and it writes env-var defaults literally with no `{{}}` substitution. So instead of an `encryptionKey` prompt, `DOC_ENCRYPTION_KEY` is collected interactively as a required secret environment variable during init. Generate it yourself:
+2. **`DOC_ENCRYPTION_KEY` is a required secret env var, not a prompt.** The scaffold cannot execute code at prompt time (so it cannot auto-generate a value), and it writes env-var defaults literally with no `{{}}` substitution. So `DOC_ENCRYPTION_KEY` is collected interactively as a required secret environment variable during init. Generate it yourself:
 
     ```bash
     openssl rand -hex 32
@@ -627,6 +612,7 @@ For evidence integrity, create document references with `computeHash: true` so a
 
 Use this when standing up the module in a target app:
 
+- [ ] **The app's encryption key set** — the app's security check says so (`SECURITY_ENCRYPTION_KEY`, or AWS KMS), and KMS was set up before any storage was connected
 - [ ] **`DOC_ENCRYPTION_KEY` set** — generated with `openssl rand -hex 32` and stored as a secret, never committed
 - [ ] **Upload limit reviewed** — `DOC_MAX_UPLOAD_SIZE` left at 50 MB or raised deliberately
 - [ ] **Thumbnail cache writable** — `DOC_THUMBNAIL_CACHE_DIR` exists and the process can write to it

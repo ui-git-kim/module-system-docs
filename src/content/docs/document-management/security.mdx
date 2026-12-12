@@ -12,7 +12,7 @@ Document Management is a **connector, not a storage system**. It connects to whe
 This page explains the provider-delegated philosophy, walks through every security control the module implements, and covers the legal/evidence considerations that shaped the design.
 
 <Aside type="note" title="Where the sensitive data is — and isn't">
-The database stores **references, metadata, and your organisation** (favourites, keywords, notes, node links). It never stores your files; the one exception is the Word templates an admin adds for making documents (v1.19.0+). The only secret it holds is each provider's connection config, and that is encrypted with AES-256-GCM before it is written. Files stay on the storage provider; only encrypted metadata sits in the cloud database.
+The database stores **references, metadata, and your organisation** (favourites, keywords, notes, node links). It never stores your files; the one exception is the Word templates an admin adds for making documents (v1.19.0+). The only secret it holds is each provider's connection config, and that is encrypted with the app's key before it is written. Files stay on the storage provider; only encrypted metadata sits in the cloud database.
 </Aside>
 
 ---
@@ -32,7 +32,7 @@ The module does **not** implement its own authentication infrastructure, tunnel 
     Database encryption at rest and in transit, managed by Neon. The module never rolls its own database encryption.
   </Card>
   <Card title="App-layer AES-256-GCM" icon="seti:lock">
-    The one thing the module does itself — encrypt storage credentials before they are written, with a key that lives only in the environment.
+    The one thing the module does itself — encrypt storage credentials and photo previews before they are written, with the app's own key.
   </Card>
 </CardGrid>
 
@@ -50,7 +50,7 @@ Cloudflare Tunnel                 ← Encryption in transit, DDoS
 Neon PostgreSQL                   ← Database encryption at rest & in transit
     ↓
 App-layer AES-256-GCM             ← Storage credential encryption
-    ↓                                (DOC_ENCRYPTION_KEY in env vars)
+    ↓                                (the app's key: env vars or AWS KMS)
 Storage Provider (S3/WebDAV/etc.) ← Provider-managed file security
 ```
 
@@ -65,60 +65,18 @@ Self-managed auth, tunnels, and TLS are the parts of a system most likely to be 
 | Access | Cloudflare Zero Trust Access | Authentication, MFA enforcement, device posture, location/account policies, audit logging |
 | Transport | Cloudflare Tunnel | Encryption in transit, DDoS protection, no port forwarding (outbound-only) |
 | Database | Neon PostgreSQL | Encryption at rest and in transit for the reference/metadata database |
-| Application | Document Management module | AES-256-GCM encryption of storage credentials with `DOC_ENCRYPTION_KEY` |
+| Application | Document Management module | Encryption of storage credentials and photo previews with the app's key (the starter's `encryptField`, AES-256-GCM) |
 | Storage | S3 / R2 / WebDAV / Local | Provider-managed file security, bucket policies, IAM, filesystem permissions |
 
 ---
 
 ## Credential Encryption
 
-Every storage provider you connect has a `config` object — access keys, WebDAV passwords, endpoints. This is the only secret the module persists, and it is encrypted at the application layer with **AES-256-GCM** before it is written to the `doc_storage_provider.config` column (`@db.Text`). Even with full database access, the config is unreadable without `DOC_ENCRYPTION_KEY`.
+Every storage provider you connect has a `config` object: access keys, WebDAV passwords, endpoints. It is the only secret the module keeps, and it is encrypted before it is written to the `doc_storage_provider.config` column (`@db.Text`).
 
-### How the cipher works
+Since v1.33.3 it is encrypted with the starter's `encryptField` (AES-256-GCM) and the **app's own key**, which is in the backend's environment or in AWS KMS, never in the database. Before that the module had a cipher and a key of its own. Credentials saved then are converted when the app starts; see [Credential Encryption Model](/document-management/configuration/#credential-encryption-model).
 
-The key is derived by hashing `DOC_ENCRYPTION_KEY` with SHA-256, so you can supply a passphrase or a 32-character secret and always get a valid 256-bit key. Each encryption uses a fresh 12-byte GCM nonce, and the GCM auth tag detects any tampering on decrypt.
-
-```typescript
-// backend/src/features/document-management/utils/encryption.ts
-import crypto from 'node:crypto';
-
-const ALGORITHM = 'aes-256-gcm';
-const IV_BYTES = 12; // GCM standard nonce length
-
-function getKey(): Buffer {
-  const raw = process.env.DOC_ENCRYPTION_KEY;
-  if (!raw || raw.trim().length === 0) {
-    throw new Error(
-      'DOC_ENCRYPTION_KEY is not set. Storage credentials cannot be encrypted or decrypted. ' +
-        'Set a strong key (32+ chars) in the backend environment.'
-    );
-  }
-  return crypto.createHash('sha256').update(raw, 'utf8').digest();
-}
-
-/** Output format: `<ivHex>:<authTagHex>:<cipherHex>`. */
-export function encrypt(plaintext: string): string {
-  const iv = crypto.randomBytes(IV_BYTES);
-  const cipher = crypto.createCipheriv(ALGORITHM, getKey(), iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  return [iv.toString('hex'), authTag.toString('hex'), encrypted.toString('hex')].join(':');
-}
-```
-
-Config objects are encrypted and decrypted through two thin wrappers:
-
-```typescript
-/** Encrypt a provider config object to a storable string. */
-export function encryptConfig(config: unknown): string {
-  return encrypt(JSON.stringify(config));
-}
-
-/** Decrypt a stored config string back to a typed object. */
-export function decryptConfig<T = Record<string, unknown>>(payload: string): T {
-  return JSON.parse(decrypt(payload)) as T;
-}
-```
+It is the app-wide key, not the person's own: account deletion destroys a person's key first, and the app storage would be lost with the admin who connected it.
 
 ### The credential lifecycle
 
@@ -169,16 +127,16 @@ function toProviderResponse(p: StorageProvider): StorageProviderResponse {
 
 | Rule | Guarantee |
 |------|-----------|
-| Encrypt before write | Credentials are AES-256-GCM ciphertext in `doc_storage_provider.config` |
-| Key in env only | `DOC_ENCRYPTION_KEY` lives in the backend environment, never in the database |
+| Encrypt before write | Credentials are ciphertext in `doc_storage_provider.config`; without a working key, saving is refused |
+| Key never in the database | The app's key is in the backend environment or AWS KMS |
 | Redact in responses | `toProviderResponse()` omits `config`; the client never sees credentials |
 | Never logged | Credentials are not logged, even at debug level |
-| Tamper-evident | GCM auth tag causes `decrypt()` to throw on any modified ciphertext |
+| Tamper-evident | The GCM tag makes opening any modified ciphertext fail |
 | Server-owned approval | The private-network approval flag (`allowPrivateNetwork`) lives inside the encrypted config and is only ever set by the server; a client-supplied value is discarded |
 | Client-safe errors | A stored `statusMessage` or connection-test result never echoes a raw network error (see [Client-safe connection errors](#client-safe-connection-errors)) |
 
-<Aside type="danger" title="Protect DOC_ENCRYPTION_KEY">
-`DOC_ENCRYPTION_KEY` is the single secret that protects every stored credential. Generate it with `openssl rand -hex 32`, store it only as a secret environment variable, and never commit it. If it is lost, stored credentials cannot be decrypted and providers must be re-connected. If it leaks, rotate it and re-encrypt all provider configs.
+<Aside type="danger" title="Protect the app's encryption key">
+The app's key (`SECURITY_ENCRYPTION_KEY`, or the key in AWS KMS) protects every stored credential. If it is lost, they can't be opened, and each storage's details must be entered again. `DOC_ENCRYPTION_KEY` signs share link access and opens credentials not converted yet: keep it as secret.
 </Aside>
 
 ```bash
@@ -378,7 +336,7 @@ A share link is the one way into a person's files without signing in, so it is n
 
 ### Thumbnails
 
-A thumbnail is a re-encoded copy of a photo (WebP, none of the original's metadata, so no location). It is kept on the server's disk, per provider, until the cache passes `DOC_THUMBNAIL_CACHE_MAX_MB`; deleting the provider removes them. A **Local Connect** folder's thumbnails are never written to disk (its raw content stays on the person's machine): they are made on request and held in memory only. An original larger than 150 MB is not read for a thumbnail.
+A thumbnail is a re-encoded copy of a photo (WebP, none of the original's metadata, so no location). It is kept on the server's disk, encrypted with the app's key (v1.33.3), per provider, until the cache passes `DOC_THUMBNAIL_CACHE_MAX_MB`; deleting the provider removes them. One that can't be encrypted is kept in memory instead. A **Local Connect** folder's thumbnails are never written to disk (its raw content stays on the person's machine): they are made on request and held in memory only. An original larger than 150 MB is not read for a thumbnail.
 
 ---
 
@@ -415,10 +373,28 @@ Some apps hold documents that must never reach an AI tool: confidential material
 - **The audit trail still hears of it.** A kept-out upload fires `documents.document.uploadedHiddenFromAi` in place of the upload event.
 - **Not in the sealed history.** The switch is outside a document's version snapshot. Each change is on the AI-use log instead.
 
+### What the Security Statement says
+
+The app's [Security Statement](/starter-template/help-feature/#the-security-statement) (starter v2.21.0) has a part for this module, called **Documents**. It gives answers, never sentences, and they are read from the code and the settings each time a statement is issued (`document-management.statement.ts`).
+
+| Asked | Answer |
+|-------|--------|
+| Keeps things in the database | Yes |
+| How what people write is saved | Readable: files, names, notes, history and the text taken from files are saved as they are |
+| Uses AI | Yes, while AI Core, AI Chat, the Cognitive Pipeline or anything else that takes in new files is installed |
+| An admin page shows people's content | No |
+| Checks for a hold before deleting | Yes |
+| Encrypts | Storage passwords and keys |
+| Where files are kept | The app storage, named from its own address, and any earlier one that still holds people's files; a person's own storage and computer, as theirs; this server, for photo previews (encrypted); Cloudflare, for linked computers; the timestamp service, while timestamps are on |
+| Share links, Keep out of AI | As the admin has set them |
+| Stays after an account is deleted | Only what there is: files outside the person's own folder, files in read-only storage, Word templates an admin added, the note of AI reading somebody else's file |
+
+A statement is sealed, and a person may hand it to a court. So when what the module does changes, its answer changes in the same release. Each answer has a test against what the module really does (`tests/security-statement.test.ts`).
+
 ### Things to know about where data goes
 
 - **Local Connect** traffic passes through Cloudflare's network, and its encryption ends at Cloudflare's edge. Processed copies of files on a person's computer are stored on the app storage, not the computer.
-- **Files are not encrypted by Document Management**: that is the storage's job (S3 or R2 server-side encryption, the NAS's own). Storage passwords and keys are encrypted (AES-256-GCM).
+- **Files are not encrypted by Document Management**: that is the storage's job (S3 or R2 server-side encryption, the NAS's own). Storage passwords and keys are, and so are photo previews (v1.33.3), with the app's key. **Files on a person's computer, or on storage they run, are never encrypted, moved or changed** by the app.
 - **What leaves the server**: the storage you configure; Cloudflare (Local Connect only); the timestamp service, which gets only a fingerprint. Previews and the PDF viewer run inside the app.
 
 ---
@@ -778,7 +754,7 @@ Because the module is a **connector, not storage**, file content never leaves th
 - **References** — provider ID, remote path, file name, MIME type, size
 - **Integrity data** — the SHA-256 `contentHash`
 - **User organisation** — favourites, keywords, notes, node links
-- **Encrypted credentials** — the provider config, AES-256-GCM ciphertext
+- **Encrypted credentials** — the provider config, encrypted with the app's key
 
 ```prisma
 model doc_document {
@@ -810,14 +786,14 @@ model doc_document {
 ```
 
 <Aside type="caution" title="Encrypted metadata, not content, in the cloud">
-The cloud database stores references and encrypted credentials — not files. Even a full database compromise exposes no file content and no usable credentials (without `DOC_ENCRYPTION_KEY`). The files, and the data sovereignty over them, remain with the storage provider.
+The cloud database stores references and encrypted credentials — not files. Even a full database compromise exposes no file content and no usable credentials (without the app's encryption key). The files, and the data sovereignty over them, remain with the storage provider.
 </Aside>
 
 ### Local Connect (ephemeral providers)
 
 The strongest form of data sovereignty is a source whose raw files **never leave the user's machine at all**. Mark such a provider **ephemeral** (`doc_storage_provider.isEphemeral`) — typically a [Local Connect companion-app](/document-management/roadmap/#local-connect-companion-app) WebDAV source reachable only while the user's machine is connected. The module then guarantees, for that source:
 
-- **Raw bytes are never persisted server-side.** The module stores references and *derived* artefacts only — never raw content — for any source. The `sharp` thumbnail cache (`utils/thumbnails.ts`) is **unwired** (no route generates or serves thumbnails; the only live thumbnail path is S3's presigned URL, which returns no bytes), so no rasterised copy of a raw original is ever written to disk. A forward-guard note in that util requires any future wiring to **skip ephemeral providers**.
+- **Raw bytes are never persisted server-side.** The module stores references and *derived* artefacts only — never raw content — for any source. A photo's preview from such a source is held in memory only, never written to disk (`utils/thumbnails.ts`).
 - **Derived data persists independently — and never on the machine.** A parsed artefact for an ephemeral source is written to a **persistent** writable store (the user's own default, else the app storage), never back onto the ephemeral provider (`resolveArtefactTarget`). So the searchable cognitive-pipeline KB (extracted text + embeddings) survives the machine going offline, while the original evidence stays local. If no persistent store is configured, `putParsedArtefact` **fails loudly** rather than persisting derived data on the ephemeral source.
 - **The integrity anchor is captured while reachable.** `createDocument` computes the `contentHash` by default for an ephemeral source (see [Chain of custody](#chain-of-custody) above), so a citation remains verifiable even after the raw original is offline.
 - **Offline is not an error.** A failed storage connection test on an ephemeral provider sets status `unavailable` (not `error`); already-ingested and derived data stays usable.
@@ -1006,7 +982,7 @@ A consolidated lookup of every control described on this page.
 | Authentication / MFA / device posture | Cloudflare Zero Trust Access | In front of every origin (free ≤ 50 users) |
 | Encryption in transit | Cloudflare Tunnel (no port forwarding) + Neon TLS | Transport layer |
 | Database encryption at rest | Neon PostgreSQL | Managed database |
-| Credential encryption | AES-256-GCM, key derived via SHA-256 from `DOC_ENCRYPTION_KEY` | `utils/encryption.ts` |
+| Credential encryption | The starter's `encryptField` (AES-256-GCM) with the app's key | `utils/encryption.ts` |
 | Credential storage | Encrypted ciphertext in `doc_storage_provider.config` (`@db.Text`) | Database |
 | Credential redaction | `toProviderResponse()` omits `config` | `document-management.service.ts` |
 | Tamper detection | GCM auth tag throws on modified ciphertext | `utils/encryption.ts` |
@@ -1035,7 +1011,7 @@ A consolidated lookup of every control described on this page.
 
 | Variable | Required | Default | Purpose |
 |----------|----------|---------|---------|
-| `DOC_ENCRYPTION_KEY` | Yes (secret) | — | 32+ char key for AES-256-GCM credential encryption. Generate with `openssl rand -hex 32` |
+| `DOC_ENCRYPTION_KEY` | Yes (secret) | — | The module's own key: signs share link access, and opens credentials saved before v1.33.3. Generate with `openssl rand -hex 32` |
 | `DOC_ALLOW_PRIVATE_ENDPOINTS` | No | `false` | `true` lets every provider reach loopback and private-network storage endpoints. Off, only admin-saved providers may. Never unlocks cloud-metadata or link-local addresses. See [Storage Endpoint Guard](#storage-endpoint-guard-ssrf) |
 | `DOC_MAX_UPLOAD_SIZE` | No | `52428800` (50MB) | Default maximum upload size, enforced on the byte stream; an admin override takes precedence |
 | `DOC_LOCAL_BASE_PATH` | No | `./data/doc-local` | Base directory the `LocalAdapter` is restricted to. Each user's Local provider is pinned to `u/<userId>` under it, and account erasure purges that folder |
@@ -1043,5 +1019,5 @@ A consolidated lookup of every control described on this page.
 | `DOC_THUMBNAIL_CACHE_DIR` | No | `./data/doc-thumbnails` | On-disk thumbnail cache directory |
 
 <Aside type="note" title="Per-provider credentials are not env vars">
-Storage credentials (access keys, WebDAV and Samba passwords) are not environment variables — they live encrypted in `doc_storage_provider.config`. This lets you connect multiple providers of the same type, each with its own credentials, all protected by the single `DOC_ENCRYPTION_KEY`.
+Storage credentials (access keys, WebDAV and Samba passwords) are not environment variables — they live encrypted in `doc_storage_provider.config`. This lets you connect multiple providers of the same type, each with its own credentials, all protected by the app's encryption key.
 </Aside>
