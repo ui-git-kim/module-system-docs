@@ -106,7 +106,7 @@ Added in v2.21.0. An app is one of three things, and it says which on **Admin �
 | | Whoever runs the app | It takes |
 |---|---|---|
 | **Operator-blind** | can't open it | Every module encrypts what people write with a key only they hold. No server search or AI on it, and no way back if they lose the key |
-| **Operator-restricted** | can't open it without leaving a record they can't remove | Every module encrypts what people write before saving it, AWS KMS holds the key and [only the running app may use it](/getting-started/aws-kms-setup/#step-6-lock-the-key-to-the-app) (v2.21.1), the activity record is permanent, the admin pages opened are recorded, and so is [signing in to the server](#sign-ins-to-the-server) (v2.21.2) |
+| **Operator-restricted** | can't open it without leaving a record they can't remove | Every module encrypts what people write before saving it, AWS KMS holds the key and [only the running app may use it](/getting-started/aws-kms-setup/#step-6-lock-the-key-to-the-app) (v2.21.1), the activity record is permanent, the admin pages opened are recorded, and so is [signing in to the server](#sign-ins-to-the-server) (v2.21.2). After a move from the server's own key, nothing still opens with the old one (v2.21.4) |
 | **Open to operator** | could open it in the database, and the app wouldn't record it | Anything less |
 
 The weakest part decides, and is named. A module that hasn't answered `content` counts as readable (v2.21.1): whatever doesn't go through the app's encryption is. **Not confirmed** is only for when everything is encrypted but the app can't tell one of the rest: AWS can't be asked about the key, or the host keeps no sign-in log the app can read. Both places also say what no set-up changes: names, email addresses and settings can always be read; the running app has to read content to search it and use AI on it, so somebody in full control of the server can reach it too; and what somebody does once they are on the server, or directly in the database, isn't in the app's record.
@@ -174,6 +174,45 @@ HKDF-derived subkeys (default) and per-tenant data keys (`SECURITY_KMS_PER_TENAN
 
 This protects against a **database breach / Neon-console access / stolen dump** — the ciphertext is useless without the key. It does **not** make the *app owner* unable to read the data: the app holds the key, and any app with server-side AI/search over content must be able to decrypt it. True "even the app can't read it" (client-side E2EE) is deliberately **not** a foundation goal — it forecloses server-side AI. Instead the foundation targets an **app owner accountability ceiling** — per-tenant keys, no admin-facing data surfaces, and access/decrypt auditing so a read is deliberate, single-tenant, and provable. See [The app owner accountability ceiling](/starter-template/roadmap/#the-app-owner-accountability-ceiling-why-not-zero-knowledge).
 </Aside>
+
+### Moving to another key
+
+Added in v2.21.4, for the move from the server's own key to [AWS KMS](/getting-started/aws-kms-setup/#if-the-app-is-already-in-use). The old key is kept, locked inside the new one, in `SECURITY_PREVIOUS_KEY` (`features/security/previous-keys.ts`). It only opens old things:
+
+- `decryptField` tries it when the key in use doesn't fit, with the same `tenantId` and `aad`. It is never tried when the key in use can't be had: AWS being out of reach, or the key of a person whose account was deleted.
+- `verifySeal` checks older [seals](/getting-started/record-integrity/) with it. Seals aren't made again: they are fingerprints, and open nothing.
+- The do-not-text list is asked about a number in both forms, so nobody who said stop is texted.
+
+**Saving it again.** Only the owner of a column knows whose key it was encrypted with, and what was bound in. So each feature and module registers a handler for each table that holds a value from `encryptField`, and the app runs them in the background:
+
+```typescript
+import { resealRows, securityRegistry } from '../security/index.js';
+
+securityRegistry.registerResealHandler({
+  id: 'billing.webhook-secret',
+  moduleId: 'billing',
+  what: 'Payment webhook secret', // the admin reads this
+  run: ({ signal }) =>
+    resealRows({
+      signal,
+      page: (after, take) =>
+        prisma.billingSettings.findMany({
+          where: { id: { gt: after } },
+          orderBy: { id: 'asc' },
+          take,
+          select: { id: true, tenantId: true, webhookSecret: true },
+        }),
+      // `options`: exactly what your own decryptField call passes
+      values: (row) => [{ column: 'webhookSecret', value: row.webhookSecret, options: { tenantId: row.tenantId } }],
+      // `was` holds the old values: write only where they are still there
+      save: (row, next, was) => prisma.billingSettings.updateMany({ where: { id: row.id, ...was }, data: next }),
+    }),
+});
+```
+
+For values inside JSON, write `run` yourself with `resealField(envelope, options)`, which returns the new envelope, or `null` when there is nothing to do. Return `{ moved, failed }`. A handler must be safe to run twice, and in two copies of the app at once.
+
+A module that lists `encryptedFields` and registers no handler is named on **Admin → Security → Keys** as not moved yet. What it encrypted still opens. The app doesn't call the move finished until every one has a handler.
 
 ## Webhook signature verification
 
