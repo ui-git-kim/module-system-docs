@@ -300,6 +300,8 @@ export interface ProvenanceResult {
 | `getUploadCapability(userId)` | `Promise<UploadCapability>` | Read-only (v1.18.3+). Whether the user can upload to the default right now (`canUpload`, with a `reason` and a displayable `message` when not), where the file would land (`own` or `shared`), and the upload limits. Database only. See [Uploading from another module's UI](#uploading-from-another-modules-ui-v1183). |
 | `listUploadFolders(userId, path?, page?)` | `Promise<UploadFolderListing>` | Read-only (v1.18.5+). The folders inside one folder of the place the user's uploads land, for a folder picker. Paths are relative to their upload root, ready to pass as an upload's `folder`. See [Letting the person choose a folder](#letting-the-person-choose-a-folder-v1185). |
 | `generateDocument(userId, input)` | `Promise<GeneratedDocument>` | Writes (v1.19.0+). Makes a Word document from a Structure node, with a Word template (`templateId`) or the automatic summary, stores it as a new document and links it to the node. See [Making documents from nodes](#making-documents-from-nodes-v1190). |
+| `saveBeside(documentId, userId, file)` | `Promise<SavedBeside>` | Writes (v1.35.0+). Saves something your module made in the folder one of the user's files is in. Always a new file. See [Saving beside a file](#saving-beside-a-file-v1350). |
+| `canSaveBeside(documentId, userId)` | `Promise<SavePlace>` | Read-only (v1.35.0+). Whether that can be done now, and where it is, in words to show. |
 | `listGenerationTemplatesFor(nodeType)` | `Promise<Array<{ id: string; name: string }>>` | Read-only (v1.19.0+). The enabled Word templates for that node type, and the any-type ones. |
 | `putParsedArtefact(userId, input)` | `Promise<ParsedArtefact>` | **Store** the output an external parser produced for a source (this module never parses). Bytes default to a derived writable area (`DOC_ARTEFACT_PREFIX`) unless `input.target` overrides; deduped by source `contentHash`. Never written to a read-only or **ephemeral (Local Connect)** provider — derived data is always redirected to a persistent store so it survives the source machine going offline. |
 | `getParsedArtefact(userId, source, opts?)` | `Promise<ParsedArtefact \| null>` | Fetch the latest (or a given `format`/`version`) stored artefact for a source — so a consumer can re-ingest without re-parsing. |
@@ -1071,6 +1073,10 @@ There are two ways bytes enter a provider through this module, and one resolutio
 | `upload(providerId, userId, path, file, metadata?)` (service) / `POST /upload/:providerId?path=` | The named provider, **checked to belong to** `userId`. | `path` names the full destination (folder + filename), as given. |
 | `uploadToDefault(userId, fileName, file, opts?)` (service) / `POST /upload?fileName=&folder=` | The user's own `isDefault` provider; **else** the app storage the admin set; else `BadRequestError`. | `opts.folder` (relative to the effective root, below), else `uploadPath`, else `basePath`, else the root. `fileName` is a basename. |
 
+**No upload replaces a file on storage a person connected** (v1.35.0): a linked computer (Local Connect), a NAS or their own cloud storage. One sent to a path that is taken is stored beside it, as `name (ab12cd34).ext`, and the answer says so (`path`, and `keptEarlier: true`). **Use the `path` you get back, not the one you sent.** If a file takes the name while yours is being sent, the upload is refused with `409 file_exists` and nothing is changed. On a linked computer nothing is ever deleted either.
+
+Only an upload to the **app storage** can replace a file: the person's own document at that path, or a global file an admin uploads again. The document's history records it (`replace-file`). Pass `reference: true` and that one never replaces either.
+
 **The resolution rule for `uploadToDefault`.** `opts.folder` is honoured on **every** target — it is the destination folder *relative to the caller's effective writable root*. What that root is, and how `fileName` is treated, depends on the target:
 
 | Target | Effective root | `opts.folder` | `fileName` |
@@ -1304,7 +1310,7 @@ It wraps the module's own `useUpload` / `useUploadToDefault` hooks and reports t
 | `size` | `string?` | shadcn button size. |
 | `className` | `string?` | Extra classes for the trigger. |
 | `disabled` | `boolean?` | Disable the control. |
-| `onUploaded` | `(result: DocumentUploadResult) => void` | Called with `{ path, providerId, size, mimeType, documentId, staged, keptEarlier }` after a successful upload. `keptEarlier` (v1.32.2+): a file of that name stayed because the person's records are on hold, and this one is beside it, at `path`. |
+| `onUploaded` | `(result: DocumentUploadResult) => void` | Called with `{ path, providerId, size, mimeType, documentId, staged, keptEarlier }` after a successful upload. `keptEarlier` (v1.32.2+): a file of that name was already there and stayed, and this one is beside it, at `path`. Always so on storage the person connected (v1.35.0), and on the app storage while their records are on hold. |
 
 `DocumentUploadProps` and `DocumentUploadResult` are exported from the same barrel.
 
@@ -1393,7 +1399,7 @@ A reference only becomes a document once its bytes are stored. Until then `getDo
 
 One limit, which needs uploads sent at the same moment (one after the other is always safe): on storage that ignores letter case, `Photo.png` and `photo.PNG` can land on one file.
 
-On v1.18.3, `reference=true` returned the existing `documentId` and replaced the file when the path was taken. Without `reference=true`, an upload to an existing path still replaces the file.
+On v1.18.3, `reference=true` returned the existing `documentId` and replaced the file when the path was taken. Without `reference=true`, an upload to an existing path replaces the person's own document on the app storage. On storage they connected it is stored beside the file there (v1.35.0).
 </Aside>
 
 The response is `201` with:
@@ -1640,6 +1646,34 @@ How it works:
 - **Limits.** One document lists at most 500 nodes and makes at most 1,500 `resolveTemplate` calls; past either, the rest is left out or blank, with a warning. A list shows at most 200 entries and lists nest at most 3 deep.
 - **Who may use which Word template.** Word templates are added by admins only (the **Word templates** tab of `/admin/documents`). Anyone signed in can use an enabled template for the node's type, or an any-type (`*`) one, on a node they can open. A template for another type is refused with a `400`; a disabled or missing template is a `404`, and so is a node the person cannot open.
 - **File name.** The template's pattern, filled in with the same merge tokens. Without one it is `<record> - <template>.docx`, and the summary is `<record> - Summary.docx`.
+
+## Saving beside a file (v1.35.0+)
+
+When your module makes something from a file the person chose (a summary, a letter, a table), offer to save it in the folder that file is in: on their computer, their own storage, or their folder on the app's.
+
+```typescript
+const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
+if (typeof dm?.saveBeside === 'function') {
+  const place = await dm.canSaveBeside(documentId, userId);
+  // { storage: 'Work files (Studio PC)', folder: 'Case 12', canSave: true, message: null, … }
+
+  const saved = await dm.saveBeside(documentId, userId, {
+    fileName: 'Summary.docx',
+    content: buffer,
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    source: 'ai-chat',
+  });
+  // { documentId, fileName: 'Summary.docx' (or the name it was given), providerId, path }
+}
+```
+
+- **Only because the person chose it.** Offer it beside your usual place, with the storage and folder named. Never make it the silent default: files on a person's computer are theirs.
+- **Always a new file.** A name that is taken gets a different one, and the answer says which. Nothing there is ever replaced or deleted, even when two are saved at once.
+- **Refused, never moved elsewhere.** A read-only folder is `403 read_only`; a computer that is off is `503 computer_off`. Show the message and let the person choose another place or try again. Don't fall back to another place without asking.
+- `documentId` can be any of the person's documents, or a part of a split PDF (it means the original).
+- `canSaveBeside` asks a linked computer whether it is on, so it can take up to five seconds. `canSave: false` comes with a `message` to show.
+- The new file is a document of the person's, with your module as the actor of its first version when you give `source`. It is announced as an upload is (`documents.document.uploaded`). Pass `hiddenFromAi` to keep it out of AI from the start.
+- The upload size limit applies (`413`).
 
 ## Splitting a PDF into parts (v1.24.0+)
 
