@@ -1,7 +1,7 @@
 ---
 title: Developer Workflow
 description: How to develop, test, version, and maintain the Billing module
-lastUpdated: 2026-07-15
+lastUpdated: 2026-12-13
 sidebar:
   order: 4
 ---
@@ -28,6 +28,7 @@ npm install
 npm run build        # One-time build (tsup → dist/)
 npm run dev          # Watch mode
 npm run type-check   # TypeScript check without emitting
+npm test             # Run the generated backend against a real Postgres engine
 ```
 
 ### Link for Local Testing
@@ -43,8 +44,9 @@ npm link             # Makes the `billing` CLI available globally
 | `src/module.ts` | Module definition — templates map, schema models, env vars, features | ✅ |
 | `src/templates/frontend/index.ts` | **All** frontend templates in one file (~2,000 lines of template-string constants) | ✅ |
 | `src/templates/backend/index.ts` | **All** backend templates in one file | ✅ |
-| `src/templates/schema.ts` | Prisma schema (`BillingSubscription`, `BillingSettings`, `BillingSubscriptionStatus`) | ✅ |
-| `src/scaffold/**`, `src/cli.ts` | Shared scaffold infrastructure | ❌ — updated via `scaffold:update`; report bugs upstream |
+| `src/templates/schema.ts` | Prisma schema (`BillingSubscription`, `BillingSettings`, `BillingPlan`, `BillingSubscriptionStatus`) | ✅ |
+| `tests/*.test.ts`, `tests/support/`, `tests/module-stubs/` | Billing's tests, a stand-in for Stripe, and the newer parts of the starter's security feature | ✅ |
+| `src/scaffold/**`, `src/cli.ts`, `tests/harness/**` | Shared scaffold infrastructure | ❌ — updated via `scaffold:update`; report bugs upstream |
 | `docs/` | Git submodule → the shared documentation site | ✅ (own push flow) |
 
 <Aside type="note" title="Monolithic template files">
@@ -72,7 +74,25 @@ Templates are template-string constants. Two escaping rules matter constantly:
 npm run build
 ```
 
-### 3. Test in a Starter App
+### 3. Run the Tests
+
+```bash
+npm test
+```
+
+The [test harness](/module-starter/building-modules/#running-the-generated-backend-npm-test) renders the backend and runs it on PGlite, with `tests/support/fake-stripe.ts` in place of Stripe. The starter's own row-security rules are on and the app connects as a role that must obey them, so a query that forgets whose space it is in fails here.
+
+| File | What it checks |
+|------|----------------|
+| `subscriptions.test.ts` | Who can pay, one subscription and one trial each, late and forged messages |
+| `limits.test.ts` | What each subscription status gives |
+| `app-settings.test.ts` | Taking over an earlier version's settings, two admins, moving to another encryption key |
+| `account-and-statement.test.ts` | Account deletion, the privacy export, the Security Statement's answers both ways |
+| `plans.test.ts` | What reaches Stripe and in which order, and what is refused |
+
+`.github/workflows/scaffold-ci.yml` runs these and the other checks on GitHub. It is off until you start it by hand or turn it on for every push with `gh variable set SCAFFOLD_CI_AUTO_RUN --body true`.
+
+### 4. Test in a Starter App
 
 In a starter template app (with the module linked):
 
@@ -101,17 +121,17 @@ Full CLI (from the scaffold):
 After an install, verify in the app:
 
 ```bash
-cd backend && npx prisma migrate dev --name add-billing && npm run type-check
+cd backend && npm run type-check
 cd ../frontend && npm run type-check
 ```
 
-Then boot the app and walk the flow: admin page config → pricing table renders → test-card checkout → webhook sync (`stripe listen` locally) → settings page shows the plan.
+Then start the app and walk through it: write and publish a plan → `stripe listen` → choose it with a test card → the settings page shows the plan.
 
-### 4. Version Bump
+### 5. Version Bump
 
 **Bump after any change to `src/templates/**` or `src/module.ts`** — see [Version Management](#version-management).
 
-### 5. Commit and Push
+### 6. Commit and Push
 
 Commit directly to `main` — this is an upstream repo; downstream apps pull from `main`.
 
@@ -210,7 +230,7 @@ Lessons from Billing's v1.17.0 → v1.18.1 scaffold merge:
 
 ### Adding a New Backend Endpoint
 
-1. Add the route handler inside `ROUTES_TEMPLATE` in `src/templates/backend/index.ts` — resolve the tenant with `req.user!.tenantId ?? req.user!.id` and choose `requireAdmin` vs member access deliberately.
+1. Add the route handler inside `ROUTES_TEMPLATE` in `src/templates/backend/index.ts` — take whose it is from `tenantOfRequest(req)`, check the body with a schema in `VALIDATION_TEMPLATE`, and use `requireAdmin` for anything that belongs to the app. A person spending money needs `requireWebSession`.
 2. Add the service method to `SERVICE_TEMPLATE` (log with `createModuleLogger('billing')`, `audit: true` for money/config mutations).
 3. Add request/response types to `TYPES_TEMPLATE` (backend) and the frontend `TYPES_TEMPLATE` + `SERVICE_TEMPLATE` so the frontend client stays in sync.
 4. All relative imports need `.js` extensions.
@@ -218,11 +238,13 @@ Lessons from Billing's v1.17.0 → v1.18.1 scaffold merge:
 ### Adding a New Database Table
 
 1. Add the model to `src/templates/schema.ts` — self-contained rules apply:
-   - `tenantId String` plain column (no `@relation`), `@unique` if one row per tenant
+   - No `@relation`
+   - A person's own rows: `tenantId` and `userId`, every query through `readOwn` / `updateOwn` (or `withTenantContext` + `owned()`), and an entry in `ownedModels`, the deletion handler and the export handler
+   - The app's own rows: not declared as anybody's, like `BillingSettings`
    - No edits to the `User` model
    - Skip `@@index` on columns that are already `@unique`
 2. Add the model name to `schema.modelNames` in `src/module.ts`.
-3. For a **breaking** schema change (rename/re-key), add an entry to the module `migrations` array (scaffold v1.18+) with expand → backfill → contract steps; additive changes just need `prisma migrate dev` in the app.
+3. For a **breaking** schema change (rename/re-key), add an entry to the module `migrations` array (scaffold v1.18+) with expand → backfill → contract steps; for an additive change `npx billing update` writes the migration.
 
 ### Adding a New Registry Registration
 
@@ -272,17 +294,10 @@ Init and the host boot check then verify the dependency is installed and its ver
 
 ### Lifecycle Hooks
 
-Not currently used. Available on the module definition:
+`src/module.ts` uses two, both run by the CLI in the app's folder, with no database or Stripe access:
 
-```typescript
-lifecycle: {
-  onInstall: async (context) => { /* after files are generated */ },
-  onUpdate: async (context) => { /* after update applies */ },
-  onUninstall: async (context) => { /* during uninstall — e.g. offer data export */ },
-},
-```
-
-An `onUninstall` hook that offers to cancel live Stripe subscriptions is on the [Roadmap](/modules/billing/roadmap/).
+- `onUninstall` warns that live subscriptions keep billing, and lists what to clean up by hand.
+- `onPrepareDatabase` renames the models of installs from before v2.3.0 in place, so their data stays.
 
 ---
 
@@ -318,7 +333,7 @@ After `npx billing init` in a test app, check:
 
 After changes to the Stripe surface, verify against a real Stripe test account:
 
-- `stripe listen --forward-to localhost:3100/api/v1/billing/webhook` and complete a test checkout — confirm the `Subscription` row upserts and status transitions land
+- `stripe listen --forward-to localhost:3100/api/v1/billing/webhook` and complete a test checkout — confirm the plan shows and its status changes land
 - `stripe trigger invoice.payment_failed` — `DunningBanner` appears; `stripe trigger invoice.paid` (or pay the invoice) — status recovers to active
 - Type-check against the host: the templates are kept type-clean against React 19 and current `stripe`/Prisma versions — regressions here were the subject of v1.4.1/v1.4.2
 
