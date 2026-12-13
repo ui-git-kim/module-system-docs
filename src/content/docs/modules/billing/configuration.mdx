@@ -1,14 +1,14 @@
 ---
 title: Configuration
-description: Environment variables, Stripe Dashboard setup, admin-page settings, and webhook connection for the Billing module
-lastUpdated: 2026-07-16
+description: Environment variables, the Billing admin page, plans, trials, failed payments, free limits, and the webhook
+lastUpdated: 2026-12-13
 sidebar:
   order: 1
 ---
 
 import { Aside, Steps } from '@astrojs/starlight/components';
 
-Billing keeps secrets in server environment variables and everything else in the database, managed from the `/admin/billing` page. This page covers all of it: env vars, the Stripe Dashboard prerequisites, the admin-page settings, and the webhook connection.
+The Stripe secret key is an environment variable. Everything else is set on `/admin/billing` and kept in the database, for the whole app: any admin sees and changes the same settings.
 
 ---
 
@@ -16,171 +16,152 @@ Billing keeps secrets in server environment variables and everything else in the
 
 ### Module Variables (collected during init)
 
-| Variable | Required | Secret | Description |
-|----------|----------|--------|-------------|
-| `STRIPE_SECRET_KEY` | ✅ Yes | ✅ | Stripe secret key (`sk_test_...` / `sk_live_...`) from [dashboard.stripe.com/apikeys](https://dashboard.stripe.com/apikeys). The only variable Billing requires. |
-| `STRIPE_WEBHOOK_SECRET` | ❌ No | ✅ | Webhook signing secret (`whsec_...`) for **local development only** (Stripe CLI). Deployed apps connect the webhook from `/admin/billing` instead — the stored secret takes precedence over this variable. |
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `STRIPE_SECRET_KEY` | ✅ Yes | Stripe secret key (`sk_test_...` / `sk_live_...`) from [dashboard.stripe.com/apikeys](https://dashboard.stripe.com/apikeys) |
+| `STRIPE_WEBHOOK_SECRET` | ❌ No | Webhook signing secret for **local development only** (Stripe CLI). A deployed app connects the webhook on `/admin/billing`, and that secret comes first |
 
 ### Host Variables Billing Reads
 
-These are provided by the starter template, not by Billing's init:
-
-| Variable | Used For | Fallback |
+| Variable | Used For | Without it |
 |----------|----------|----------|
-| `FRONTEND_URL` | Checkout success/cancel URLs and the Customer Portal return URL (`{FRONTEND_URL}/settings/billing`) | `http://localhost:5173` |
-| `SECURITY_ENCRYPTION_KEY` | Field encryption for the stored webhook signing secret (AES-256-GCM via the host's `encryptField`). Required for the admin "Set up webhook" flow. | None — webhook connect fails with a clear error if absent |
-| `BILLING_PUBLIC_URL` / `PUBLIC_BACKEND_URL` | Pre-fills the "Public backend URL" field on the admin webhook panel | Empty field (owner types the URL) |
-
-<Aside type="note" title="No frontend environment variables">
-Earlier versions used `VITE_STRIPE_PUBLISHABLE_KEY` and `VITE_STRIPE_PRICING_TABLE_ID`. Since v1.4.0 these are **owner-managed settings** on `/admin/billing`, stored in `BillingSettings` and served to the pricing table via `GET /api/v1/billing/config`. Nothing Stripe-related goes in the frontend `.env`.
-</Aside>
-
-### Init Prompts
-
-Billing asks **no interactive prompts** during `npx billing init` (`prompts: []` in `module.ts`). The only inputs are the environment variables above.
+| `FRONTEND_URL` | Where Stripe sends people back to (`{FRONTEND_URL}/settings/billing`) | `http://localhost:5173` |
+| `SECURITY_ENCRYPTION_KEY` | Encrypts the webhook signing secret, unless the app's key is in AWS KMS. Also signs checkout links, so keep it set after a move to AWS (the set-up gives it a new value) | Connecting the webhook fails with a clear message when the app has no encryption key |
+| `BILLING_PUBLIC_URL` / `PUBLIC_BACKEND_URL` | Pre-fills the public address on the webhook panel | An admin types it |
 
 ---
 
-## Stripe Dashboard Setup
-
-Before the module can sell anything, set up your Stripe account:
+## Setting It Up
 
 <Steps>
-1. **Create a product and recurring price**
+1. **Connect Stripe.** Set `STRIPE_SECRET_KEY` and restart. The top of `/admin/billing` shows which account it is and whether the key is test or live.
 
-   In [Products](https://dashboard.stripe.com/products), create each plan as a product with a recurring price. Add a free-trial period on the price if you want trials — `TrialCountdown` and `TrialExpiringAlert` pick it up automatically.
+2. **Write your plans** on the **Plans** tab, and publish them. Already have products in Stripe? Import them from the **Stripe** tab: they are labelled as this app's, and keep their prices and subscribers.
 
-2. **Add entitlement metadata to each product** (optional)
+3. **Connect the webhook** once the app is at a public address. Nobody can subscribe before this, because the app wouldn't hear about their payment.
 
-   On the product, add metadata keys starting with `max_` or `limit_`:
+4. **Verify the connection** with the test key. It makes a throwaway customer and waits for Stripe's message.
 
-   ```
-   max_projects: 25
-   max_team_members: 5
-   limit_api_calls: 10000
-   ```
+5. **Set up tax** in [Stripe → Settings → Tax](https://dashboard.stripe.com/settings/tax). Checkout asks Stripe to work tax out.
 
-   These become the plan's limits at runtime and override the owner-configured defaults. See [Entitlements](#entitlement-options).
-
-3. **Create a Pricing Table**
-
-   Under [Pricing tables](https://dashboard.stripe.com/pricing-tables), build a table with your prices. Copy the pricing table ID (`prctbl_...`) — you'll paste it into the admin page. Enable promotion codes on the table if you use them.
-
-4. **Enable the Customer Portal**
-
-   Under [Settings → Billing → Customer portal](https://dashboard.stripe.com/settings/billing/portal), activate the portal and choose what customers can do (update payment method, view invoices, cancel).
-
-5. **Enable automatic tax** (recommended)
-
-   Checkout sessions are created with `automatic_tax: { enabled: true }` and `customer_update: { address: 'auto' }`, so returning customers keep their address current. Configure tax in [Settings → Tax](https://dashboard.stripe.com/settings/tax).
+6. **Go live.** Set the live key, choose **Copy test plans to live** on the Plans tab, and connect the webhook again. Test and live are separate at Stripe.
 </Steps>
 
 ---
 
-## Admin Page Settings
-
-Everything below lives on `/admin/billing` (owner only) and is stored per tenant in the `BillingSettings` table.
-
-### Stripe Configuration (non-secret)
-
-| Setting | Stored As | Purpose |
-|---------|-----------|---------|
-| Product ID (optional) | `BillingSettings.stripeProductId` | Scope the module to one product on a shared Stripe account |
-| Publishable key | `BillingSettings.stripePublishableKey` | Rendered by the embedded pricing table (`pk_...` — public by design) |
-| Pricing table ID | `BillingSettings.stripePricingTableId` | Which Stripe Pricing Table to embed (`prctbl_...`) |
-
-The frontend fetches the publishable key and pricing table ID from `GET /api/v1/billing/config`; until both are set, `StripePricingTable` renders a "not configured" placeholder instead of the table.
-
-### Webhook Connection
-
-The **Set up webhook** button automates the whole webhook flow:
-
-1. Validates the `STRIPE_SECRET_KEY` against the Stripe API before changing anything.
-2. Deletes any existing Stripe webhook endpoint with the same URL (Stripe only returns the signing secret at creation time, so it recreates to get a storable secret).
-3. Creates the endpoint at `{publicUrl}/api/v1/billing/webhook`, subscribed to the events the module handles.
-4. Encrypts the signing secret with the host's field encryption (`SECURITY_ENCRYPTION_KEY`) and stores it in `BillingSettings.stripeWebhookSecretEnc` — never plaintext, never in `.env`.
-
-The webhook handler resolves the signing secret **DB-first, env-fallback**: an admin-connected secret wins; `STRIPE_WEBHOOK_SECRET` covers local development.
-
-<Aside type="caution" title="Deployed URLs only">
-The connect flow refuses `localhost` / `127.0.0.1` — Stripe cannot reach your machine. For local development use the Stripe CLI (below). If field encryption isn't available, the flow rolls back the endpoint it created and reports the error rather than leaving a half-configured webhook.
-</Aside>
-
-The **connection status** panel shows whether a secret is available and from where: `db` (admin-connected), `env` (`STRIPE_WEBHOOK_SECRET`), or `none`.
-
-### Entitlement Options
-
-The **Plan entitlements** section lets the owner define limit options without touching Stripe:
+## Plans
 
 | Field | Meaning |
 |-------|---------|
-| Key | Metadata-style key, e.g. `max_projects` |
-| Label | Human-readable name shown in the admin UI |
-| Limit | Default numeric limit |
-| Enabled | Toggle an option on/off without deleting it |
+| Name, description, feature bullets | Shown on the plan card. Up to 15 bullets of 80 characters (Stripe's limits) |
+| Slug | The plan's lasting name. Locked once the plan is in Stripe, with the currency and tax behaviour |
+| Billing options | Monthly, yearly, or both. "Original price" is only shown, struck through |
+| Trial | The plan's own length, or the app's default |
+| Plan limits | Keys starting `max_` or `limit_`, for example `max_projects: 25`. `-1` is unlimited, `0` is none |
+| Show as "Recommended" | Highlights the card |
 
-Stored as JSON in `BillingSettings.entitlements`. At runtime, `GET /api/v1/billing/entitlements` merges these **under** the active plan's Stripe product metadata — Stripe metadata wins for the plan; the admin values act as configurable defaults. See [Integration → Entitlements](/modules/billing/integration/#the-entitlements-system) for the full merge order.
+- **Changing a price** makes a new price in Stripe and archives the old one, after you confirm. People on the plan keep the price they have.
+- **Saving a published plan** changes Stripe at once. There is no draft of a published plan.
+- **Archiving** takes a plan off sale. Plans are never deleted, and people on one keep it.
+- **On the live key**, publishing, changing, archiving and importing ask an admin to confirm it's them, at the hardened and strict [security levels](/starter-template/security-feature/).
 
 ---
 
-## Webhook Events
+## Trials and Failed Payments
 
-The handler processes these events. The admin connect flow subscribes the endpoint to this list, except `invoice.payment_succeeded` — the handler accepts it defensively (Stripe CLI forwarding, manually created endpoints), but the connect flow subscribes to `invoice.paid` only, which covers the same payments:
+| Setting | Default | What it does |
+|---------|---------|--------------|
+| Default trial length | 0 (none) | For plans without their own |
+| When a trial ends and they haven't added a card | Pause the plan | Or cancel it, or send an invoice. Stripe does this |
+| After a payment fails, keep their plan for | 7 days | After that they have the free limits until they pay. 0 ends the plan's limits at once |
+
+**The free trial is for a person's first subscription.** Stripe is asked what they had before, so cancelling and starting again doesn't give another. Plan cards don't offer a trial to somebody who can't have one.
+
+Somebody who has added a card is charged when the trial ends.
+
+---
+
+## Free Limits
+
+What people without a paid plan can use. Each has a key (such as `max_projects`), a label, a limit and a switch. A plan's own limits replace these while it lasts.
+
+A plan's limits apply while the subscription is **active** or **on trial**, and for the days above after a failed payment. They don't apply once it is cancelled, paused, or was never paid. See [Integration → the order they apply in](/modules/billing/integration/#the-entitlements-system).
+
+---
+
+## Webhook
+
+**Set up webhook** does the whole thing:
+
+1. Checks the secret key with Stripe before changing anything.
+2. Removes an endpoint with the same address (Stripe gives the signing secret only when it makes one).
+3. Makes the endpoint at `{publicUrl}/api/v1/billing/webhook`. The address must start with `https://`.
+4. Saves the signing secret encrypted. If it can't, the new endpoint is removed again.
+
+**Rebuild** makes the endpoint again with the current list of events. Stripe never adds events to an existing one.
+
+<Aside type="caution" title="Deployed addresses only">
+Stripe can't reach `localhost`. For local development use the Stripe CLI (below).
+</Aside>
+
+**Moving the app's key to AWS KMS?** Update the starter to v2.21.4 or later first. Then there is nothing to do here, and no need to reconnect the webhook: the stored secret keeps working, and the app saves it again with the new key in the background. **Admin → Security → Keys** shows it as "Payment webhook secret". On an older starter the move makes the stored secret unreadable.
+
+### Events
 
 | Event | Effect |
 |-------|--------|
-| `checkout.session.completed` | Fetches the subscription and upserts the local row (resolves the tenant from `client_reference_id`) |
-| `customer.subscription.created` | Syncs subscription state to the database |
-| `customer.subscription.updated` | Syncs subscription state (plan changes, cancellation flags, period end) |
-| `customer.subscription.deleted` | Marks the local subscription `CANCELED` |
-| `invoice.payment_failed` | Marks the subscription `PAST_DUE` (drives the `DunningBanner`) |
-| `invoice.paid` / `invoice.payment_succeeded` | Recovers `PAST_DUE` back to `ACTIVE` (never overrides trialing/cancelled states) |
-| `customer.subscription.trial_will_end` | Acknowledged only — trial alerts are driven by `trialEndsAt` in the frontend |
+| `checkout.session.completed` | Reads the subscription from Stripe and saves it |
+| `customer.subscription.created` / `updated` | Saves its state |
+| `customer.subscription.deleted` | Marks it cancelled, for good |
+| `invoice.payment_failed` | Active or on trial becomes past due, and the days of grace start |
+| `invoice.paid` / `invoice.payment_succeeded` | Past due becomes active again |
+| `customer.subscription.trial_will_end` | Tells other modules (`billing.trial.will_end`) |
 
-Processing is **idempotent** (recently-processed event IDs are deduplicated in memory) and **retry-safe**: internal failures return HTTP 5xx so Stripe retries; the event is only marked handled after successful processing.
+**Order doesn't matter.** Stripe sends messages again after a failure, so an old one can arrive last. Each carries the time it was sent, and one older than the last is ignored. A cancelled subscription never comes back to life, whatever arrives afterwards.
 
-<Aside type="note" title="Raw body requirement">
-Stripe signature verification needs the **raw request body**. Every supported host (**starter ≥ v2.13.1**, the module's minimum since billing v2.3.6) captures it app-wide — `req.rawBody` via the global `express.json` verify hook. The handler reads `req.rawBody` and **rejects any delivery without it** with a generic 400 (v2.3.6; it never verifies against a re-serialised `req.body`), so a misconfigured host fails safe: deliveries are refused rather than accepted unsigned.
-</Aside>
+**Whose it is** comes from the signed reference on the checkout, then from the saved Stripe customer, then from the id stamped on that customer. A reference that doesn't verify counts for nothing.
 
-<Aside type="note" title="Production delivery needs the CORS carve-out">
-Webhook deliveries are server-to-server and carry **no `Origin` header**, which the starter's production CORS rejects by default. Billing registers the webhook with `allowNoOrigin: true` in `webhook.registration.ts` (since v1.4.3) so signed deliveries reach the handler — the HMAC, not the Origin, authenticates the caller. Apps generated by older module versions should run `npx billing update`. See [Route Registry](/starter-template/registries/#route-registry).
-</Aside>
+A failure inside the app answers with a 5xx, so Stripe tries again. A message without a valid signature, or without the raw body it needs (`req.rawBody`, which the starter captures), gets a plain 400.
+
+---
+
+## What Stripe Holds, and What Is Deleted
+
+| | Where | When the account is deleted |
+|---|---|---|
+| Card details | Stripe only | Kept by Stripe, under its own rules |
+| Email address and account id, sent when somebody first opens a checkout | Stripe | Kept with their invoices. Deleted if they never had a subscription or an invoice |
+| Subscription state (plan, status, dates) | The app | Deleted |
+| Every subscription and open checkout | Stripe | Cancelled and closed |
+| Plans, settings, the webhook | The app | Kept, even when the admin who set them up leaves |
+
+The app's [Security Statement](/starter-template/help-feature/#the-security-statement) says this in its **Payments** section (starter v2.21.10+), with who people pay. That name is your Stripe account's public business name: set it in Stripe under **Settings → Business → Public details**, or it reads "Not confirmed". [What each line follows](/modules/billing/integration/#security-statement).
 
 ---
 
 ## Local Development
 
-Stripe can't reach `localhost`, so use the Stripe CLI to forward events:
-
 ```bash
 stripe listen --forward-to localhost:3100/api/v1/billing/webhook
 ```
 
-The CLI prints a signing secret — put it in the backend `.env`:
+The CLI prints a signing secret. Put it in the backend `.env`:
 
 ```env
 STRIPE_SECRET_KEY=sk_test_...
 STRIPE_WEBHOOK_SECRET=whsec_...   # from `stripe listen`
 ```
 
-Use [Stripe test cards](https://docs.stripe.com/testing) (e.g. `4242 4242 4242 4242`) to exercise checkout, and `stripe trigger invoice.payment_failed` to test the dunning flow.
+Checkout needs one of the two secrets, here too. Use [Stripe's test cards](https://docs.stripe.com/testing) (for example `4242 4242 4242 4242`), and `stripe trigger invoice.payment_failed` to see a failed payment.
 
 ---
 
-## Internal Constants
+## Fixed Values
 
-Behaviour baked into the templates (change requires editing the module templates — see [Developer Workflow](/modules/billing/developer-workflow/)):
-
-| Constant | Value | Where |
+| Value | | Where |
 |----------|-------|-------|
-| Stripe API version | `2024-12-18.acacia` (pinned, cast to the SDK's expected literal) | `billing.service.ts`, `stripe.webhook.ts` |
-| Plan details cache TTL | 5 minutes (in-memory, per product+price) | `billing.service.ts` |
-| Webhook dedupe window | Last 1,000 event IDs (in-memory, per process) | `stripe.webhook.ts` |
-| Invoice list cap | `limit` query param capped at 100 | `billing.routes.ts` |
-| Checkout success URL | `{FRONTEND_URL}/settings/billing?success=true` | `billing.service.ts` |
-| Checkout cancel URL | `{FRONTEND_URL}/settings/billing?canceled=true` | `billing.service.ts` |
-
-<Aside type="tip" title="API version drift">
-Webhook payloads arrive in your **Stripe account's** API version, not the pinned one. Stripe moved `current_period_end` from the subscription to the subscription item in `2025-03-31.basil`, so the sync logic reads the item first and falls back to the subscription — both payload shapes work.
-</Aside>
+| Stripe API version | `2024-12-18.acacia`. Webhook messages arrive in your account's version, and both places Stripe has kept `current_period_end` are read | `billing.service.ts` |
+| Plan details cache | 5 minutes, per copy of the app. An outage at Stripe uses the last known plan, then the plan as published here | `billing.service.ts` |
+| Plan card prices cache | 1 minute | `billing.service.ts` |
+| Repeated webhook messages | The last 1,000 are remembered, per copy of the app | `stripe.webhook.ts` |
+| Invoices in one request | Up to 100 (Stripe's limit) | `billing.routes.ts` |

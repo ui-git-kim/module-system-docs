@@ -1,14 +1,14 @@
 ---
 title: Integration
 description: How other modules gate features on the plan, register entitlements, and call the billing service
-lastUpdated: 2026-07-15
+lastUpdated: 2026-12-13
 sidebar:
   order: 3
 ---
 
 import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 
-Billing exists so **other modules can gate features on the tenant's plan**. This page is the definitive guide for module developers: the entitlements system, the service registry, the security manifest, and every registration Billing makes — with full interfaces.
+Billing exists so **other modules can limit features by a person's plan**. This page is the definitive guide for module developers: the entitlements system, the service registry, the security manifest, and every registration Billing makes — with full interfaces.
 
 ---
 
@@ -60,11 +60,17 @@ Init and the host boot check verify the dependency is installed and its version 
 
 Entitlements are numeric plan limits (e.g. "Pro allows 25 projects"). The effective limit for a key is resolved in this order (later wins):
 
-1. **Your registered `defaultLimit`** — the free/no-subscription fallback, supplied when you check
-2. **Owner-configured options** — enabled entries from `/admin/billing` (stored in `BillingSettings.entitlements`)
-3. **Stripe product metadata** — `max_*` / `limit_*` keys on the active plan's product (authoritative for the plan)
+1. **Your registered `defaultLimit`**, on the side that checks (register on the backend too, see below)
+2. **The app's free limits**, set by an admin on `/admin/billing`
+3. **The plan's limits**: `max_*` / `limit_*` keys on its Stripe product, **only while the plan is in effect**
 
-Entitlements are evaluated **per tenant**, so every member of the account inherits the owner's plan limits.
+| Subscription | Limits |
+|--------------|--------|
+| Active, or on trial | The plan's |
+| Payment failed | The plan's for the days the admin allows (7 to begin with), then the free ones |
+| Cancelled, paused, never paid, or none | The free ones |
+
+When Stripe can't be reached, the plan's last known limits are used, then the plan as it was published from the app, so an outage never takes away what somebody pays for.
 
 ### Step 1 — Register Your Entitlement (frontend)
 
@@ -87,9 +93,9 @@ entitlementsRegistry.register({
 
 The `getUsage` function is what lets `useEntitlements().canUse('max_projects')` work **without** the caller passing usage — Billing asks your module how much is used.
 
-### Step 2 — Register on the Backend (optional)
+### Step 2 — Register on the Backend
 
-The backend registry mirrors the frontend one (minus `getUsage`) and exists so backend code can resolve default limits:
+The backend registry mirrors the frontend one (minus `getUsage`). Its defaults are where the limits start for everybody, so register the same key and default here:
 
 ```typescript
 // backend/src/features/my-feature/entitlements.registration.ts
@@ -137,7 +143,7 @@ router.post('/projects', async (req, res, next) => {
     const billing = serviceRegistry.get('billing');
 
     const currentCount = await myFeatureService.countProjects(tenantId);
-    const check = await billing.checkEntitlement(tenantId, 'max_projects', currentCount, 3);
+    const check = await billing.checkEntitlement(tenantId, 'max_projects', currentCount, 0);
 
     if (!check.allowed) {
       return res.status(403).json({
@@ -241,16 +247,17 @@ if (subscription.status !== 'active' && subscription.status !== 'trialing') {
 
 ### Service Methods
 
-Every method is tenant-scoped — pass the tenant ID (`req.user.tenantId ?? req.user.id`), never a raw user-supplied value.
+Methods about a person take their tenant ID (`req.user.tenantId ?? req.user.id`), never a value from the request. The rest are about the app; `actorId` is the admin, for the log.
 
-**Subscription and Stripe sessions:**
+**A person's subscription:**
 
 | Method | Parameters | Returns | Description |
 |--------|-----------|---------|-------------|
 | `getSubscription(tenantId)` | `string` | `SubscriptionResponse` | Status + plan details (plan fetched from Stripe, 5-min cache) |
-| `getOrCreateStripeCustomer(tenantId, email)` | `string, string` | `string` | Existing or new Stripe customer ID (stamps `tenantId` in customer metadata) |
-| `createCheckoutSession(tenantId, email, priceId)` | `string, string, string` | `string` (URL) | Checkout session with automatic tax; `client_reference_id = tenantId` |
-| `createPortalSession(tenantId)` | `string` | `string` (URL) | Customer Portal session (throws `NotFoundError` without a customer) |
+| `getOrCreateStripeCustomer(tenantId, email)` | `string, string` | `string` | Their Stripe customer, made and saved the first time |
+| `createCheckoutSession(tenantId, email, priceId)` | `string, string, string` | `string` (URL) | Refuses a price not on sale, a second subscription, and a checkout before a webhook is connected ([details](/modules/billing/usage/#what-checkout-refuses)) |
+| `createPortalSession(tenantId, priceId?)` | `string, string?` | `string` (URL) | Customer Portal, or its plan-change page. `NotFoundError` without a subscription |
+| `getPlanCards(tenantId)` | `string` | `PlanCardsResponse` | The plans on sale, as this person sees them |
 | `getPlanDetails(productId, priceId)` | `string, string` | `SubscriptionPlan` | Product + price from Stripe, cached 5 minutes |
 | `getPaymentMethod(tenantId)` | `string` | `PaymentMethodResponse \| null` | Default card on file |
 | `getInvoices(tenantId, limit?)` | `string, number` | `InvoicesListResponse` | Invoice history with `hasMore` |
@@ -259,36 +266,29 @@ Every method is tenant-scoped — pass the tenant ID (`req.user.tenantId ?? req.
 
 | Method | Parameters | Returns | Description |
 |--------|-----------|---------|-------------|
-| `getPlanLimits(tenantId)` | `string` | `{ limits, planName, status }` | Effective limits — admin config overlaid by Stripe metadata |
-| `checkEntitlement(tenantId, key, currentUsage, defaultLimit)` | `string, string, number, number` | `EntitlementCheck` | The enforcement primitive |
-| `getEntitlementConfig(tenantId)` | `string` | `EntitlementConfig` | Owner-configured options |
-| `setEntitlementConfig(tenantId, config)` | `string, EntitlementConfig` | `EntitlementConfig` | Replace the options (audit-logged) |
+| `getPlanLimits(tenantId)` | `string` | `{ limits, planName, status }` | What they can use now. `planName` is null when no plan is in effect |
+| `checkEntitlement(tenantId, key, currentUsage, defaultLimit)` | `string, string, number, number` | `EntitlementCheck` | Use this to enforce a limit. `defaultLimit` is only for a key nobody registered or set |
+| `getEntitlementConfig()` | — | `EntitlementConfig` | The app's free limits |
+| `setEntitlementConfig(actorId, config)` | `string, EntitlementConfig` | `EntitlementConfig` | Replace them |
 
-**Stripe config and webhook (admin plumbing):**
-
-| Method | Parameters | Returns | Description |
-|--------|-----------|---------|-------------|
-| `getStripeConfig(tenantId)` | `string` | `StripeConfig` | Owner-managed non-secret settings |
-| `setStripeConfig(tenantId, config)` | `string, StripeConfig` | `StripeConfig` | Save settings (audit-logged) |
-| `resolveWebhookSecret()` | — | `string \| null` | Signing secret, DB-first (decrypted) then env |
-| `connectWebhook(tenantId, publicUrl)` | `string, string` | `{ endpointId, connected }` | Create the Stripe endpoint + store the secret encrypted |
-| `getConnectionStatus(tenantId)` | `string` | `{ webhookConnected, endpointId, source, suggestedUrl }` | Whether/where a signing secret exists (never returns the secret). The named `WebhookConnectionStatus` type exists frontend-side only |
-
-**Webhook sync (called by the webhook handler — rarely needed directly):**
+**The app's settings and webhook:**
 
 | Method | Parameters | Returns | Description |
 |--------|-----------|---------|-------------|
-| `syncSubscriptionFromWebhook(stripeSubscription, stripeCustomerId, tenantId?)` | `Stripe.Subscription, string, string?` | `void` | Upsert local state; resolves the tenant from the arg, an existing row, or customer metadata |
-| `handleSubscriptionDeleted(stripeSubscriptionId)` | `string` | `void` | Mark `CANCELED` |
-| `handlePaymentFailed(stripeCustomerId)` | `string` | `void` | Mark `PAST_DUE` |
-| `handlePaymentSucceeded(stripeCustomerId)` | `string` | `void` | Recover `PAST_DUE` → `ACTIVE` only |
+| `getStripeConfig()` | — | `StripeConfig` | Trial and grace settings |
+| `setStripeConfig(actorId, config)` | `string, StripeConfig` | `StripeConfig` | Save them |
+| `resolveWebhookSecret()` | — | `string \| null` | The saved signing secret (decrypted), else the environment's |
+| `connectWebhook(actorId, publicUrl)` | `string, string` | `{ endpointId, connected }` | Make the Stripe endpoint and save its secret encrypted |
+| `getConnectionStatus()` | — | `{ webhookConnected, endpointId, source, suggestedUrl }` | Whether there is a secret and where it comes from, never the secret |
+
+**Webhook sync** (`syncSubscriptionFromWebhook`, `handleSubscriptionDeleted`, `handlePaymentFailed`, `handlePaymentSucceeded`, `handleTrialWillEnd`) is called by the webhook handler. Don't call it yourself: each needs the time Stripe sent the event, to ignore what arrives late.
 
 **Lifecycle (account deletion):**
 
 | Method | Parameters | Returns | Description |
 |--------|-----------|---------|-------------|
-| `cancelStripeSubscriptionForTenant(tenantId)` | `string` | `void` | Cancel the live subscription; **retains** the Stripe Customer + invoices. Idempotent. |
-| `deleteStripeCustomerForTenant(tenantId)` | `string` | `void` | **Full erasure** — deletes the Stripe Customer (cascades to subscriptions, removes invoices from Stripe). A separate, deliberate action; not part of the standard deletion cascade. Idempotent. |
+| `cancelStripeSubscriptionForTenant(tenantId)` | `string` | `void` | Closes their open checkouts and cancels every subscription. Keeps the Stripe customer and invoices, unless they never had either. Safe to run again |
+| `deleteStripeCustomerForTenant(tenantId)` | `string` | `void` | **Complete deletion**: removes the Stripe customer and invoices. Nothing in the module calls it. A [hold](/getting-started/privacy-model/#holds-the-person-decides) on the person's records refuses it |
 
 ---
 
@@ -332,7 +332,7 @@ All fire **after** the local `Subscription` row is committed, and **fire-and-for
 |--------------------------|------|-----------|---------|
 | `entitlements` | `billing.entitlements` | The resolved limits map (`Record<string, number>`) before it is returned | `{ tenantId, status, planName }` |
 
-Applied inside `getPlanLimits`, after the admin defaults + Stripe metadata are merged — so a module can grant or cap limits at runtime (e.g. grandfathered users). Return the (possibly modified) map:
+Applied inside `getPlanLimits`, after everything above is merged — so a module can grant or cap limits at runtime (e.g. grandfathered users). Return the (possibly modified) map:
 
 ```typescript
 import { filterRegistry } from '../../config/filter.registry.js';
@@ -367,46 +367,69 @@ export function PlanWidget() {
 
 ## Security Registry
 
-Billing declares its data surface and participates in the host's account-deletion cascade. Other modules don't call this — but if your module stores billing-adjacent data, mirror the pattern.
+A person's own data here is one row, their subscription. The settings and plans are the app's, so they aren't declared as anybody's.
 
 ### Manifest
 
 ```typescript
 securityRegistry.register({
   moduleId: 'billing',
-  ownedModels: [
-    { model: 'Subscription', ownerColumn: 'tenantId' },
-    { model: 'BillingSettings', ownerColumn: 'tenantId' },
-  ],
-  encryptedFields: [
-    { model: 'BillingSettings', field: 'stripeWebhookSecretEnc' },
-  ],
+  // The table's name in the database. Row security is on from starter v2.18.1.
+  ownedModels: [{ model: 'Subscription', ownerColumn: 'tenantId', rowSecurity: true }],
+  // always: Billing encrypts it itself at every security level
+  encryptedFields: [{ model: 'BillingSettings', field: 'stripeWebhookSecretEnc', always: true }],
   dataCategories: [
     { name: 'subscription', classification: 'owned' },
-    { name: 'billing_settings', classification: 'owned' },
     { name: 'stripe_customer_records', classification: 'preserved' },
   ],
   credentialTypes: ['stripe'],
-  auditEvents: [
-    'billing.subscription.created',
-    'billing.subscription.updated',
-    'billing.subscription.canceled',
-  ],
+  auditEvents: ['billing.subscription.updated', 'billing.subscription.canceled', 'billing.payment.failed', 'billing.payment.recovered'],
 });
 ```
 
-### Deletion Handler
+<Aside type="caution" title="Don't query the subscription table yourself">
+With row security on, a query outside `withTenantContext` finds nothing. Use the service.
+</Aside>
+
+### Deletion and Export
+
+| Handler | What it does |
+|---------|--------------|
+| Deletion `billing.subscription` (order `500`) | Closes open checkouts and cancels every subscription at Stripe, then deletes the person's row. A failure at Stripe stops the deletion, so it can be tried again. Stripe keeps the customer and invoices, for tax |
+| Export `billing.account` | The person's subscription. Invoices and cards are in the Stripe portal |
+
+An admin who deletes their account leaves the plans, settings and webhook as they are.
+
+### Security Statement
+
+Registered as **Payments** (starter v2.21.0+). The answers are worked out each time a statement is issued, so they follow the set-up by themselves. From starter v2.21.10 they fill a [section of their own](/starter-template/help-feature/#what-it-says); before that, Stripe is a row in the table of services.
+
+| On the statement | Follows |
+|--------|---------|
+| Stripe takes the payments, and keeps payment records after an account is deleted | Shown while the app has a Stripe key, and after that for as long as anybody in the app still has something at Stripe. Then it says the app no longer takes payments |
+| "Test mode: no real money is taken" | The key: `sk_test_` or `rk_test_` |
+| **You pay**, and the country | Your Stripe account: its **public business name** (Stripe → Settings → Business → Public details) and the country it is registered in. Asked once a day and saved with a mark of the key it goes with, so a changed key reads "Not confirmed" until Stripe has been asked again, which the next statement starts by itself |
+| What Stripe keeps, the app keeps, and the business can see; the card is typed on Stripe's page; only signed messages count | Always, because that is how the code works |
+| Where Stripe handles it, its certification and links | The starter's list of services, with the day each page was read |
+| The webhook secret is encrypted | Shown while one is saved in the app |
+| No AI; nothing people write is kept; no admin page shows somebody else's payments | Always, because the code has no such thing |
+
+If your module's deletion handler depends on billing state (e.g. it needs to know the plan before rows disappear), give it an order **below 500**.
+
+### Key-Move Handler
+
+Added in v2.3.7. After the app [moves to another encryption key](/starter-template/security-feature/#moving-to-another-key) (starter v2.21.4), the starter runs this in the background to save the webhook secret again with the new key.
 
 | Property | Value |
 |----------|-------|
-| ID | `billing.subscription` |
-| Classification | `owned` |
-| Order | `500` — feature rows clear before the core account handlers (900+) |
-| Behaviour | Cancels the live Stripe subscription (so an ex-customer is never billed again), then hard-deletes the `Subscription` and `BillingSettings` rows |
-| Retained | The Stripe **Customer and invoices** stay on Stripe (`preserved` category) for tax/accounting |
-| Full erasure | `billingService.deleteStripeCustomerForTenant(tenantId)` — a separate, explicit owner action |
+| ID | `billing.webhook-secret` |
+| Shown to the admin as | Payment webhook secret |
+| Column | `BillingSettings.stripeWebhookSecretEnc`, only rows that have one |
+| Opened with | `{ tenantId: row.tenantId }`, the same as `resolveWebhookSecret()` |
+| Writes | Only where the old value is still there, so it is safe to run twice and in several copies of the app at once |
+| Older starters | Not registered before v2.21.4, where a starter can't save values again |
 
-If your module's deletion handler depends on billing state (e.g. it needs to know the plan before rows disappear), give it an order **below 500**.
+The handler comes from a guarded import (`host-security.ts`). A static `import { resealRows }` would stop an app on an older starter from starting, so copy the guard, not only the handler, if your module also supports older starters.
 
 ---
 
@@ -432,7 +455,7 @@ import type {
   EntitlementDefinition, EntitlementCheck, PlanLimits, EntitlementsResponse,
   EntitlementConfig, EntitlementConfigEntry,
   PaymentMethodResponse, InvoiceResponse, InvoicesListResponse,
-  StripeConfig, StripePublicConfig, WebhookConnectionStatus,
+  StripeConfig, WebhookConnectionStatus,
 } from '@/features/billing';
 
 // Backend
@@ -441,7 +464,7 @@ import type {
   EntitlementDefinition, EntitlementCheck, PlanLimits, EntitlementsResponse,
   EntitlementConfig, EntitlementConfigEntry,
   PaymentMethodResponse, InvoiceResponse, InvoicesListResponse,
-  StripeConfig, StripePublicConfig,
+  StripeConfig,
   CreateCheckoutInput, CheckEntitlementInput,   // backend-only inputs
 } from '../billing/index.js';
 ```
@@ -500,7 +523,6 @@ entitlementsRegistry.register({ key: 'max_projects', label: 'Projects', defaultL
 ```typescript
 // backend/src/features/projects/projects.routes.ts
 import { serviceRegistry } from '../../config/service.registry.js';
-import { entitlementsRegistry } from '../billing/index.js';
 
 router.post('/', async (req, res, next) => {
   try {
@@ -508,10 +530,7 @@ router.post('/', async (req, res, next) => {
     const billing = serviceRegistry.get('billing');
 
     const used = await projectsService.count(tenantId);
-    const check = await billing.checkEntitlement(
-      tenantId, 'max_projects', used,
-      entitlementsRegistry.getDefaultLimit('max_projects'),
-    );
+    const check = await billing.checkEntitlement(tenantId, 'max_projects', used, 0);
     if (!check.allowed) {
       return res.status(403).json({ error: `Plan limit reached (${check.limit} projects).` });
     }
@@ -523,6 +542,6 @@ router.post('/', async (req, res, next) => {
 });
 ```
 
-**4. Set the plan limits in Stripe** — on the Pro product: `max_projects: 25`; on Starter: `max_projects: 10`. Free/no-subscription tenants fall back to the registered `defaultLimit` of 3 (or whatever the owner configures on `/admin/billing`).
+**4. Set the plan limits** on `/admin/billing`: `max_projects: 25` on the Pro plan, `10` on Starter. People without a plan get the registered `defaultLimit` of 3, or the free limit an admin sets.
 
-That's the whole loop: register → gate → enforce → configure in Stripe. No database coupling, no billing internals imported beyond the barrels.
+That's the whole loop: register → gate → enforce → set the plans. No database coupling, no billing internals imported beyond the barrels.
