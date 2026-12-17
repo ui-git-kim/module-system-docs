@@ -406,6 +406,11 @@ export default defineConfig({
               autogenerate: { directory: "modules/tasks" },
             },
             {
+              label: "Communications",
+              collapsed: true,
+              autogenerate: { directory: "modules/communications" },
+            },
+            {
               label: "Cognitive Pipeline",
               collapsed: true,
               autogenerate: { directory: "modules/cognitive-pipeline" },
