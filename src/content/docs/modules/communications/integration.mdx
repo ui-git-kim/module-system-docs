@@ -29,7 +29,8 @@ const actor = { tenantId, userId, isAdmin };
 | `getEmail(actor, messageId)` | One email: its message, its conversation and what that is filed to, `people` (everybody on it, with their entries) and `mentions` (its words linked to entries). It counts as read from then on |
 | `getThread(actor, threadId)` | One conversation, with its messages, attachments, what it is filed to, and `known`: the entries its addresses belong to |
 | `getStatus(actor)` | What this app can do: mailboxes, imports, filing, AI |
-| `filedMessages(actor, nodeId, { after?, limit? })` | What is filed to an entry, as it came: texts and emails together, the oldest first, 50 at a time and 100 at most. `items`, `next` (give it back as `after`), `total`, `talks` (how many conversations), `firstAt`, `lastAt`, and `gone` with `goneAt`: how many were deleted for good since. For showing to the person: it has who was on Bcc, and what is kept out of exports and of AI. Never hand it over |
+| `filedMessages(actor, nodeId, { after?, limit? })` | What is filed to an entry, as it came: texts and emails together, the oldest first, 50 at a time and 100 at most. `items`, `next` (give it back as `after`), `total`, `talks` (how many conversations), `firstAt`, `lastAt`, `gone` with `goneAt`: how many were deleted for good since, and `filings` (on the first page): what another module filed there, as `{ filingId, filedBy, count, at }`. For showing to the person: it has who was on Bcc, and what is kept out of exports and of AI. Never hand it over |
+| `filing` | File messages to an entry for another module, and take out what it filed. See [Filing for another module](#filing-for-another-module) |
 | `reading` | A person's messages for a module that goes through them with AI. See [Reading messages with AI](#reading-messages-with-ai) |
 | `jobs(actor)` | Big work going on in the background in the open primary scope, and what ended in the last ten minutes: `kind` (`keep`, `clear`, `delete`, `files`), `about` (the import or the mailbox), `status`, `done` of `total`, `changed`, `problem` |
 
@@ -86,8 +87,10 @@ Ids and counts only, never what a message says.
 | `communications.messages.added` | New mail came in from a mailbox, for each few saved (up to 12) | `tenantId`, `source`, `count` |
 | `communications.message.sent` | An email the person sent from here is in its conversation | `messageId`, `threadId`, `recipients` (how many) |
 | `communications.message.filed` | Something was filed | `nodeId`, `threadId`, `messageId` (null: the whole conversation) |
-| `communications.message.unfiled` | It was taken out | the same |
+| `communications.message.unfiled` | It was taken out, by itself | the same, and `filingId` and `filedBy` where another module had filed it, and `takenOutBy`: `person`, or that module's id |
 | `communications.period.filed` | A period of a conversation by text was filed to an entry, once every message of it is | `nodeId`, `threadId`, `count`, `recordDocumentId` (the record kept among the entry's documents, or null when it couldn't be made) |
+| `communications.filing.ended` | All of what another module asked to be filed has been gone through | `filingId`, `nodeId`, `scopeId`, `by`, and how many were `filed`, were there `already`, or were `leftOut`; `recordDocumentId` for the texts among them |
+| `communications.filing.undone` | Everything of one filing was taken out | `filingId`, `nodeId`, `scopeId`, `by`, `count`, `takenOutBy` |
 | `communications.message.marked` | Kept out of exports or of AI, or allowed again | `messageId`, and what was said: `keptOutOfExports`, `keptOutOfAi` |
 | `communications.reading.changed` | What may be read with AI changed: messages came or went, were kept out or let in, or conversations were joined. Once for each batch | `tenantId`, `scopeId` (`''`: in no primary scope) |
 | `communications.messages.deleted` | Deleted for good. For work in the background, once it has all gone | `count` |
@@ -172,13 +175,35 @@ An `.eml` a person uploads to the pipeline themselves is still the pipeline's to
 - A period of a conversation by text is filed message by message (`messageId` links), so the rest of it isn't, and later messages aren't either. It runs as big work in the background (`kind: 'period'`), and `communications.period.filed` fires once for each entry when it ends. How each text was sent is kept unencrypted beside it (`service`), so a list can be narrowed by it.
 - Filing one email files only that one. Filing from the list or the Links panel files the conversation.
 - Kept files are added to the entry's documents. Taking an email out of an entry leaves them there.
-- When two entries are merged in Structure, what was filed or linked to the one that went is moved to the one that stays. What was filed goes as big work in the background (`kind: 'merge'`, about the entry that stays), so `communications.job.finished` says when it is all there. Undoing the merge doesn't move it back yet.
+- When two entries are merged in Structure, what was filed or linked to the one that went is moved to the one that stays, and back when the merge is undone (v1.15.0). What was filed goes as big work in the background (`kind: 'merge'` or `'unmerge'`, about the entry it goes to), so `communications.job.finished` says when it is all there.
+
+### Filing for another module
+
+Since v1.15.0. For a module inside this app that files by itself, such as Cognitive Pipeline. There is no route, and an access key can't.
+
+```typescript
+const { filing } = serviceRegistry.getOptional('communications');
+
+const { filingId } = await filing.file(tenantId, { scopeId, nodeId, messageIds, by: 'my-module' });
+
+await filing.unfile(tenantId, { by: 'my-module', filingId });              // all of one filing
+await filing.unfile(tenantId, { by: 'my-module', nodeId, messageIds });    // some of what it filed, up to 500
+```
+
+- **One entry at a time, up to 20,000 messages,** from any conversations, texts and emails together. `by` is the module's id: people see its name.
+- **It gives back the filing's id at once.** The messages go in the background, 500 at a time, and `communications.filing.ended` says how it went. It can be told twice if the server stops at that moment, so go by the id.
+- **Everything is checked here.** The messages and the entry have to be the person's, and in the primary scope named by `scopeId` (`''`: in none), whichever one is on the screen. An entry of another one, or in Deleted, is refused. A message of another one is left out.
+- **Left out and counted:** what is gone, and what is kept out of AI by now.
+- **There already** means just that, by hand or by an earlier filing. It isn't yours, so it stays when you take yours out.
+- **Asking twice is safe.** A second filing of the same messages finds them there.
+- **What comes with it:** the messages' files are added to the entry's documents, as for any filing. For the texts among them, so is a record of where they came from, one for all their conversations. They are never handed to AI for it, even where every filed email is.
+- **A module takes out only what it filed.** A person can take out anything, and a filing that is still going on then stops. Keep the ids from `communications.message.unfiled` and `communications.filing.undone`, so you never put back what a person took out: this module doesn't refuse it.
 
 ### A conversation made of several
 
 Since v1.14.0. There is **no field that holds messages**: what is filed to an entry is what is in it.
 
-- **To put messages in,** file them to the entry. **To read what is in it,** ask `filedMessages` to show a person, or `messagesForExport` to hand it over.
+- **To put messages in,** [file them to the entry](#filing-for-another-module). **To read what is in it,** ask `filedMessages` to show a person, or `messagesForExport` to hand it over.
 - **The ready-made type's slug is `conversation`,** with the fields `started`, `ended`, `people` (left out where no type holds people), `categories` and `summary`. An admin adds it, and may have changed or renamed any of it since, or use a type of their own. Never count on it being there.
 - **To link another entry to one,** use an ordinary link field that takes that type. Its messages are then one step away, by the entry's id.
 - **On any type's page,** the widget `communications-messages` shows them. A layout given to Structure places it as `{ "kind": "widget", "widget": "communications-messages" }`.
