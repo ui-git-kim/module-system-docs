@@ -1796,7 +1796,7 @@ Connections carry provenance (`origin`) and lifecycle (`status`). Your module ca
 | `promoteConnection(id, userId, options?)` | Promotes a pending connection to active. Re-validates that both endpoints are still active and re-checks the connection type's rules against the active set (the same details once per pair since v1.129.23, and `maxConnections`) (`BadRequest` with machine-readable prefixes `duplicate-active-connection:`, `max-connections-reached:`, `endpoint-not-active:`). Fires `structure.connection.created` then `structure.connection.promoted`. `options` (`{ isAdmin?, isSystem? }`) affects only the returned endpoint nodes: without it, an endpoint of a read-restricted type is left out |
 | `deleteConnection(id, userId, options?)` | Removes a connection. One whose type keeps a history is kept in Deleted with its versions (v1.129.153); `permanent: true` then deletes it for good. Fires `structure.connection.deleted` when it is removed, not again when it is deleted for good |
 | `restoreConnection(id, userId, options?)` | v1.129.153. Puts a removed connection back, by the rules `promoteConnection` checks. A link field's becomes the person's own. Fires `structure.connection.created` |
-| `getNodeConnections(nodeId, userId, options?)` | `options` is `{ status?: string[], origin?: string, connectionTypes?: string[], limit?, isAdmin?, isSystem?, scopeRootId?, valueSectionId? }` (`connectionTypes` since v1.56.0: only those connection types). Returns **active connections only by default** (previously all statuses) — pass `status: ['active', 'pending']` to include proposals. `removed: true` (v1.129.153) gives the removed ones kept with their history instead |
+| `getNodeConnections(nodeId, userId, options?)` | `options` is `{ status?: string[], origin?: string, connectionTypes?: string[], limit?, isAdmin?, isSystem?, scopeRootId?, valueSectionId? }` (`connectionTypes` since v1.56.0: only those connection types). Returns **active connections only by default** (previously all statuses) — pass `status: ['active', 'pending']` to include proposals. `removed: true` (v1.129.153) gives the removed ones kept with their history instead. At most 500, with no count: for a list, use `listNodes` with `connected` ([One read for every list](#one-read-for-every-list-v1129155)) |
 | `listConnections(userId, query?, options?)` | Paginated listing across all nodes: `query` is `{ status?, origin?, connectionType?, page?, limit? }` → `{ connections, total, page, limit, totalPages }`. `options` is `{ scopeRootId?, isSystem?, isAdmin? }` — pass `scopeRootId` to confine the listing to one primary scope |
 
 The `NodeConnection` wire type now includes `status` and `origin` (legacy rows report `origin: 'explicit'`). Note that `origin` is a reserved connection field id — connection types can't define a custom field with that id.
@@ -2389,7 +2389,7 @@ A module can work out Structure's merge templates, formulas and conditions on th
 | `resolveTemplate(nodeId, template, userId, options?)` | A merge template for one entry, as `{ text, empty }`: the text, and the tokens that came out blank |
 | `evaluateFormula(nodeId, expression, userId, options?)` | A formula for one entry, as `{ value, text }` |
 | `matchesCondition(nodeId, condition, userId, options?)` | Whether a condition in the `visibleWhen` grammar holds for one entry. A value in it may hold `{tokens}` read from the entry, so one field can be compared with another |
-| `queryNodes(userId, query, options?)` | Up to 100 entries of some types (subtypes included) whose data matches a condition, as `{ nodes, truncated }`. `query` is `{ types, where?, hostNodeId?, orderBy?, limit?, count? }`. `count: true` adds `total`, how many match, and `totalIsWhole`, `false` when there were too many entries to test them all (v1.129.142). With `hostNodeId`, the results keep to what that entry may reference, and `{tokens}` in `where` read it |
+| `queryNodes(userId, query, options?)` | Up to 100 entries of some types (subtypes included) whose data matches a condition, as `{ nodes, truncated }`. `query` is `{ types, where?, hostNodeId?, orderBy?, limit?, count? }`. `count: true` adds `total`, how many match, and `totalIsWhole`, `false` when there were too many entries to test them all (v1.129.142; since v1.129.155 that is past 100,000, or 5,000 when `where` tests a formula worked out when read). New code can use `listNodes` with `where`, which also pages. With `hostNodeId`, the results keep to what that entry may reference, and `{tokens}` in `where` read it |
 | `getMergeFieldSchema(nodeType, userId, options?)` | A type's merge-field tokens, for an editor's **Insert field**, with every secret left out |
 | `formulas.evaluate(expression, values, options?)` | A formula over values you supply, with no entry |
 | `formulas.check(expression, options?)` | What a formula reads and calls, and whether it needs an entry, without running it: `{ ok: true, reads, functions, needsRecord }` or `{ ok: false, error }` |
@@ -2816,7 +2816,41 @@ await structureService.fields.registerTypeFields('booking', actorId, [
 | `withoutStage` | `'include'` or `'only'` | Entries with no stage (`stage` null). `'only'` lists just those, and is a `400` when combined with `stage`, `stages` or `stageGroup`. `'include'` adds them to whichever stage filter is set, and keeps a `search` condition beside it; on its own it changes nothing. Any other value is a `400` |
 | `ownerOnly` | `true` (over HTTP, `ownerOnly=true`) | Reads a [global type](#global-node-types-read-across-users-write-user-only-v13427) only for the caller's own entries, for user and system callers alike. It changes nothing on any other type, and a global type keeps its exemption from primary scope confinement |
 
-Both are applied inside the scan behind `dataFilters` too, and so is the stage filter itself. Before v1.40.0 a stage filter ran after that scan's 5,000-row cap, so a list combining the two could miss entries. Results only differ where the cap was reached. Over HTTP, a list that leaves `ownerOnly` out reaches a `structure.node.listQuery` filter listener with `ownerOnly: false`.
+Both work together with `dataFilters`.
+
+### One read for every list (v1.129.155+)
+
+`listNodes` is the one way to read a list, whatever it lists and however long it is. It searches, filters, tests, orders, counts and pages on the server, by the reader's own rules.
+
+```typescript
+// The people a company is connected to, a row for each connection.
+const { nodes, total } = await structure.listNodes(userId, {
+  connected: { entry: companyId, types: ['works-at'] },
+  search: 'smith',
+  dataFilters: [{ fieldId: 'connection.role', operator: 'equals', value: 'Manager' }],
+  order: { field: 'connection.started', desc: true },
+  page: 2,
+  limit: 50,
+});
+nodes[0].name;             // the person
+nodes[0].connection?.data; // this connection's own values
+
+// What a link field picks, in the order picked.
+await structure.listNodes(userId, { picked: { entry: albumId, field: 'songs' } });
+
+// Entries of a type that meet a condition; {city} is read from the entry the list is on.
+await structure.listNodes(userId, {
+  type: 'person',
+  withinSectionOf: companyId,
+  where: { field: 'city', equals: '{city}' },
+});
+```
+
+- **`total` is every match.** `totalIsWhole: false` is there only when the list had to stop looking (past 100,000 entries, or 5,000 when the condition tests a formula worked out when read).
+- **The same entry can be two rows** of a `connected` list: tell them apart by `connection.id`.
+- **A read for AI** (`purpose: 'ai'`) leaves out kept-out types and fields, and a connection's own secrets. It can't search by words, or filter, test or sort by a kept-out field.
+- **Moving over.** `queryNodes`, `getNodeConnections` and `listConnections` still work and answer as before. Use `listNodes` in new code: they go once the modules that call them have moved.
+- **In the browser,** `structureService.listNodes` and `useNodes` take the same query.
 
 ### Node Type Proposals (v1.16.0+)
 
