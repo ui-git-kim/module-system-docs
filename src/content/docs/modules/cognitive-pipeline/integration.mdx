@@ -1,7 +1,7 @@
 ---
 title: Integration
 description: How other modules depend on and integrate with Cognitive Pipeline
-lastUpdated: 2026-12-21
+lastUpdated: 2026-12-22
 sidebar:
   order: 3
 ---
@@ -56,7 +56,7 @@ The init script verifies Cognitive Pipeline exists in both frontend and backend 
 
 ### How the engine is wired (cognitive-db 2.0.0)
 
-Structure is the engine's **only** record store: its records, connections and vectors are `structure_node` rows. At boot the module loads Structure's barrel (a guarded dynamic import — a no-op when the host already loaded it), builds the Structure adapter, and calls `initConfig` with `storage: { structure: adapter }`. There is no fallback store and no `COG_ENGINE_STORAGE` escape hatch any more: without Structure the backend stops with a clear error. The adapter forwards `getConnection` (the engine's strengthen / weaken / update-strength calls need it), `redactSecretValues` (secret field values are stripped from the engine's change-log snapshots and from the ingest results this module stores) and `listConnections` (for the engine's `findByConnectionType`); `deleteConnection` stays unwired, so the engine cannot hard-delete edges. The engine's connection types are seeded per user with their direction (`bidirectional`, default `false`), and a type seeded earlier as two-way that the engine declares one-way is corrected.
+Structure is the engine's **only** record store: its records, connections and vectors are `structure_node` rows. At boot the module loads Structure's barrel (a guarded dynamic import — a no-op when the host already loaded it), builds the Structure adapter, and calls `initConfig` with `storage: { structure: adapter }`. There is no fallback store and no `COG_ENGINE_STORAGE` escape hatch any more: without Structure the backend stops with a clear error. The adapter forwards `getConnection` (the engine's strengthen / weaken / update-strength calls need it) and `redactSecretValues` (secret field values are stripped from the engine's change-log snapshots and from the ingest results this module stores); `deleteConnection` stays unwired, so the engine cannot hard-delete edges, and so does `listConnections` (v2.2.32): only the engine's `findByConnectionType` reads through it, and nothing here calls that. The engine's connection types are seeded per user with their direction (`bidirectional`, default `false`), and a type seeded earlier as two-way that the engine declares one-way is corrected.
 
 ### Isolation sections (cognitive-db 2.0.1, module v2.1.0)
 
@@ -74,7 +74,9 @@ There are no "spaces", only node types. An admin can mark a Structure node type 
 
 The module resolves the section with the engine's `resolveIsolationSection(userId, node)`, stores it on the job (`cog_ingest_job.sectionRootId`), and passes it to the engine as `IngestInput.isolationRootId`, with `sourceNodeId` (the document's own record, when it already exists) and the user's `unreadableTypes`. A queued job keeps its stored section, whatever the user has open when the worker runs. A section is never accepted from a client: `isolationRootId` is not part of the request schema. A node that does not exist, or is not the user's, is a **400** before anything is stored; when Structure cannot be read the request gets a **503**. An absent node means "No section"; a Document Management upload that names a node the module cannot use is skipped with a warning rather than filed into "No section" (when Structure merely cannot be read, the file is queued and its section resolved by the worker, with the same retries).
 
-**The adapter** forwards every method's options (`getNode`'s `isSystem` / `includeChildren`, `listNodes`' `isSystem` / `scopeRootId`, `createNode`'s section label, `listConnections`' `isSystem`), passes link reads through untouched (each link's own `rootNodeId` and its hydrated ends), and wires `getIsolationModel` and `archiveNode` (user tier, so Structure's per-type archive permission applies). Wiring `getIsolationModel` is the engine's signal that Structure labels records with their section; it ships together with the options forwarding. Requires **Structure ≥ 1.39.0**.
+**The adapter** forwards every method's options (`getNode`'s `isSystem` / `includeChildren`, `listNodes`' `isSystem` / `scopeRootId`, `createNode`'s section label), and wires `getIsolationModel` and `archiveNode` (user tier, so Structure's per-type archive permission applies). Wiring `getIsolationModel` is the engine's signal that Structure labels records with their section; it ships together with the options forwarding.
+
+**What an entry is connected with (v2.2.32)** is read in one place, `cognitive-pipeline.connected.ts`, from Structure's `listNodes` with `connected`. The adapter's `getNodeConnections` gives each row back as the engine knows a connection: its own `rootNodeId`, and the entry at the other end. It reads live connections only, and throws when asked for pending ones or by origin, which the engine never does.
 
 **Nodes the module makes** (the document's own node from **Create node**, a split's container, a node **Find + connect** creates) stand on their own and carry the label of the document's section. Since v2.1.6 none is placed under another node. A document uploaded on a node's own page gets an `uploaded_to` connection from its node to that node, unless that node is the section itself; the module creates the connection type through Structure if it is not there, and a refused connection shows as a note on the job page. The module then links the engine's content record to the document's record (`attachSource`, a `derived_from` link). It never creates a record of an isolated type (each one would start a new section) or of a global type (shared, added only by the admin); a source that maps to one records a warning instead.
 
@@ -393,6 +395,16 @@ What the pipeline answers for in the app's [Security Statement](/starter-templat
 
 A statement is sealed and may be handed to a court. **Change what the pipeline does and its answer in the same release.** `tests/security-statement.test.ts` holds the two together.
 
+### The browser is a program of its own (v2.2.33)
+
+A page that its own scripts draw, and a picture of a page, need a browser. `cognitive-pipeline.browser.ts` runs it, and `inBrowser` in `cognitive-pipeline.web.ts` starts that file as a program for one page and ends it.
+
+- **Never load `puppeteer` in the server.** Loading it opens the input of the program it is in. Under `npm run dev` on Windows the server shares that with what started it, and stops for good.
+- **It is given no input and none of the app's keys:** only what `BROWSER_ENV` names, such as where programs and fonts are. A sign-in is sent to it as a message.
+- **Every address the page asks for is still checked** by the server, as before.
+- **The browser ends with it,** and it ends with the server.
+- **The file imports no other file of the module,** because Node runs it as it is.
+
 ## Filter Hooks
 
 Cognitive Pipeline exposes **2 filter hooks** for transforming the ingest pipeline. Filters run via `filterRegistry.applyAll()`, which executes both sync and async filters in order.
@@ -512,7 +524,7 @@ const { job, result } = await ingestService.ingest(userId, {
 
 ### Retrieve (Stage-3 preview)
 
-`retrieve()` (added in v1.15.0, with a matching `POST /retrieve` route) is an interim retrieval entry point over the per-chunk vectors written during ingest. It embeds the query (AI Core `cognitive-pipeline/embed-query`), then — from v1.20.0 — prefers Structure v1.33's `hybridSearchChunks` (dense vector **+** BM25 lexical, reciprocal-rank-fused) and falls back to vector-only `semanticSearchChunks` on older Structure installs or when `mode: 'semantic'` is passed. It collapses duplicate parent nodes (keeping the best score and a chunk count per node), optionally expands one hop over connections (`getNodeConnections`), and returns a degrade-safe result. `options` is optional and forward-compatible: `{ topK?, minScore?, nodeTypes?, expandGraph?, mode?, purpose? }` (`purpose?: 'ai' | 'person' | 'system'`, who the answer is for, `'ai'` when absent (v2.2.5); `mode?: 'hybrid' | 'semantic'`; `minScore` applies only on the vector-only path — RRF fusion has no cosine floor). Since v2.1.7 `retrieve()` records nothing about what was retrieved ([working memory was removed](/modules/cognitive-pipeline/working-memory/)).
+`retrieve()` (added in v1.15.0, with a matching `POST /retrieve` route) is an interim retrieval entry point over the per-chunk vectors written during ingest. It embeds the query (AI Core `cognitive-pipeline/embed-query`), then — from v1.20.0 — prefers Structure v1.33's `hybridSearchChunks` (dense vector **+** BM25 lexical, reciprocal-rank-fused) and falls back to vector-only `semanticSearchChunks` on older Structure installs or when `mode: 'semantic'` is passed. It collapses duplicate parent nodes (keeping the best score and a chunk count per node), optionally expands one hop over connections (the newest 200 of each of the five best entries), and returns a degrade-safe result. `options` is optional and forward-compatible: `{ topK?, minScore?, nodeTypes?, expandGraph?, mode?, purpose? }` (`purpose?: 'ai' | 'person' | 'system'`, who the answer is for, `'ai'` when absent (v2.2.5); `mode?: 'hybrid' | 'semantic'`; `minScore` applies only on the vector-only path — RRF fusion has no cosine floor). Since v2.1.7 `retrieve()` records nothing about what was retrieved ([working memory was removed](/modules/cognitive-pipeline/working-memory/)).
 
 ```typescript
 interface RetrieveResult {
