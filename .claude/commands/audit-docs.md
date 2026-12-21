@@ -17,7 +17,7 @@ You are auditing the **Module System documentation** in this repo — the single
 
 ## 2. Cross-module pattern consistency (the core of this audit)
 For each module (Structure, Builder, Style, Cog Ingest, Document Management, Billing, and any new ones), compare these repeated patterns and flag divergence from the **reference implementations (Structure & Builder)**:
-- **Admin JSON import/export** — is there one `$schema`-versioned envelope, or do modules each ship a different shape (Structure `json-reference` `"version":"1.0"`, Builder `importComponentsJson`, cog-ingest `$schema: cog-ingest-config-v1`)?
+- **Admin JSON import/export** — is every module on the starter's shared ConfigTransfer envelope (see `starter-template/config-transfer.mdx`), or does one still document its own shape?
 - **`security.registration.ts` manifest + deletion handler** — present? Modules without one don't participate in the deletion cascade.
 - **`serviceRegistry` key + `ServiceTypes` augmentation** — consistent quoting for hyphenated IDs?
 - **Query-key namespacing** — `[moduleId, ...]`; the system deliberately has **no** `useModuleQuery` wrapper (optional `createModuleQueryKeys` factory only) — flag any doc that reintroduces a wrapper.

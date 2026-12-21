@@ -37,107 +37,74 @@ All three repositories use this as a git submodule.
 
 ```
 src/content/docs/
-├── index.mdx                    # Redirect to getting-started
+├── index.mdx
+├── cognitive-db/
+│     index, architecture, archive-audit, changelog, foundations, integration, providers, roadmap,
+│     security, v2-rfc
+├── colour-palette/
+│     index, archive-audit, changelog, colour-knowledge, colour-semantics, colour, configuration,
+│     developer-workflow, gamut-mapping, harmony-map, integration, method-panel, mixing-playground,
+│     palette, roadmap, thesaurus, tonal-scale, usage
+├── document-management/
+│     index, archive-audit, changelog, configuration, database, developer-workflow, history,
+│     integration, local-connect/, permissions, roadmap, security, usage
 ├── getting-started/
-│   ├── index.mdx                # Introduction
-│   ├── documentation.mdx        # Documentation system
-│   ├── neon-setup.mdx           # Database setup
-│   ├── aws-kms-setup.mdx        # AWS KMS envelope-encryption setup
-│   ├── cloudflare-edge.mdx      # Cloudflare edge deployment
-│   ├── llm-rules.mdx            # LLM rules (authoritative)
-│   └── responsibilities.mdx     # Responsibilities map: who owns what, what already exists
-├── starter-template/            # Starter template docs
+│     index, anonymized-branches, aws-kms-setup, backup-restore, cloudflare-edge, documentation,
+│     error-tracking, hosting-operations, https, llm-rules, neon-setup, privacy-model, product-model,
+│     record-integrity, responsibilities, session-practices
+├── module-starter/
+│     index, archive-audit, building-modules, changelog, cli-reference, conformance-contract,
+│     create-script, database, developer-workflow, file-reference, help-articles, lifecycle-hooks,
+│     migrations, registry-guide, roadmap, scaffold, security, starter-integration, styling,
+│     templates, upstream-issues, versioning
+├── modules/
 │   ├── index.mdx
-│   ├── create-script.mdx
-│   ├── architecture.mdx
-│   ├── configuration.mdx
-│   ├── database.mdx
-│   ├── base-registry.mdx
-│   ├── registries.mdx
-│   ├── shell-layout.mdx
-│   ├── features.mdx
-│   ├── auth-feature.mdx
-│   ├── user-feature.mdx
-│   ├── dashboard-feature.mdx
-│   ├── admin-feature.mdx
-│   ├── security-feature.mdx
-│   ├── usage-feature.mdx        # Storage usage (usageRegistry, GET /api/v1/usage)
-│   ├── header-toolbar.mdx
-│   ├── breadcrumbs.mdx
-│   ├── theme.mdx
-│   ├── icon-picker.mdx
-│   ├── colour-picker.mdx
-│   ├── style-system.mdx
-│   ├── shadcn-components.mdx     # shadcn component catalogue (verified list + links)
-│   ├── data-fetching.mdx
-│   ├── logging.mdx
-│   ├── hooks.mdx
-│   ├── updating.mdx
-│   ├── versioning.mdx
-│   ├── scripts.mdx
-│   ├── developer-workflow.mdx
-│   ├── changelog.mdx
-│   └── roadmap.mdx
-├── module-starter/              # Module starter docs
-│   ├── index.mdx                # Overview
-│   ├── building-modules.mdx     # Step-by-step guide
-│   ├── file-reference.mdx       # File reference
-│   ├── create-script.mdx        # create-module script
-│   ├── database.mdx             # Module database / Prisma
-│   ├── registry-guide.mdx       # Registry usage
-│   ├── starter-integration.mdx  # Starter template integration
-│   ├── templates.mdx            # Code templates
-│   ├── lifecycle-hooks.mdx      # Filters and actions
-│   ├── cli-reference.mdx        # CLI reference
-│   ├── scaffold.mdx             # Scaffold / scaffold:update
-│   ├── versioning.mdx           # Versioning policy
-│   ├── developer-workflow.mdx   # Developer workflow
-│   ├── changelog.mdx
-│   └── roadmap.mdx
-├── modules/                     # Individual module docs
-│   ├── index.mdx                # Catalogue
+│   ├── ai-chat/
+│   │     index, archive-audit, changelog, configuration, database, developer-workflow, integration,
+│   │     personas, requirements, roadmap, usage
+│   ├── ai-core/
+│   │     index, architecture, archive-audit, changelog, configuration, context-builder, data-model,
+│   │     developer-workflow, disciplines-and-guardrails, embedded-editor, exact-lookups, glossary,
+│   │     hooks-and-events, integration, json-reference, prompt-assembly, prompt-frameworks,
+│   │     prompt-model, providers-and-adapters, registering-and-seeding, roadmap, service-api,
+│   │     structure-requests, trusted-libraries, usage
+│   ├── billing/
+│   │     index, archive-audit, changelog, configuration, developer-workflow, integration, roadmap,
+│   │     usage
+│   ├── builder/
+│   │     index, archive-audit, changelog, configuration, developer-workflow, integration,
+│   │     json-reference, private-registries, roadmap, usage
+│   ├── cognitive-pipeline/
+│   │     index, archive-audit, changelog, configuration, context-assembly-requirements,
+│   │     developer-workflow, engine, integration, pipeline, roadmap, usage, working-memory
+│   ├── communications/
+│   │     index, changelog, integration, roadmap, texts
+│   ├── pickers/
+│   │     index, changelog, configuration, developer-workflow, integration, usage
 │   ├── roadmap.mdx
-│   ├── billing.mdx
-│   ├── structure/               # Structured-content / fields module
-│   │   ├── index.mdx
-│   │   ├── usage.mdx
-│   │   ├── fields.mdx
-│   │   ├── merge-fields.mdx
-│   │   ├── json-reference.mdx
-│   │   ├── registries-guide.mdx
-│   │   └── ...                  # configuration, integration, developer-workflow, changelog, roadmap
-│   ├── builder/                 # index, usage, configuration, integration, developer-workflow, changelog, roadmap
-│   ├── cognitive-pipeline/              # index, usage, configuration, integration, developer-workflow, changelog, roadmap
-│   ├── pickers/                 # index, usage, configuration, integration, developer-workflow, changelog
-│   └── style/                   # index, design, roadmap
-├── colour-palette/              # Colour-palette module docs
-│   ├── index.mdx
-│   ├── colour.mdx
-│   ├── colour-semantics.mdx
-│   ├── palette.mdx
-│   ├── tonal-scale.mdx
-│   ├── harmony-map.mdx
-│   ├── gamut-mapping.mdx
-│   ├── mixing-playground.mdx
-│   ├── method-panel.mdx
-│   ├── thesaurus.mdx
-│   └── ...                      # usage, configuration, integration, developer-workflow, changelog, roadmap
-├── document-management/         # Document-management module docs
-│   ├── index.mdx
-│   ├── usage.mdx
-│   ├── configuration.mdx
-│   ├── database.mdx
-│   ├── integration.mdx
-│   ├── security.mdx
-│   ├── developer-workflow.mdx
-│   ├── changelog.mdx
-│   └── roadmap.mdx
-└── reference/                   # API reference (collapsed)
-    ├── glossary.mdx             # The one list of words every module uses
-    ├── cli-commands.mdx
-    ├── types.mdx
-    ├── registries-api.mdx
-    └── base-registry-api.mdx
+│   ├── structure/
+│   │     index, archive-audit, build-plan, changelog, cognitive, configuration, contracts,
+│   │     decisions, developer-workflow, fields, integration, json-reference, merge-fields,
+│   │     public-api, registries-guide, roadmap, sections-and-isolation, type-hierarchy, usage
+│   ├── style/
+│   │     index, archive-audit, changelog, configuration, design, developer-workflow, integration,
+│   │     roadmap, snippets, usage
+│   ├── tasks/
+│   │     index, archive-audit, calendar-kit, calendar-sync-plan, calendar-sync, calendars-plan,
+│   │     calendars, changelog, check-in, checklists-plan, connections-plan, decisions-log,
+│   │     decisions, energy-widget, entry-types-plan, events, journeys-plan, journeys, measures,
+│   │     modes-plan, now-next-later, regular-tasks, roadmap, rules-plan, schedules-plan, schedules,
+│   │     statuses, steps, task-parts-plan, timelines-plan, timelines, today-rules, win-and-debrief
+├── reference/
+│     base-registry-api, cli-commands, glossary, registries-api, types
+└── starter-template/
+      index, admin-feature, architecture, archive-audit, auth-feature, base-registry, breadcrumbs,
+      changelog, colour-picker, config-transfer, configuration, connections, create-script,
+      dashboard-feature, data-fetching, data-table, database, developer-workflow, device-tokens,
+      email-feature, features, header-toolbar, help-feature, hooks, icon-picker, jobs-feature,
+      logging, modules-feature, notifications-feature, registries, roadmap, scripts,
+      security-feature, shadcn-components, shell-layout, style-system, styling-hooks, system,
+      testing, theme, typography, updating, upstream-issues, usage-feature, user-feature, versioning
 ```
 
 ## Commands
@@ -185,7 +152,7 @@ When editing documentation:
 | Getting Started | ✅ Complete | Introduction, docs system, Neon/AWS KMS/Cloudflare setup, LLM rules |
 | Starter Template | ✅ Complete | Architecture, configuration, registries, features (auth/user/dashboard/admin/security), theme, hooks, versioning, scripts |
 | Module Starter | ✅ Complete | Building modules, file reference, create-script, database, registry guide, scaffold, CLI reference, versioning |
-| Modules | ✅ Complete | Catalogue plus structure, builder, cognitive-pipeline, pickers, style, billing |
+| Modules | ✅ Complete | Catalogue plus structure, builder, cognitive-pipeline, AI core, AI chat, tasks, communications, style, billing |
 | Colour Palette | ✅ Complete | Colour module: palette, tonal scale, harmony map, gamut mapping, playground |
 | Document Management | ✅ Complete | Usage, configuration, database, security, integration |
 | Reference | 🔲 Partial | CLI, types, API reference |
