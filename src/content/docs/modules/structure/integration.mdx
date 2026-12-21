@@ -2308,34 +2308,37 @@ A field of type `connections` lists an entry's connections of the connection typ
 
 ```typescript
 // Structure's own file, imported across the module boundary: see "The shared rules" below
-import { connectionsOfField, connectionsSettingsOf } from '../structure/structure.connections-field.js';
+import { connectionsSettingsOf } from '../structure/structure.connections-field.js';
 
 const structureService = serviceRegistry.get('structure');
 
 // The rows a Connections field shows: the entry's connections of its types, at its end
 const settings = connectionsSettingsOf(field); // field: the type's field definition
-const read = await structureService.getNodeConnections(nodeId, userId, {
-  connectionTypes: settings.connectionTypes,
-  isAdmin,
-});
-const rows = connectionsOfField(read, settings, nodeId);
+const { nodes, total } = await structureService.listNodes(userId, {
+  connected: {
+    entry: nodeId,
+    types: settings.connectionTypes,
+    ...(settings.direction === 'either' ? {} : { end: settings.direction }),
+  },
+  limit: 50,
+}, { isAdmin }); // nodes[0] is the other entry, nodes[0].connection the connection to it
 
 // Adding, changing or removing one is a connection write, as from anywhere else
-await structureService.createConnection(userId, nodeId, otherId, 'related', { role: 'mother' });
+await structureService.createConnection(userId, nodeId, otherId, 'related', { role: 'manager' });
 ```
 
 - **Nothing in `data`.** The field holds no value, so `getNode`, `listNodes`, `queryNodes`, AI Core's record reads, hook payloads and the public REST API carry nothing new for it. A write that gives it a value is refused for every caller, `isSystem: true` included. Read the connections through the connection reads instead.
 - **Its writes are connection writes.** The browser applies what a person staged through `POST /connections`, `PATCH /connections/:id` and `DELETE /connections/:id`, so `structure.connection.created`, `structure.connection.updated` and `structure.connection.deleted` fire as for any connection. A connection a module writes in-process shows in the field the next time it is read. There are no new hooks.
-- **`getNodeConnections(nodeId, userId, { connectionTypes })`** keeps the read to those connection types (the read's other options and bounds are unchanged). HTTP: `GET /nodes/:id/connections?types=a,b`, at most 20 names.
+- **Read them with `listNodes`** ([one read for every list](#one-read-for-every-list-v1129155)): any number, counted, searched and filtered. `getNodeConnections(nodeId, userId, { connectionTypes })` still gives the 200 most recent (`GET /nodes/:id/connections?types=a,b`).
 - **In text.** `{field}` in a merge template gives nothing, and `getMergeFieldSchema` (both halves) leaves the field out. In a formula, `connections('related')` reads the entries at the other ends; since v1.129.7 `{connection:related->x}` and `{connection:related.x}` read them, and the connections' own fields, as tokens.
-- **The shared rules.** `structure.connections-field.ts` on the server and `utils/connections-field.ts` in the browser are one source: `connectionsSettingsOf`, `connectionsConfigProblem`, `connectionsFieldProblem`, `connectionsFieldsProblem`, `connectionsLabelReads`, `connectionsLabelSecretReads`, `connectionSecretPaths`, `connectionMatchesDirection`, `connectionOtherEnd`, `connectionEndsFor`, `isSameConnection`, `connectionsOfField` and `connectionsDirectionLabel`, with `CONNECTIONS_FIELD_TYPE` (`'connections'`), `MAX_CONNECTIONS_FIELD_TYPES` (20), `MAX_CONNECTIONS_FIELD_OTHER_TYPES` (50), `MAX_CONNECTIONS_SHOW_FIELDS` (50), `MAX_CONNECTIONS_FIELD_ITEMS` (1000), `MAX_CONNECTIONS_LABEL_LENGTH` (500) and `CONNECTIONS_ROW_LIMIT` (200). On the server this is Structure's own file, not on the service: importing it from another module crosses the boundary the [import rule](#accessing-structure-data-via-service-registry) guards. `getNodeConnections` with `connectionTypes` gives the same rows without it.
+- **The shared rules.** `structure.connections-field.ts` on the server and `utils/connections-field.ts` in the browser are one source: `connectionsSettingsOf`, `connectionsConfigProblem`, `connectionsFieldProblem`, `connectionsFieldsProblem`, `connectionsLabelReads`, `connectionsLabelSecretReads`, `connectionSecretPaths`, `connectionMatchesDirection`, `connectionOtherEnd`, `connectionEndsFor`, `isSameConnection`, `connectionsOfField` and `connectionsDirectionLabel`, with `CONNECTIONS_FIELD_TYPE` (`'connections'`), `MAX_CONNECTIONS_FIELD_TYPES` (20), `MAX_CONNECTIONS_FIELD_OTHER_TYPES` (50), `MAX_CONNECTIONS_SHOW_FIELDS` (50), `MAX_CONNECTIONS_FIELD_ITEMS` (1000) and `MAX_CONNECTIONS_LABEL_LENGTH` (500). On the server this is Structure's own file, not on the service: importing it from another module crosses the boundary the [import rule](#accessing-structure-data-via-service-registry) guards. `getNodeConnections` with `connectionTypes` gives the same rows without it.
 
 **In the browser.**
 
-- **The service.** `structureService.getNodeConnections(nodeId, { types })`, and the new `updateConnection(connectionId, { data?, metadata? })` (the `data` sent replaces the stored data) and `getConnection(connectionId)` (`null` on a `404`).
-- **The hook.** `useNodeConnectionsOfTypes(id, types)` reads under the `node-connections` key, so every connection write refreshes it.
+- **The service.** `structureService.readConnections(entry, { types?, with?, ids? }, most?)` (v1.129.159) reads every one of an entry's connections, or those with some entries, or some by id. `updateConnection(connectionId, { data?, metadata? })` (the `data` sent replaces the stored data) and `getConnection(connectionId)` (`null` on a `404`).
+- **The list.** `useListRead(query, pages)` (v1.129.159) reads the rows, under the `nodes` key every connection write refreshes.
 - **The field.** `ConnectionsField` (`components/fields/ConnectionsField.tsx`) takes `{ field, value, onChange, readOnly?, disabled?, isAdmin?, host, renderField }`. Its `value` is the field's slot in the form's data, which holds only staged changes (`{ $connectionChanges: ConnectionChange[] }`), never stored data: open a form with `withoutConnectionsValues(fields, node.data)`. `NodeFieldRenderer` renders it for a `connections` field, with `host` from its `formulaContext` (whose `nodeId` is the entry) and `sectionHostId`; without a `nodeId` it shows only staged adds, as on a create.
-- **Applying what was staged.** Before the entry's own save, `splitConnectionChanges(data, fields)` takes the change lists out of the data (the server refuses them) and returns `{ data, changes, slots }`. Once the entry exists, `useApplyConnectionChanges()(entryId, changes)` reads the entry's connections (`getNodeConnections` with the types, then `getConnection` for any a change names that the read didn't return), plans the writes with `planConnectionWrites`, and makes them in order, one apply at a time per entry. It resolves `{ applied, failed, ignored }`. Nothing stops at a failure, and when the first read fails nothing is written. Stage the failures again with `failedConnectionSlots(slots, failed)` (each keeps its message, shown as "Not saved: …"), and say so with `toastConnectionFailures(failed, 'kept' | 'created' | 'lost')` from the field's file.
+- **Applying what was staged.** Before the entry's own save, `splitConnectionChanges(data, fields)` takes the change lists out of the data (the server refuses them) and returns `{ data, changes, slots }`. Once the entry exists, `useApplyConnectionChanges()(entryId, changes)` reads the connections the changes name and those the entry has with the ones it adds (`readConnections`), plans the writes with `planConnectionWrites`, and makes them in order, one apply at a time per entry. It resolves `{ applied, failed, ignored }`. Nothing stops at a failure, and when the first read fails nothing is written. Stage the failures again with `failedConnectionSlots(slots, failed)` (each keeps its message, shown as "Not saved: …"), and say so with `toastConnectionFailures(failed, 'kept' | 'created' | 'lost')` from the field's file.
 - **Where Structure applies it.** The detail page's **Save changes** (after the entry's data; a draft still unsaved when the page goes away is saved the same way, with a message for what wasn't), `NodeForm`'s edit (before the entry's data) and `NodeForm`'s create (after the entry exists). Where the Info tab is shown without the detail page's draft, the changes go with its 500 ms save.
 - **`NodeForm`'s create.** A create's `onSubmit` should resolve the created entry, so the form can make its staged connections once the entry exists. Structure's own create handlers do.
 - **The editor.** `ConnectionsFieldSettings` and `connectionsSaveProblem(fields, connectionTypes, nodeTypes, self?)`, in `components/admin/ConnectionsFieldEditor.tsx`. `FieldSetEditor` offers the type only where it is given `entryRules`: a node type's fields and a field template's.
@@ -2848,9 +2851,45 @@ await structure.listNodes(userId, {
 
 - **`total` is every match.** `totalIsWhole: false` is there only when the list had to stop looking (past 100,000 entries, or 5,000 when the condition tests a formula worked out when read).
 - **The same entry can be two rows** of a `connected` list: tell them apart by `connection.id`.
+- **`connected` takes more since v1.129.159.** Leave `types` out for connections of every type: `counts` then says how many there are of each (`{ 'works-at': 165, advises: 55 }`). Filtering, testing or ordering by a connection's own fields needs `types`.
+
+  | Key | What it keeps |
+  |-----|---------------|
+  | `types` | These connection types |
+  | `end` | `'from'` or `'to'`: only where this entry is at that end |
+  | `with` | Connections with these entries, at most 100 |
+  | `ids` | These connections, at most 100 |
+  | `removed` | `true`: those removed and kept with their history, the last removed first, instead of the live ones |
+
+- **`connection.metadata`** comes with each row since v1.129.159, never in a read for AI.
 - **A read for AI** (`purpose: 'ai'`) leaves out kept-out types and fields, and a connection's own secrets. It can't search by words, or filter, test or sort by a kept-out field.
-- **Moving over.** `queryNodes`, `getNodeConnections` and `listConnections` still work and answer as before. Use `listNodes` in new code: they go once the modules that call them have moved.
-- **In the browser,** `structureService.listNodes` and `useNodes` take the same query.
+- **Moving over.** `queryNodes`, `getNodeConnections` and `listConnections` still work and answer as before. Use `listNodes` in new code: they go once the modules that call them have moved. See [Moving from the old reads](#moving-from-the-old-reads).
+- **In the browser,** `structureService.listNodes` and `useNodes` take the same query. For a list that shows its rows in place, `useListRead(query, pages)` reads its first pages as one, `useShowMore(limit)` and `<ListMore>` say how many show and bring the rest, and `useListSearch()` and `<ListSearch>` are its search box (v1.129.159).
+
+#### Moving from the old reads
+
+The old reads gave a list cut at a limit. `listNodes` answers `{ nodes, total, page, limit, totalPages }`.
+
+| In `queryNodes` | In `listNodes` |
+|-----------------|----------------|
+| `types` | `types`, with `includeSubtypes: true` |
+| `where` | `where` |
+| `orderBy: { field, direction: 'desc' }` | `order: { field, desc: true }`, or `sortBy: 'updatedAt', sortOrder: 'desc'` for an entry's own dates |
+| `hostNodeId` | `withinSectionOf` |
+| `count: true` | Always there: `total`, and `totalIsWhole: false` when it had to stop looking |
+| `truncated` | `total` is more than the rows you have |
+
+| Instead of | Use |
+|------------|-----|
+| `getNodeConnections(id, userId, { connectionTypes })` | `listNodes(userId, { connected: { entry: id, types } })`. Each row is the other entry, with `connection` on it |
+| `getNodeConnections(id, userId)` | `listNodes(userId, { connected: { entry: id } })` |
+| Finding the connection between two entries | `connected: { entry, with: [other] }` |
+
+- **The third argument is the same:** `purpose`, `module`, `allowed`, `scopeRootId`, `isAdmin`, `isSystem`.
+- **At most 100 rows a page.** To read them all, ask for the next page until `page` is `totalPages`.
+- **Secrets:** `queryNodes` always left secret values out. `listNodes` leaves them out in a read for AI (`purpose: 'ai'`). In any other read, take them out with `redactSecretValues` before a value leaves your module.
+- **Lists other modules change:** `listNodes` runs the `structure.node.listQuery` filter. `queryNodes` didn't.
+- **Not covered yet:** connections that aren't live (`status: ['pending']`) or by `origin`, and every connection of a type whichever entry it is on (`listConnections`). Keep the old read for those, and tell Structure, so it can take them in before the old reads go.
 
 ### Node Type Proposals (v1.16.0+)
 
