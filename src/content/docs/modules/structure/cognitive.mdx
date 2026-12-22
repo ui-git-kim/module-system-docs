@@ -208,7 +208,7 @@ Nothing else moves. `excludeNodeTypes` still applies (a global type named there 
 Both unknowns omit. A chunk whose **source type cannot be resolved** is dropped, and a global type whose **field definitions will not resolve** is recorded as secret-bearing, so its chunks are dropped too. The rule only engages once some global type declares a secret field — with none declared anywhere there is nothing to protect and chunks are served (with `metadata` still blanked). A retrieval arm should therefore expect **fewer chunk hits than node hits** for a global, secret-bearing type, and must not read an empty chunk result as "this node has no spans".
 </Aside>
 
-**Write paths never widen.** `setNodeEmbedding`, `clearNodeEmbedding`, `replaceNodeChunks`, `setChunkEmbedding` and `deleteNodeChunks` keep their strict user filters, and so do the backfill queries — `listNodesNeedingEmbedding` and `listChunksNeedingEmbedding` return the caller's own rows only. An ingest job running as one user therefore never embeds or re-chunks another user's rows of a global type: each global entry is embedded once, as the user who created it, and read by everyone. `nodeSimilarity` and `findSimilarNodes` accept a global entry as their source, so similarity still works across the boundary the write path does not cross.
+**Write paths never widen.** `setNodeEmbedding`, `clearNodeEmbedding`, `replaceNodeChunks`, `setChunkEmbedding`, `setChunkEmbeddings` and `deleteNodeChunks` keep their strict user filters, and so do the backfill queries — `listNodesNeedingEmbedding` and `listChunksNeedingEmbedding` return the caller's own rows only. An ingest job running as one user therefore never embeds or re-chunks another user's rows of a global type: each global entry is embedded once, as the user who created it, and read by everyone. `nodeSimilarity` and `findSimilarNodes` accept a global entry as their source, so similarity still works across the boundary the write path does not cross.
 
 <Aside type="note" title="Telling the caller's own row from another user's global one">
 `StructureNode.userId` is projected by every retrieval method, so a consumer distinguishes the two with `node.userId !== callerId` — no extra lookup. Making a type global is additive and reaches other processes within a **15-second** per-process config cache window (turning global off is refused outright while another user has a live entry of the type, so a reader is never stranded mid-window).
@@ -262,6 +262,12 @@ interface StructureEmbeddingsService {
   /** Store a chunk's embedding (the engine's write path) */
   setChunkEmbedding(chunkId: string, userId: string, embedding: number[], embeddingModel: string): Promise<void>;
 
+  /** Store many chunks' embeddings in one call (v1.129.165) */
+  setChunkEmbeddings(
+    userId: string,
+    embeddings: Array<{ chunkId: string; embedding: number[]; embeddingModel: string }>
+  ): Promise<{ succeeded: string[]; skipped: string[]; errors: Array<{ id: string; error: string }> }>;
+
   /** Backfill query: chunks not yet embedded, oldest first */
   listChunksNeedingEmbedding(userId: string, options?: { nodeIds?: string[]; limit?: number }): Promise<StructureChunk[]>;
 
@@ -296,7 +302,8 @@ interface ChunkSearchResult {
 Method semantics:
 
 - **`replaceNodeChunks`** checks the node belongs to the caller, then in one transaction deletes the node's existing chunks and inserts the new spans with `embeddingModel: null`. `chunkIndex` defaults to array order. Returns the created `{ id, chunkIndex }` so the caller can embed each; fires `structure.node.chunksReplaced`. Passing `[]` clears a node's chunks.
-- **`setChunkEmbedding`** validates the vector dimension and rejects an `embeddingModel` that is missing or longer than 100 characters (`BadRequestError`) — a chunk has no separate `embeddingText`, as its `content` is the embedded text. It writes via parameterised raw `UPDATE`, throws `NotFoundError` when the chunk doesn't exist, and fires `structure.chunk.embeddingUpdated`.
+- **`setChunkEmbedding`** validates the vector dimension and rejects an `embeddingModel` that is missing or longer than 100 characters (`BadRequestError`) — a chunk has no separate `embeddingText`, as its `content` is the embedded text. It writes via parameterised raw `UPDATE`, throws `NotFoundError` when the chunk doesn't exist, and fires `structure.chunk.embeddingUpdated`. For an entry whose type is kept out of AI it stores nothing and fires nothing (v1.129.165).
+- **`setChunkEmbeddings`** (v1.129.165) does the same for many, 100 to a statement. One refused costs only itself: `errors` has its chunk's id and the message `setChunkEmbedding` throws. `skipped` lists the chunks not stored because their entry's type is kept out of AI. The same chunk given twice keeps its last. The hook fires for each one stored. An older Structure doesn't have it: check that it is there before calling it.
 - **`semanticSearchChunks`** uses the cosine operator (`<=>`) and **joins `structure_nodes`** so the source node's `status` (default `['active']`) and optional `nodeTypes` filter apply — a chunk of an archived or deleted node never surfaces. Over-fetches 2× `topK`, tunes `hnsw.ef_search` per query, converts distance to score, applies `minScore`.
 - **`listChunksNeedingEmbedding` / `getNodeChunks` / `deleteNodeChunks`** are Prisma-backed reads/deletes, all `userId`-scoped.
 
@@ -346,7 +353,7 @@ This is the **ranked upgrade** of the `listNodes` `search` substring filter, and
 structureService.searchEntries(userId, query, {
   match?: 'all' | 'any',   // 'all' (default): every word. 'any': any word; more of the words, and rarer ones, first
   prefix?: boolean,        // the last word may be the start of a longer one ("adjou" finds "adjourned")
-  where?: VisibleWhen,     // v1.129.142: only entries that meet this condition (queryNodes' where)
+  where?: VisibleWhen,     // v1.129.142: only entries that meet this condition (as a list's where)
   withText?: boolean,      // each entry's text (as getEntryText gives it)
   textChars?: number,      // how much text: default 4000, at most 20000
   snippet?: boolean,       // where it matched: { field, text }
@@ -361,7 +368,7 @@ structureService.getEntryText(nodeId, userId, { scopeRootId?, isAdmin?, isSystem
 ```
 
 - **How the words are read.** `"quoted phrases"` match as a phrase. `OR` between words matches either. `NOT word` or `-word` leaves out entries holding it. `AND` adds nothing, since every word is needed anyway. With `match: 'all'` and an `OR`, the text is read as written. With `prefix`, the last word is also tried less its last one or two letters (while four are left), so "heari" finds "hearing", which Postgres keeps as "hear".
-- **Only those that meet a condition (`where`, v1.129.142).** The condition is [`queryNodes`' `where`](/modules/structure/contracts/#s4-querynodes-records-by-type-and-condition), the date tests included, and is refused for the same reasons with the same `query-invalid: ` messages: a malformed one, a secret field, and with `purpose: 'ai'` a field kept out of AI, on any of the types searched (`nodeTypes`, or every type the reader may read when none are named). A `{token}` is refused too, since a search has no entry to read one from. It is tested before the best `topK` are taken, so entries it leaves out never use up a place: the best 5,000 matches are tested in order (500 when it tests a formula worked out when read) until `topK` meet it.
+- **Only those that meet a condition (`where`, v1.129.142).** The condition is the one [a list takes](/modules/structure/contracts/#s4-listnodes-with-where-entries-by-type-and-condition), the date tests included. It is refused, with a message that starts `query-invalid: `, for the same reasons: a malformed one, a secret field, and with `purpose: 'ai'` a field kept out of AI, on any of the types searched (`nodeTypes`, or every type the reader may read when none are named). A `{token}` is refused too, since a search has no entry to read one from. It is tested before the best `topK` are taken, so entries it leaves out never use up a place: the best 5,000 matches are tested in order (500 when it tests a formula worked out when read) until `topK` meet it.
 - **Ranking with `match: 'any'`.** With the BM25 index, BM25 ranks. Without it, each word weighs `ln(1 + matches / matches holding it)`, counted over the first 5,000 matches in one more read, and an entry scores the weights of the words it holds. So entries holding more of the words, and the rarer ones, come first.
 - **The text.** The entry's name, `Type: <node type name>`, `Reference: …` and `Description: …`, then `Label: value` for each field that keeps a value, in the type's field order. Values are as shown: option labels, linked entries' names (a linked entry the reader may not open shows as "an entry you cannot open"), formats, and a field group's rows one a line (`- Cell: value; Cell: value`). Secret fields, secret cells, blank fields and stored values the type does not name are left out. Per-primary-scope values are the reader's. The text is cut at `textChars`, and `truncated` says so.
 - **The snippet.** The first of the description and the fields, in that order, whose text holds the search, as `{ field: label, text }`, with about 18 words around the match (`ts_headline`, nothing marked). It is `null` when only the name matched. One read covers every hit.
@@ -537,9 +544,9 @@ A connection created with `status: 'pending'` is **not live**: it fires `structu
 
 `updateConnection(connectionId, userId, { data?, metadata? })` replaces the connection's `data` and/or `metadata` JSON and returns the updated `NodeConnection`. It exists so a caller that keeps a value **inside** `data` — the cognitive engine strengthening a co-activation edge by raising `data.strength`, say — can persist that change; `status`, the endpoints, and `connectionType` are never touched here.
 
-- **Replace, not merge.** The caller does its own read-modify-write and passes the *full* merged object; Structure sets the field to exactly what is passed. (Read the current connection via `getConnection(id, userId)` — or `getNodeConnections` — change what you need, pass the whole `data` back.)
+- **Replace, not merge.** The caller does its own read-modify-write and passes the *full* merged object; Structure sets the field to exactly what is passed. (Read the current connection via `getConnection(id, userId)`, change what you need, pass the whole `data` back.)
 - **`userId`-scoped, no silent no-op.** A missing or foreign connection id throws `NotFoundError` — it never quietly does nothing.
-- **Secret fields are re-sealed.** `getNodeConnections` returns *unsealed* `data`, so a round-tripped secret value is sealed again on write (already-sealed envelopes are skipped) — a read-modify-write never persists a plaintext secret.
+- **Secret fields are re-sealed.** `getConnection` returns *unsealed* `data`, so a round-tripped secret value is sealed again on write (already-sealed envelopes are skipped) — a read-modify-write never persists a plaintext secret.
 - **Requests are checked more strictly than in-process calls (v1.38.0).** Through `PATCH /connections/:id` the payload is validated against the connection type's fields as a whole (required fields included), and a locked field cannot be changed. An in-process call keeps the value-shape rules only, with odd values coerced rather than refused — see [In-process writes](#in-process-writes).
 - Fires `structure.connection.updated` (`{ userId, connection }`), with secret values removed from `connection.data` — listeners never receive plaintext; the caller still gets the unsealed data.
 
@@ -550,9 +557,7 @@ A connection created with `status: 'pending'` is **not live**: it fires `structu
 
 ### Reading connections
 
-<Aside type="caution" title="Behaviour change in v1.16.0">
-`getNodeConnections` previously returned connections of **all** statuses (including archived). It now returns **active only by default** — pass `status: ['active', 'pending']` to include unpromoted connections. `getNodeContext` inherits the new default.
-</Aside>
+An entry's connections are a list like any other: [`listNodes` with `connected`](/modules/structure/integration/#one-read-for-every-list-v1129155), the active ones, the newest first, a page at a time with how many there are. (`getNodeConnections` went in v1.129.166.) `getNodeContext` gives the 200 newest active ones. For the ones waiting for review, `listConnections` takes `status: ['pending']`.
 
 `listConnections(userId, { status?, origin?, connectionType?, page?, limit? })` lists connections account-wide and returns the same paginated envelope as `listNodes`: `{ connections, total, page, limit, totalPages }`.
 
@@ -569,7 +574,6 @@ New and extended endpoints (internal API, session-authed, relative to `/api/v1/s
 | `GET` | `/connections/:id` | Read one connection by id (userId-scoped; 404 on a foreign, absent or soft-deleted id, or an edge with an endpoint the caller may not read) |
 | `POST` | `/connections/:id/promote` | Promote a pending connection to active |
 | `PATCH` | `/connections/:id` | Replace a connection's `data` and/or `metadata` (userId-scoped; 404s a foreign id; validated as a whole) |
-| `GET` | `/nodes/:id/connections?status=&origin=` | Node connections; `status` comma-separated, default `active` |
 
 ### Relation kinds on connection types
 
@@ -721,7 +725,7 @@ Eight hooks join the [Structure action hooks](/modules/structure/integration/#re
 | `structure.connection.promoted` | `{ userId, connection }` | A pending connection is promoted to active |
 | `structure.node.embeddingUpdated` | `{ userId, nodeId, embeddingModel }` | An embedding is set — or cleared (`embeddingModel: null`) |
 | `structure.node.chunksReplaced` | `{ userId, nodeId, count }` | A node's chunk set is replaced by `replaceNodeChunks` |
-| `structure.chunk.embeddingUpdated` | `{ userId, chunkId, embeddingModel }` | A chunk embedding is stored by `setChunkEmbedding` |
+| `structure.chunk.embeddingUpdated` | `{ userId, chunkId, embeddingModel }` | A chunk embedding is stored by `setChunkEmbedding`, or by `setChunkEmbeddings` (once for each) |
 | `structure.nodeType.proposed` | `{ userId, proposal }` | A node type is proposed |
 | `structure.nodeType.proposalApproved` | `{ userId, actorId, proposalId, nodeType, scope }` | A proposal is approved (the type is live) |
 | `structure.nodeType.proposalRejected` | `{ userId, actorId, proposalId, slug, config, meta }` | A proposal is rejected — carries the full proposed config |
