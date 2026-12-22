@@ -208,7 +208,7 @@ Nothing else moves. `excludeNodeTypes` still applies (a global type named there 
 Both unknowns omit. A chunk whose **source type cannot be resolved** is dropped, and a global type whose **field definitions will not resolve** is recorded as secret-bearing, so its chunks are dropped too. The rule only engages once some global type declares a secret field — with none declared anywhere there is nothing to protect and chunks are served (with `metadata` still blanked). A retrieval arm should therefore expect **fewer chunk hits than node hits** for a global, secret-bearing type, and must not read an empty chunk result as "this node has no spans".
 </Aside>
 
-**Write paths never widen.** `setNodeEmbedding`, `clearNodeEmbedding`, `replaceNodeChunks`, `setChunkEmbedding` and `deleteNodeChunks` keep their strict user filters, and so do the backfill queries — `listNodesNeedingEmbedding` and `listChunksNeedingEmbedding` return the caller's own rows only. An ingest job running as one user therefore never embeds or re-chunks another user's rows of a global type: each global entry is embedded once, as the user who created it, and read by everyone. `nodeSimilarity` and `findSimilarNodes` accept a global entry as their source, so similarity still works across the boundary the write path does not cross.
+**Write paths never widen.** `setNodeEmbedding`, `clearNodeEmbedding`, `replaceNodeChunks`, `setChunkEmbedding`, `setChunkEmbeddings` and `deleteNodeChunks` keep their strict user filters, and so do the backfill queries — `listNodesNeedingEmbedding` and `listChunksNeedingEmbedding` return the caller's own rows only. An ingest job running as one user therefore never embeds or re-chunks another user's rows of a global type: each global entry is embedded once, as the user who created it, and read by everyone. `nodeSimilarity` and `findSimilarNodes` accept a global entry as their source, so similarity still works across the boundary the write path does not cross.
 
 <Aside type="note" title="Telling the caller's own row from another user's global one">
 `StructureNode.userId` is projected by every retrieval method, so a consumer distinguishes the two with `node.userId !== callerId` — no extra lookup. Making a type global is additive and reaches other processes within a **15-second** per-process config cache window (turning global off is refused outright while another user has a live entry of the type, so a reader is never stranded mid-window).
@@ -262,6 +262,12 @@ interface StructureEmbeddingsService {
   /** Store a chunk's embedding (the engine's write path) */
   setChunkEmbedding(chunkId: string, userId: string, embedding: number[], embeddingModel: string): Promise<void>;
 
+  /** Store many chunks' embeddings in one call (v1.129.165) */
+  setChunkEmbeddings(
+    userId: string,
+    embeddings: Array<{ chunkId: string; embedding: number[]; embeddingModel: string }>
+  ): Promise<{ succeeded: string[]; skipped: string[]; errors: Array<{ id: string; error: string }> }>;
+
   /** Backfill query: chunks not yet embedded, oldest first */
   listChunksNeedingEmbedding(userId: string, options?: { nodeIds?: string[]; limit?: number }): Promise<StructureChunk[]>;
 
@@ -296,7 +302,8 @@ interface ChunkSearchResult {
 Method semantics:
 
 - **`replaceNodeChunks`** checks the node belongs to the caller, then in one transaction deletes the node's existing chunks and inserts the new spans with `embeddingModel: null`. `chunkIndex` defaults to array order. Returns the created `{ id, chunkIndex }` so the caller can embed each; fires `structure.node.chunksReplaced`. Passing `[]` clears a node's chunks.
-- **`setChunkEmbedding`** validates the vector dimension and rejects an `embeddingModel` that is missing or longer than 100 characters (`BadRequestError`) — a chunk has no separate `embeddingText`, as its `content` is the embedded text. It writes via parameterised raw `UPDATE`, throws `NotFoundError` when the chunk doesn't exist, and fires `structure.chunk.embeddingUpdated`.
+- **`setChunkEmbedding`** validates the vector dimension and rejects an `embeddingModel` that is missing or longer than 100 characters (`BadRequestError`) — a chunk has no separate `embeddingText`, as its `content` is the embedded text. It writes via parameterised raw `UPDATE`, throws `NotFoundError` when the chunk doesn't exist, and fires `structure.chunk.embeddingUpdated`. For an entry whose type is kept out of AI it stores nothing and fires nothing (v1.129.165).
+- **`setChunkEmbeddings`** (v1.129.165) does the same for many, 100 to a statement. One refused costs only itself: `errors` has its chunk's id and the message `setChunkEmbedding` throws. `skipped` lists the chunks not stored because their entry's type is kept out of AI. The same chunk given twice keeps its last. The hook fires for each one stored. An older Structure doesn't have it: check that it is there before calling it.
 - **`semanticSearchChunks`** uses the cosine operator (`<=>`) and **joins `structure_nodes`** so the source node's `status` (default `['active']`) and optional `nodeTypes` filter apply — a chunk of an archived or deleted node never surfaces. Over-fetches 2× `topK`, tunes `hnsw.ef_search` per query, converts distance to score, applies `minScore`.
 - **`listChunksNeedingEmbedding` / `getNodeChunks` / `deleteNodeChunks`** are Prisma-backed reads/deletes, all `userId`-scoped.
 
@@ -721,7 +728,7 @@ Eight hooks join the [Structure action hooks](/modules/structure/integration/#re
 | `structure.connection.promoted` | `{ userId, connection }` | A pending connection is promoted to active |
 | `structure.node.embeddingUpdated` | `{ userId, nodeId, embeddingModel }` | An embedding is set — or cleared (`embeddingModel: null`) |
 | `structure.node.chunksReplaced` | `{ userId, nodeId, count }` | A node's chunk set is replaced by `replaceNodeChunks` |
-| `structure.chunk.embeddingUpdated` | `{ userId, chunkId, embeddingModel }` | A chunk embedding is stored by `setChunkEmbedding` |
+| `structure.chunk.embeddingUpdated` | `{ userId, chunkId, embeddingModel }` | A chunk embedding is stored by `setChunkEmbedding`, or by `setChunkEmbeddings` (once for each) |
 | `structure.nodeType.proposed` | `{ userId, proposal }` | A node type is proposed |
 | `structure.nodeType.proposalApproved` | `{ userId, actorId, proposalId, nodeType, scope }` | A proposal is approved (the type is live) |
 | `structure.nodeType.proposalRejected` | `{ userId, actorId, proposalId, slug, config, meta }` | A proposal is rejected — carries the full proposed config |
