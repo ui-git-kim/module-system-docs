@@ -1,16 +1,16 @@
 ---
 title: Database
-description: The eight doc_ tables that back the Document Management module
+description: The eighteen doc_ tables that back the Document Management module
 sidebar:
   order: 3
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-Document Management ships a **self-contained** Prisma schema: eight tables, all prefixed with `doc_` — `doc_storage_provider`, `doc_document`, `doc_node_link`, `doc_folder_bookmark`, `doc_recent_access`, `doc_app_settings`, `doc_included_folder`, and `doc_parsed_artefact`. The schema adds **no `@relation` directives** and never modifies the `User` model or the Structure module's tables. Foreign keys to other modules (the user a row belongs to, a Structure node) are stored as plain `String` fields with `@@index` for fast lookups.
+Document Management ships a **self-contained** Prisma schema: eighteen tables, all prefixed with `doc_`, each described below. The schema adds **no `@relation` directives** and never modifies the `User` model or the Structure module's tables. Foreign keys to other modules (the user a row belongs to, a Structure node) are stored as plain `String` fields with `@@index` for fast lookups.
 
 <Aside type="note" title="Connector, not storage">
-These tables hold **references, metadata, and your organisation** of files (favourites, keywords, node links, audit trail). They never store your files — the bytes stay in the external storage provider. The one exception is `doc_generation_template` (v1.19.0+), which holds the small Word templates an admin adds for making documents. `doc_document` is a pointer to a file that lives in S3, WebDAV, or a local folder.
+These tables hold **references, metadata, and your organisation** of files (favourites, keywords, node links, recent files). They never store your files — the bytes stay in the external storage provider. The exceptions are `doc_generation_template` (v1.19.0+), which holds the small Word templates an admin adds for making documents, and the logos on share pages (`doc_share_link` and `doc_share_branding`, v1.29.0+). `doc_document` is a pointer to a file that lives in S3, WebDAV, or a local folder.
 </Aside>
 
 The scaffold appends these models to your app's Prisma schema at `init` and **applies the schema migrate for you** — no manual migrate step is needed. As of module-starter scaffold **v1.31.9** it does this the drift-immune way (an offline `prisma migrate diff` → a real migration file → `prisma migrate deploy`, so a shared DB with runtime-created objects is never reset); older scaffolds ran `prisma migrate dev` at `init`. Avoid running `prisma migrate dev` by hand on an app that carries runtime-created DB objects — use `prisma migrate deploy` if you ever need to apply migrations manually.
@@ -27,7 +27,7 @@ A configured storage connection to an external storage service. The `config` col
 | `userId` | `String` | The user it belongs to |
 | `tenantId` | `String?` | Whose space the row is in: always the user's id (one user is one tenant). v1.26.0+; indexed |
 | `name` | `String` | e.g. `"My NAS"`, `"Company R2 Bucket"` |
-| `providerType` | `String` | `s3` \| `r2` \| `webdav` \| `local` |
+| `providerType` | `String` | `s3` \| `r2` \| `webdav` \| `smb` \| `local` |
 | `config` | `String` `@db.Text` | Encrypted JSON storage connection details |
 | `isDefault` | `Boolean` | `@default(false)` |
 | `isReadOnly` | `Boolean` | `@default(false)` — blocks upload/modify/delete via the module |
@@ -275,7 +275,7 @@ model doc_folder_bookmark {
 
 ## `doc_recent_access`
 
-Tracks file access for the "Recent" view, and doubles as a **chain-of-custody audit trail** for legal/evidence use cases (who accessed or downloaded what, and when). The service caps this table at 100 rows per user, pruning the oldest.
+The files each person last used, for the "Recent" view: what they opened, downloaded, uploaded, linked or checked, and when. The service keeps each person's newest 100 rows and removes older ones, except while their records are on hold. So it is a recent list, not an audit trail. Reads are also reported elsewhere: each one by a signed-in person writes a line tagged `audit: true` to the backend log and fires [`documents.document.accessed`](/document-management/integration/#reacting-to-events-action-hooks-fired), which names the file, for an audit module to keep.
 
 | Field | Type | Notes |
 |-------|------|-------|
@@ -286,7 +286,7 @@ Tracks file access for the "Recent" view, and doubles as a **chain-of-custody au
 | `remotePath` | `String` | |
 | `fileName` | `String` | |
 | `mimeType` | `String?` | |
-| `action` | `String` | `@default("view")` — `view` \| `download` \| `upload` \| `link` \| `unlink` |
+| `action` | `String` | `@default("view")` — `view` \| `download` \| `upload` \| `link` \| `verify` (a file check). `unlink` is defined and not written |
 | `accessedAt` | `DateTime` | `@default(now())` |
 
 ```prisma
@@ -316,7 +316,7 @@ An app-wide **singleton** (always `id = "app"`) holding the admin policy: which 
 | Field | Type | Notes |
 |-------|------|-------|
 | `id` | `String` | `@id @default("app")` — single row |
-| `allowedAdapters` | `String[]` | Allowed engine ids (`s3` \| `webdav` \| `local`); empty = all installed |
+| `allowedAdapters` | `String[]` | Allowed engine ids (`s3` \| `webdav` \| `smb` \| `local`); empty = all installed |
 | `defaultProviderId` | `String?` | The app storage: the provider users with no default of their own upload to; `null` if unset |
 | `defaultIsolateUsers` | `Boolean` | `@default(true)`. Since v1.25.0 it is always written `true` and nothing reads it: each user's files on the app storage are always in their own folder, `u/<userId>/`, which no other user can reach. A row saved earlier may still say `false` |
 | `userProviderPolicy` | `String` | `@default("unlimited")` — `disabled` | `limited` | `unlimited`: whether a non-admin may connect their own storage |
@@ -352,6 +352,15 @@ model doc_app_settings {
   artefactKeepVersions Int?
   artefactMaxAgeDays   Int?
   timestamps           Json?
+  shareLinksEnabled    Boolean  @default(true)
+  shareRequirePassword Boolean  @default(false)
+  shareAllowUploads    Boolean  @default(true)
+  shareLinkBranding    Boolean  @default(false)
+  shareAllowNames      Boolean  @default(true)
+  shareMaxDays         Int?
+  aiControlsEnabled    Boolean  @default(false)
+  aiNotice             String?  @db.Text
+  withoutAiModules     String[] @default([])
   updatedAt            DateTime @updatedAt
 
   @@map("doc_app_settings")
@@ -402,7 +411,7 @@ The `@@unique([userId, providerId, folderPath])` constraint kept one row for eac
 
 Stores the **output an external parser produced** for a source file — for example the JSON the cognitive-pipeline Docling sidecar extracts. This module **never parses content itself**; it only persists the byproduct so re-ingest, re-extraction, and re-chunking never re-parse. A row points at both the original **source** (`sourceProviderId` + `sourceRemotePath`, optionally a `doc_document.id`) and the stored **artefact** (`artefactProviderId` + `artefactPath`).
 
-Artefacts default to a **derived writable area** (`DOC_ARTEFACT_PREFIX`, default `.derived-artefacts`) rather than beside the original — the original may sit on a read-only/evidence provider that rejects writes — and an explicit `target` can override that. Versioning keeps a monotonic `version` ordinal, but the **content hash is the dedup key**: identical source bytes reuse the existing artefact. On the app storage, artefact bytes are namespaced under the user's `u/<userId>/` prefix.
+Artefacts default to a **derived writable area** (`DOC_ARTEFACT_PREFIX`, default `.derived-artefacts`) rather than beside the original — the original may sit on a read-only provider that rejects writes — and an explicit `target` can override that. Versioning keeps a monotonic `version` ordinal, but the **content hash is the dedup key**: identical source bytes reuse the existing artefact. On the app storage, artefact bytes are namespaced under the user's `u/<userId>/` prefix.
 
 | Field | Type | Notes |
 |-------|------|-------|
@@ -507,10 +516,12 @@ Records a file uploaded to a **Local Connect (ephemeral) default while the machi
 | `stagingRemotePath` | `String` | Path of the staged bytes within `stagingProviderId` |
 | `fileName` | `String` | |
 | `mimeType` | `String?` | |
-| `status` | `String` | `@default("pending")` — `pending` \| `reconciled` \| `failed` |
+| `status` | `String` | `@default("pending")` — `pending` \| `reconciling` \| `reconciled` \| `failed` |
+| `claimToken` | `String?` | Set by the pass that is delivering the row, so only that pass can finish it |
 | `attempts` | `Int` | `@default(0)` — reconcile attempts |
 | `lastError` | `String?` | Last reconcile failure detail |
 | `createdAt` | `DateTime` | `@default(now())` |
+| `updatedAt` | `DateTime` | `@updatedAt`. Used to take back a row left `reconciling` by a crash |
 | `reconciledAt` | `DateTime?` | When the file was organised into the local folder |
 
 ```prisma
@@ -526,9 +537,11 @@ model doc_pending_reconcile {
   fileName          String
   mimeType          String?
   status            String    @default("pending")
+  claimToken        String?
   attempts          Int       @default(0)
   lastError         String?
   createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
   reconciledAt      DateTime?
 
   @@index([userId, targetProviderId, status])
@@ -547,13 +560,13 @@ Reconcile moves bytes and updates the reference's `providerId` + `remotePath`; i
 
 ## `doc_node_type_upload_location`
 
-Since v1.6.0. The folder an upload for a Structure node of each type is stored in, set by an admin on the **Structure** tab of `/admin/documents`. The template takes `{nodeType}`, `{nodeName}`, `{nodeId}` and, since v1.28.0, any of Structure's merge tokens (`{client->name}`), filled in and namespace-guarded at upload time. `{nodePath}`, `{parentPath}` and `{parentName}` are refused on save since v1.28.0; a row saved before that still holds them is flagged on the admin page. `nodeType` `*` is a catch-all for types with no row of their own. Defaults other modules register through `nodeUploadLocationRegistry` are not stored here; a row here overrides them. See [Node-type upload destinations](/document-management/integration/#node-type-upload-destinations).
+Since v1.6.0. The folder an upload for a Structure node of each type is stored in, set by an admin on the **Structure** tab of `/admin/documents`. The template takes `{nodeType}`, `{nodeName}`, `{nodeId}` and, since v1.28.0, any of Structure's merge tokens (`{customer->name}`), filled in and namespace-guarded at upload time. `{nodePath}`, `{parentPath}` and `{parentName}` are refused on save since v1.28.0; a row saved before that still holds them is flagged on the admin page. `nodeType` `*` is a catch-all for types with no row of their own. Defaults other modules register through `nodeUploadLocationRegistry` are not stored here; a row here overrides them. See [Node-type upload destinations](/document-management/integration/#node-type-upload-destinations).
 
 | Field | Type | Notes |
 |-------|------|-------|
 | `id` | `String` | `@id @default(cuid())` |
 | `nodeType` | `String` | `@unique`; a Structure node type, or `*` |
-| `folderTemplate` | `String` | Such as `Clients/{nodeName}` |
+| `folderTemplate` | `String` | Such as `Jobs/{nodeName}` |
 | `createdAt` | `DateTime` | `@default(now())` |
 | `updatedAt` | `DateTime` | `@updatedAt` |
 
@@ -621,7 +634,7 @@ Since v1.19.0. The Word (.docx) templates an admin adds for making documents fro
 | `sizeBytes` | `Int` | |
 | `outputName` | `String?` | File name pattern, such as `{name} - Letter`; `null` for the default |
 | `enabled` | `Boolean` | `@default(true)`; a switched-off template is not offered |
-| `tags` | `String[]` | The merge tokens the template uses, for the admin list (`#link:client` for a list). A saved template whose tags hold an old `#children` list is flagged **Needs editing** (v1.28.0) |
+| `tags` | `String[]` | The merge tokens the template uses, for the admin list (`#link:briefs` for a list). A saved template whose tags hold an old `#children` list is flagged **Needs editing** (v1.28.0) |
 | `createdById` | `String?` | The admin who added it; cleared when that account is erased |
 | `createdAt` | `DateTime` | `@default(now())` |
 | `updatedAt` | `DateTime` | `@updatedAt` |
@@ -697,7 +710,7 @@ model doc_document_part {
 
 ## `doc_share_link`
 
-Since v1.29.0. A share link (see [Sharing by link](/document-management/usage/#sharing-by-link)): a folder or file on one of the person's own providers, opened by a client without signing in at `/s/<code>`. The public routes find a link by its `code` alone (across users by design), then act only as its owner, so the table is not under row security; the owner's own reads and writes go through `owned()`. Rows go with their provider and with the person's account.
+Since v1.29.0. A share link (see [Sharing by link](/document-management/usage/#sharing-by-link)): a folder or file on one of the person's own providers (or, since v1.31.0, one file in their own folder on the app storage), opened without signing in at `/s/<code>`. The public routes find a link by its `code` alone (across users by design), then act only as its owner, so the table is not under row security; the owner's own reads and writes go through `owned()`. Rows go with their provider and with the person's account.
 
 | Field | Type | Notes |
 |-------|------|-------|
@@ -708,7 +721,7 @@ Since v1.29.0. A share link (see [Sharing by link](/document-management/usage/#s
 | `providerId` | `String` | The `doc_storage_provider` |
 | `path` | `String` | The shared folder or file, relative (`''` = the provider's top) |
 | `isFolder` | `Boolean` | |
-| `label` | `String` | The client page's title |
+| `label` | `String` | The title of the page the link opens |
 | `access` | `String` | `download` \| `view` \| `upload` |
 | `passwordHash` | `String?` | `scrypt$N$r$p$salt$hash`; `null` = no password |
 | `expiresAt` | `DateTime?` | |
@@ -719,7 +732,7 @@ Since v1.29.0. A share link (see [Sharing by link](/document-management/usage/#s
 
 ## `doc_share_branding`
 
-Since v1.29.0. A person's share page branding: the logo (re-made as PNG, at most 800 × 300) and footer line their clients see. One row per person (`userId` is `@unique`); `tenantId` required and indexed. Read across users by design when a client opens a link (the client is not signed in), so not under row security.
+Since v1.29.0. A person's share page branding: the logo (re-made as PNG, at most 800 × 300) and footer line people see when they open one of that person's links. One row per person (`userId` is `@unique`); `tenantId` required and indexed. Read across users by design when someone opens a link (they are not signed in), so not under row security.
 
 ---
 
@@ -753,5 +766,5 @@ Indexed on `[tenantId, documentId, at]` and `[userId, at]`; `@@map("doc_ai_use")
 ## Next steps
 
 - [Configuration](/document-management/configuration/) — environment variables and adapter setup
-- [Security](/document-management/security/) — credential encryption and the audit trail
+- [Security](/document-management/security/) — credential encryption, and how reads are recorded
 - [Integration](/document-management/integration/) — the service interface and hooks other modules use

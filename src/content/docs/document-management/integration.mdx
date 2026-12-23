@@ -14,10 +14,10 @@ This is the most important page for anyone building **another** module that need
     Resolve `document-management` from the `serviceRegistry` and call its typed interface to fetch references and download streams.
   </Card>
   <Card title="React to events" icon="rocket">
-    Subscribe to the eight `documents.*` action hooks this module fires when documents and providers change.
+    Subscribe to the thirty `documents.*` action hooks this module fires when documents and providers change.
   </Card>
   <Card title="Extend Structure UI" icon="list-format">
-    The module ships tabs, widgets, a card badge, two actions, a sidebar section, and a per-node save-location field for Structure node pages — commented out until Structure is present.
+    The module ships tabs, widgets, a card badge, three actions, a sidebar section, and a per-node save-location field for Structure node pages — commented out until Structure is present.
   </Card>
   <Card title="Reference app registries" icon="setting">
     Navigation, dashboard, preferences, and admin registrations that other features may need to coordinate with.
@@ -36,7 +36,7 @@ The module registers a backend service under the id `document-management`. This 
 
 ### The public service interface
 
-Document Management exposes a deliberately small, stable surface for cross-module use. The full interface (from `document-management.types.ts`) is reproduced here in its entirety:
+Document Management exposes a deliberately small, stable surface for cross-module use. These are its main calls, with their comments shortened. `document-management.types.ts` has all of them, among them `saveBeside`, `canSaveBeside`, `uploadGlobal`, `fieldFile`, `documentsForRecords`, `renderRecordExportDocx`, `isHiddenFromAi`, `isPathHiddenFromAi` and `mayReadWithoutAi`:
 
 ```typescript
 export interface DocumentManagementServiceInterface {
@@ -53,7 +53,7 @@ export interface DocumentManagementServiceInterface {
   checkDocumentIntegrity(documentId: string, userId: string, opts?: { file?: boolean }): Promise<IntegrityResult>;
 
   /** Get a readable download stream for a document's underlying file. */
-  getDownloadStream(documentId: string, userId: string): Promise<Readable>;
+  getDownloadStream(documentId: string, userId: string, use?: ModuleReadUse): Promise<Readable>;
 
   /**
    * Download a file directly by (providerId, remotePath) — the entry point for
@@ -193,7 +193,7 @@ export interface DocumentManagementServiceInterface {
   isIngestAvailable(): boolean;
 
   /**
-   * Read-only provenance resolver for citations / chain-of-evidence.
+   * Read-only provenance resolver: where an answer came from.
    * Document-centric: resolve a documentId (or providerId+remotePath) to the
    * underlying document + latest parsed-artefact version per format. The ingest
    * engine's own sourceId never appears here. Returns null when the source
@@ -313,7 +313,7 @@ export interface ProvenanceResult {
 | `getParsedArtefactStream(artefactId, userId)` | `Promise<{ stream: Readable; fileName: string; mimeType: string \| null }>` | Stream a stored artefact's bytes (checked that it belongs to the caller), plus its `fileName` and `mimeType`. |
 | `requestIngest(userId, input)` | `Promise<{ enqueued: boolean; documentId: string }>` | Ensure a durable reference exists (with `contentHash`), then re-emit `documents.document.uploaded` so manual ingest shares the auto-ingest job path. `enqueued` reflects whether a consumer was subscribed. No Document Management screen calls it since v1.25.0: ingesting is offered on the Cognitive Pipeline's own screens. |
 | `isIngestAvailable()` | `boolean` | Whether an ingest consumer is subscribed to `documents.document.uploaded`. Never names a specific consumer. No Document Management screen uses it since v1.25.0. |
-| `resolveProvenance(userId, ref)` | `Promise<ProvenanceResult \| null>` | Read-only. Resolve a `documentId` (or `providerId`+`remotePath`) back to its document, source, and latest-per-format artefacts, for citations and chain-of-evidence — `null` when the source can't be resolved. Document-centric — the engine's own `sourceId` never appears here. |
+| `resolveProvenance(userId, ref)` | `Promise<ProvenanceResult \| null>` | Read-only. Resolve a `documentId` (or `providerId`+`remotePath`) back to its document, source, and latest-per-format artefacts, for citations (where a passage came from) — `null` when the source can't be resolved. Document-centric — the engine's own `sourceId` never appears here. |
 | `getUsage(userId)` | `Promise<DocumentManagementUsage>` | Read-only (v1.18.1+). The user's file storage on app-provided storage, as `ModuleUsageItem` lines plus a byte total — see [Storage usage](#storage-usage-v1181). |
 | `isAvailable()` | `boolean` | Always `true` once registered; lets soft consumers confirm the module is present. |
 
@@ -333,15 +333,17 @@ export interface DocumentReference {
   fileName: string;
   mimeType: string | null;
   fileSize: number | null;         // bytes; null when unknown or 2 GiB or larger (Int column)
-  contentHash: string | null;      // SHA-256, computed server-side at creation
+  contentHash: string | null;      // SHA-256, computed server-side; null when none was taken
   isFavourite: boolean;
-  status: 'active' | 'archived';
+  status: 'active' | 'archived' | 'deleted'; // 'deleted': in the trash
   tags: string[];
   notes: string | null;
   thumbnailPath: string | null;
   metadata: Record<string, unknown> | null;
   lastAccessedAt: Date | null;
   lastSyncedAt: Date | null;
+  deletedAt: Date | null;          // when it was moved to the trash
+  hiddenFromAi: boolean;           // kept out of AI by its owner (v1.32.0+)
   createdAt: Date;
   updatedAt: Date;
 }
@@ -459,7 +461,7 @@ It reads the module's own records only — no storage provider is contacted — 
 
 ## Reacting to Events (Action Hooks Fired)
 
-Document Management fires sixteen action hooks from its service as documents, Word templates and providers change. Any module can subscribe with `actionRegistry.addActionAsync` and react — index a newly uploaded file, clean up derived data when a document is deleted, or refresh a cache when a provider connects.
+Document Management fires thirty action hooks from its service as documents, share links, Word templates and providers change. Any module can subscribe with `actionRegistry.addActionAsync` and react — index a newly uploaded file, clean up derived data when a document is deleted, or refresh a cache when a provider connects.
 
 The exact event ids and context shapes (from `action.registration.ts` and the service) are:
 
@@ -478,15 +480,23 @@ The exact event ids and context shapes (from `action.registration.ts` and the se
 | `documents.document.revisionTimestamped` | `{ userId, documentId, seq, provider, role, status, tsaAt, attempts, error }` | An [independent timestamp](/document-management/history/#independent-timestamps-v1201) of version `seq` was kept (`status: 'done'`, `tsaAt` the authority's time) or failed after the last try (`status: 'failed'`) (v1.20.1+). `role` is `main` or `backup`. |
 | `documents.timestampSettings.updated` | `{ userId, settings }` | An admin saved the timestamp setting (v1.20.1+). `userId` is the admin; `settings` is `{ when }` (until v1.22.0 also `main`, `backup` and `customUrl`). |
 | `documents.aiSettings.updated` | `{ userId, changed, aiControlsEnabled?, withoutAiModules? }` | An admin changed the AI settings (v1.33.2+). `userId` is the admin; `changed` names the settings; `withoutAiModules` is the whole list now allowed. Never the notice's words |
+| `documents.document.aiHidden` | `{ userId, documentId, providerId, remotePath, contentHash }` | The owner kept a document out of AI (v1.32.0+): delete what you made from it. See [Keeping documents out of AI](#keeping-documents-out-of-ai-v1320). |
+| `documents.document.aiAllowed` | `{ userId, documentId }` | The owner allowed a document for AI again (v1.32.0+). Nothing is offered by itself. |
+| `documents.document.uploadedHiddenFromAi` | `{ userId, providerId, documentId, size, contentHash }` | A file was uploaded already kept out of AI (v1.32.0+), in place of `documents.document.uploaded`. For an audit module; AI modules should not take it in. |
 | `documents.document.created` | `{ userId, documentId, providerId, remotePath }` | A `doc_document` reference is created (favourite/link/keywords/notes, or a cross-module `createDocument`). |
 | `documents.document.updated` | `{ userId, documentId }` | A reference's keywords (`tags`), notes, favourite, or status changes. |
-| `documents.provider.connected` | `{ userId, providerId, providerType }` | A storage provider is created/connected. `providerType` is `s3 \| r2 \| webdav \| local`. |
+| `documents.provider.connected` | `{ userId, providerId, providerType }` | A storage provider is created/connected. `providerType` is `s3 \| r2 \| webdav \| smb \| local`. |
 | `documents.provider.disconnected` | `{ userId, providerId }` | A storage provider is removed. |
 | `documents.document.split` | `{ userId, documentId, parts: [{ documentId, part, of, fromPage, toPage }] }` | A PDF was split into parts (v1.24.0+). `documentId` is the original. A part fires no `documents.document.uploaded`, so an upload consumer doesn't take its pages in again. |
 | `documents.document.generated` | `{ userId, documentId, nodeId, templateId }` | A Word document was made from a node (v1.19.0+). `templateId` is `null` for the automatic summary. The document's own `documents.document.uploaded` and `documents.document.linked` fire first. |
 | `documents.template.created` | `{ userId, templateId }` | An admin added a Word template (v1.19.0+). `userId` is the admin. |
 | `documents.template.updated` | `{ userId, templateId }` | An admin changed a Word template or replaced its file. |
 | `documents.template.deleted` | `{ userId, templateId }` | An admin deleted a Word template. |
+| `documents.share.created` | `{ userId, shareId, providerId, access }` | A person made a [share link](/document-management/usage/#sharing-by-link) (v1.29.0+). `access` is `download \| view \| upload`. |
+| `documents.share.updated` | `{ userId, shareId }` | A share link was changed, or ended with its record kept because the person's records are on hold. |
+| `documents.share.deleted` | `{ userId, shareId }` | A share link was removed. |
+| `documents.share.downloaded` | `{ userId, shareId, files }` | Someone downloaded through a share link. `userId` is the link's owner; `files` is `1` for a file, how many entries were chosen for a zip, or `null` for a zip of the whole folder. |
+| `documents.share.uploaded` | `{ userId, shareId, providerId, path }` | Someone sent a file through a share link. `userId` is the link's owner. |
 
 ### Subscribing to a fired hook
 
@@ -602,7 +612,7 @@ A module calling in-process should leave the fourth argument out. Pass a princip
 
 ## Raw document location on the node
 
-When a document is linked to a node, Document Management records the document's **raw storage location** on that node — so anything looking at the node (cognitive-pipeline, an evidence trail, another module) can find the source file **without calling back into this module**. This is a backend, optional-Structure integration: it goes through `serviceRegistry.getOptional('structure')` (no `@/features/structure` import), is best-effort, and is inert when Structure is absent.
+When a document is linked to a node, Document Management records the document's **raw storage location** on that node — so anything looking at the node (cognitive-pipeline, a search index, another module) can find the source file **without calling back into this module**. This is a backend, optional-Structure integration: it goes through `serviceRegistry.getOptional('structure')` (no `@/features/structure` import), is best-effort, and is inert when Structure is absent.
 
 `linkDocument` writes one entry **per document**, keyed `doc_<documentId>`, into the isolated `document-management` metadata namespace:
 
@@ -637,14 +647,14 @@ Three ways to reach a node's source files, by increasing indirection: this **nod
 </Aside>
 
 <Aside type="caution" title="It records where a file IS, not where new uploads GO">
-This is the *individual document's* saved location, recorded per link. Choosing a **destination folder for new uploads** to a node — e.g. routing every upload under a node-type folder — is a separate, planned feature; see the [roadmap](/document-management/roadmap/#planned-improvements).
+This is the *individual document's* saved location, recorded per link. Choosing a **destination folder for new uploads** to a node — e.g. routing every upload under a node-type folder — is a separate setting: see [Node-type upload destinations](#node-type-upload-destinations).
 </Aside>
 
 ---
 
 ## Structure Registry Registrations
 
-When Structure is installed, Document Management contributes a full set of UI extensions to node pages: a Documents tab, an Overview widget, a card badge, two header actions, a sidebar section, and a per-node parsed-artefact save-location field. Each is generated as its own registration file under `registrations/`.
+When Structure is installed, Document Management contributes a full set of UI extensions to node pages: a Documents tab, an Overview widget, a card badge, three header actions, a sidebar section, and a per-node parsed-artefact save-location field. Each is generated as its own registration file under `registrations/`.
 
 <Aside type="caution" title="Commented out by default — you must enable them">
 The Structure registrations import from `@/features/structure`, which does not exist in a standalone install — so the side-effect imports are **commented out** in the generated `index.ts`. After installing Structure, uncomment them to activate the integration. The backend action subscriptions above need no such gating; they are inert without Structure but always compile.
@@ -675,7 +685,7 @@ This is the block you uncomment in `frontend/src/features/document-management/in
 
 2. **Uncomment the six side-effect imports** shown above in the module's `index.ts`.
 
-3. **Rebuild the frontend.** The Documents tab, node widget, card badge, the two header actions, the Pinned Documents sidebar section, and the per-node save-location field now appear on node detail pages, cards, and node-type configuration.
+3. **Rebuild the frontend.** The Documents tab, node widget, card badge, the three header actions, the Pinned Documents sidebar section, and the per-node save-location field now appear on node detail pages, cards, and node-type configuration.
 
 </Steps>
 
@@ -769,7 +779,7 @@ nodeCardExtensionRegistry.register({
 
 ### nodeActionRegistry — "Upload File" and "Link Document"
 
-Three header actions; the third, **Create Document** (v1.19.0+), is described after the table. Rather than owning React state, each handler dispatches a window `CustomEvent` that `NodeDocumentsTab` listens for and opens the relevant UI. **Upload File** opens the file picker; the files upload to the user's default provider and are linked to the node, within the admin's **Max files per upload** cap. **Link Document** opens the tab's "Link a document" sheet, a provider picker over a `FileBrowser`, which creates a reference and links it with `linkType: 'attachment'`. Set `'reference'` or `'primary'`, or link notes, through `useLinkDocument()` or the API. The older standalone `DocumentLinkDialog` component was never wired to these actions and was removed in v1.18.0.
+Three header actions; the third, **Create Document** (v1.19.0+), is described after the table. Rather than owning React state, each handler dispatches a window `CustomEvent` that `NodeDocumentsTab` listens for and opens the relevant UI. **Upload File** opens the browser's own file chooser; the files upload to the user's default provider and are linked to the node, within the admin's **Max files per upload** cap. **Link Document** opens the [file picker](/document-management/usage/#choosing-files-that-are-already-there), titled **Link documents**, and each file chosen there is linked with `linkType: 'attachment'`. Set `'reference'` or `'primary'`, or link notes, through `useLinkDocument()` or the API. The older standalone `DocumentLinkDialog` component was never wired to these actions and was removed in v1.18.0.
 
 | Property | "Upload File" | "Link Document" |
 |----------|---------------|-----------------|
@@ -863,7 +873,7 @@ Registers an admin-editable **text field** on node types so an admin can set the
 | `nodeTypes` | `'*'` |
 | `order` | `60` |
 | field `type` | `text` |
-| field `label` | `Parsed-Artefact Save Location` |
+| field `label` | `Folder for processed copies` |
 | `editableBy` | `admin` |
 
 ```typescript
@@ -879,9 +889,9 @@ structureRegistry.register({
       order: 60,
       field: {
         type: 'text',
-        label: 'Parsed-Artefact Save Location',
+        label: 'Folder for processed copies',
         description:
-          'Folder where parsed copies (e.g. Docling output) for documents on this node are stored. Leave blank to use the default derived area.',
+          'Where copies made by other modules (such as the text taken from a file) are kept for documents linked to this entry. Empty: the usual place.',
         placeholder: '.derived-artefacts',
         editableBy: 'admin',
       },
@@ -1033,7 +1043,7 @@ Structure asks every module to [say what a read is for](/modules/structure/integ
 |---|---|
 | Opens, downloads or previews a file in a Document field, for a person | `person` |
 | Checks the entry before an upload into a field, or before a link | `system` |
-| Names the folder for an upload (`{client->name}`) or for processed copies | `system` |
+| Names the folder for an upload (`{customer->name}`) or for processed copies | `system` |
 | Makes a Word document from an entry | `system` |
 | Names the entries a document is attached to, in an export | `system` |
 | Hands a Document field's file to another module (`fieldFile`) | `ai`, with `module` set to your `source` |
@@ -1076,7 +1086,7 @@ If your module wants to deep-link to a document, route to `/documents/preview/:d
 
 ## The upload contract
 
-There are two ways bytes enter a provider through this module, and one resolution rule they both obey. If you are a consumer (cognitive-pipeline, ai-chat, an evidence importer), this section is the whole contract.
+There are two ways bytes enter a provider through this module, and one resolution rule they both obey. If you are a consumer (cognitive-pipeline, ai-chat, a photo importer), this section is the whole contract.
 
 **Entry points**
 
@@ -1178,7 +1188,7 @@ The template takes these variables, each describing the node itself:
 | `{nodeId}` | the node's id |
 | `{nodeName}` | the node's name (falls back to title / label) |
 
-Since v1.28.0 it also takes **any of Structure's merge tokens**, so the admin names the folder after the entry's own values or the link they choose: a field (`{status}`), a linked entry's field (`{client->name}`), the entries of a type that link to it (`{by:matter.client->name}`) or a connection (`{connection:works-with->name}`). Document Management reads them in one `resolveTemplate(nodeId, template, userId)` call, as the person, so secret fields come out blank and only entries they can read count. At most ten merge tokens are read for one folder. Without Structure's `resolveTemplate`, or when the read fails, they come out blank and the upload still goes ahead.
+Since v1.28.0 it also takes **any of Structure's merge tokens**, so the admin names the folder after the entry's own values or the link they choose: a field (`{status}`), a linked entry's field (`{customer->name}`), the entries of a type that link to it (`{by:job.customer->name}`) or a connection (`{connection:works-with->name}`). Document Management reads them in one `resolveTemplate(nodeId, template, userId)` call, as the person, so secret fields come out blank and only entries they can read count. At most ten merge tokens are read for one folder. Without Structure's `resolveTemplate`, or when the read fails, they come out blank and the upload still goes ahead.
 
 Every value is reduced to one safe folder name (slashes collapsed to `-`, traversal neutralised), so a value never adds a folder level: only the template's own `/` do. A list value (`Ann, Bob`) stays one folder name.
 
@@ -1186,7 +1196,7 @@ The whole result is canonicalised and kept inside the user's own folder on the a
 
 **`{nodePath}`, `{parentPath}` and `{parentName}` no longer work** (v1.28.0). They read the entries Structure had filed above this one, which Structure is removing. `PUT /node-upload-locations` refuses a template that uses them, with what to write instead. `GET /node-upload-locations` gives each row `oldVariables` (the ones it still uses, as written), and the admin page flags those rows and any module default that uses them. Until a setting is edited, `{nodePath}` reads as the node's own name and the other two as nothing, which is what they gave for an entry that stands on its own.
 
-Set `nodeType` to `*` for a catch-all default. Examples: `{nodeType}` (a flat per-type folder — `client/…`), `Clients/{nodeName}` (a per-node subfolder under a fixed root), or `Clients/{client->name}/{nodeName}` (each matter in its client's folder).
+Set `nodeType` to `*` for a catch-all default. Examples: `{nodeType}` (a flat per-type folder — `job/…`), `Jobs/{nodeName}` (a per-node subfolder under a fixed root), or `Campaigns/{campaign->name}/{nodeName}` (each brief in its campaign's folder).
 
 A consumer routes an upload into the node's folder by passing `nodeId` to `uploadToDefault` (or `?nodeId=` on `POST /upload`); the Structure **Upload File** action already does. An explicit `opts.folder` still wins; otherwise the node-type template resolves the folder:
 
@@ -1235,8 +1245,8 @@ try {
   const { nodeUploadLocationRegistry } = await import(DM_FEATURE);
   nodeUploadLocationRegistry.register({
     moduleId: 'cognitive-pipeline',            // namespaces the entry
-    nodeTypes: ['contract', 'brief'],  // exact slug(s), or '*' for a catch-all
-    folderTemplate: 'Contracts/{nodeName}',
+    nodeTypes: ['campaign', 'brief'],  // exact slug(s), or '*' for a catch-all
+    folderTemplate: 'Campaigns/{nodeName}',
     order: 40,                         // higher wins among modules; default 50
   });
 } catch {
@@ -1294,11 +1304,11 @@ Beyond the backend service, Document Management exports a ready-made **`Document
 ```tsx
 import { DocumentUpload, type DocumentUploadResult } from '@/features/document-management';
 
-function AttachEvidence() {
+function AttachQuote() {
   return (
     <DocumentUpload
-      folder="evidence"
-      label="Attach evidence"
+      folder="Quotes"
+      label="Attach a quote"
       accept="application/pdf"
       onUploaded={(result: DocumentUploadResult) => {
         // result: { path, providerId, size, mimeType, documentId, staged }
@@ -1418,7 +1428,7 @@ The response is `201` with:
 
 ```json
 {
-  "path": "AI Chat/conv_81c2/brief.pdf",
+  "path": "AI Chat/conv_81c2/launch-brief.pdf",
   "size": 48213,
   "mimeType": "application/pdf",
   "providerId": "prov_abc",
@@ -1638,7 +1648,7 @@ Document Management makes Word (.docx) documents from Structure nodes: from an a
 ```typescript
 const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 if (dm?.generateDocument) {
-  const templates = await dm.listGenerationTemplatesFor('matter'); // [] when none
+  const templates = await dm.listGenerationTemplatesFor('job'); // [] when none
   const made = await dm.generateDocument(userId, {
     nodeId,                        // the Structure node
     templateId: templates[0]?.id,  // omit for the automatic summary
@@ -1668,7 +1678,7 @@ When your module makes something from a file the person chose (a summary, a lett
 const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 if (typeof dm?.saveBeside === 'function') {
   const place = await dm.canSaveBeside(documentId, userId);
-  // { storage: 'Work files (Studio PC)', folder: 'Case 12', canSave: true, message: null, … }
+  // { storage: 'Work files (Studio PC)', folder: 'Autumn launch', canSave: true, message: null, … }
 
   const saved = await dm.saveBeside(documentId, userId, {
     fileName: 'Summary.docx',
@@ -1722,7 +1732,7 @@ What comes back (`DocumentParts`):
 How it works:
 
 - **Pages are copied as they are.** No text is read or changed; each part is a PDF of consecutive pages. The original is never touched and stays the record. A part records which original it came from and the original file's SHA-256 when it was split, in `doc_document_parts`.
-- **On the app's storage, each part is a document of its own**, stored through `uploadToDefault(..., { reference: true })` in `Document parts/<original name>/`, named like *Affidavit - part 3 of 5 (pages 87-128).pdf*. It has its own `documentId`, first version (`upload`, by `source` when given) and fingerprint, and it can be attached, linked or read like any document.
+- **On the app's storage, each part is a document of its own**, stored through `uploadToDefault(..., { reference: true })` in `Document parts/<original name>/`, named like *Handbook - part 3 of 5 (pages 87-128).pdf*. It has its own `documentId`, first version (`upload`, by `source` when given) and fingerprint, and it can be attached, linked or read like any document.
 - **On the person's own computer or storage, nothing is stored** (v1.34.2+), there or anywhere else: the person was told the file stays where it is. A part is an id and a range of pages. The pages are cut from the original when the part is read, and held in the server's memory for ten minutes at most.
   - **Read it the same way**: `getDocument(part.documentId, userId)`, then `getDownloadStream(part.documentId, userId, { source, purpose })`. Its `fileSize` is known; its `contentHash` is `null`.
   - **It can be read only while the original can.** A computer that is off, or a file that has been deleted, fails the read. A file that has changed since is a `409`: split it again, and you get parts of the file as it is now. (Before v1.35.1, a linked computer's file got its old parts back.)
@@ -1742,7 +1752,7 @@ Every write to a document saves a version in the same transaction, following the
 
 For another module:
 
-- **Read a document's history and check it** (for example a Tasks chronology that shows the same written times and integrity status):
+- **Read a document's history and check it** (for example a Tasks timeline that shows the same written times and integrity status):
 
   ```typescript
   const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
@@ -1784,12 +1794,12 @@ A provider folder is listed over HTTP with `GET /browse/:providerId` (the root) 
 
 ```json
 {
-  "path": "matters/2026",
+  "path": "Jobs/2026",
   "items": [
-    { "name": "Correspondence", "path": "matters/2026/Correspondence", "isFolder": true },
+    { "name": "Site photos", "path": "Jobs/2026/Site photos", "isFolder": true },
     {
-      "name": "brief.pdf",
-      "path": "matters/2026/brief.pdf",
+      "name": "quote.pdf",
+      "path": "Jobs/2026/quote.pdf",
       "isFolder": false,
       "mimeType": "application/pdf",
       "size": 482113,
@@ -1827,10 +1837,10 @@ Each request gathers the folder from the provider up to `MAX_FOLDER_LISTING` (5,
 ```tsx
 import { useFolderPages } from '@/features/document-management';
 
-function MatterFiles({ providerId }: { providerId: string }) {
+function CampaignFiles({ providerId }: { providerId: string }) {
   const { data, hasNextPage, fetchNextPage, isFetchingNextPage } = useFolderPages(
     providerId,
-    'matters/2026',
+    'Campaigns/2026',
     { pageSize: 50, sortBy: 'date', sortOrder: 'desc' }
   );
   if (!data) return null;
@@ -1933,7 +1943,7 @@ The generated frontend imports `getApiErrorMessage` from `@/lib/api`, which the 
 
 ## Worked Example: Requesting a Reference and Download Stream
 
-A common pattern for processing modules such as `cognitive-pipeline` or `ai-chat` is: create a **stable document reference** (which gives you a durable `documentId` to record as a source), then later fetch the **download stream** to read the bytes. Creating the reference also computes a SHA-256 `contentHash` for integrity, which is exactly what an evidence or provenance trail wants.
+A common pattern for processing modules such as `cognitive-pipeline` or `ai-chat` is: create a **stable document reference** (which gives you a durable `documentId` to record as a source), then later fetch the **download stream** to read the bytes. With `computeHash: true`, creating the reference also computes a SHA-256 `contentHash` for integrity, so you can say later which file something came from and whether that file has changed.
 
 <Tabs>
   <TabItem label="cognitive-pipeline">
@@ -1957,7 +1967,7 @@ export const cognitivePipelineService = {
     // 1. Create a stable reference. We get a durable documentId + contentHash
     //    to record for provenance, so a citation can resolve back to this
     //    document via docs.resolveProvenance({ documentId }). createDocument is
-    //    part of the full service; request computeHash for an evidence trail.
+    //    part of the full service; computeHash records the file's fingerprint.
     const ref = await (docs as any).createDocument(userId, {
       providerId,
       remotePath,
@@ -2027,7 +2037,7 @@ Document Management does **not** parse content. `putParsedArtefact` only **store
 
 ### Storing and reusing an artefact
 
-The producer calls `putParsedArtefact` **in-process** via `serviceRegistry.get('document-management')` — there is deliberately no HTTP `PUT` for artefacts. Bytes default to a **derived writable area** (`DOC_ARTEFACT_PREFIX`, default `.derived-artefacts`) so the original source — which may sit on a read-only/evidence provider — is never written to; pass `input.target` to steer them elsewhere (e.g. a Structure-configured save location). Artefacts are deduped by the source `contentHash`, so identical source bytes reuse the existing row.
+The producer calls `putParsedArtefact` **in-process** via `serviceRegistry.get('document-management')` — there is deliberately no HTTP `PUT` for artefacts. Bytes default to a **derived writable area** (`DOC_ARTEFACT_PREFIX`, default `.derived-artefacts`) so the original source — which may sit on a read-only provider — is never written to; pass `input.target` to steer them elsewhere (e.g. a Structure-configured save location). Artefacts are deduped by the source `contentHash`, so identical source bytes reuse the existing row.
 
 ```typescript
 // backend/src/features/cognitive-pipeline/cognitive-pipeline.service.ts
@@ -2068,14 +2078,14 @@ export const cognitivePipelineService = {
 
 ### Resolving provenance for citations
 
-When assembled chat context or the Evidence Manager needs to cite a chunk, `resolveProvenance` resolves a **documentId** (the one a consumer such as cognitive-pipeline recorded for the chunk's source) back to the underlying document, its source reference, and the latest artefact per format — all read-only.
+When assembled chat context or another module needs to say where a passage came from, `resolveProvenance` resolves a **documentId** (the one a consumer such as cognitive-pipeline recorded for the passage's source) back to the underlying document, its source reference, and the latest artefact per format — all read-only.
 
 ```typescript
 const provenance = await docs.resolveProvenance(userId, {
   documentId,                          // a doc_document id (providerId+remotePath is also accepted)
 });
 // → { sourceType: 'document-management', document, source: { providerId, remotePath, fileName, contentHash }, artefacts }
-// Use `source.contentHash` + the recent-access trail for a defensible chain of evidence.
+// `source.contentHash`, when one was recorded, shows whether the file has changed since.
 ```
 
 ### HTTP routes
@@ -2112,7 +2122,7 @@ An earlier draft of this contract had Document Management accept a `sourceType`/
 
 ## End-to-End Example: A Hypothetical Module
 
-Here is how a hypothetical `contract-review` module would integrate with Document Management across the backend — declaring the dependency, consuming the service, reacting to fired hooks, and storing self-contained node references.
+Here is how a hypothetical `artwork-review` module would integrate with Document Management across the backend — declaring the dependency, consuming the service, reacting to fired hooks, and storing self-contained node references.
 
 <Tabs>
   <TabItem label="module.ts">
@@ -2120,10 +2130,10 @@ Here is how a hypothetical `contract-review` module would integrate with Documen
 ```typescript
 // src/module.ts
 export const moduleDefinition: ModuleDefinition = {
-  id: 'contract-review',
-  name: 'Contract Review',
+  id: 'artwork-review',
+  name: 'Artwork Review',
   version: '1.0.0',
-  // Hard dependency — we cannot review contracts without their files
+  // Hard dependency — we cannot review artwork without its files
   requiredModules: ['document-management'],
   // ...
 };
@@ -2133,11 +2143,11 @@ export const moduleDefinition: ModuleDefinition = {
   <TabItem label="service.ts">
 
 ```typescript
-// backend/src/features/contract-review/contract-review.service.ts
+// backend/src/features/artwork-review/artwork-review.service.ts
 import { serviceRegistry } from '../../config/service.registry.js';
 import { prisma } from '../../config/prisma.js';
 
-export const contractReviewService = {
+export const artworkReviewService = {
   // Pull every document on a node and queue a review for each
   async queueReviewsForNode(nodeId: string, userId: string) {
     const docs = serviceRegistry.get('document-management');
@@ -2145,7 +2155,7 @@ export const contractReviewService = {
 
     for (const ref of refs) {
       const fileInfo = await docs.getFileInfo(ref.id, userId);
-      await prisma.cr_review.create({
+      await prisma.ar_review.create({
         data: {
           userId,
           nodeId,                       // plain string FK — no @relation
@@ -2171,19 +2181,19 @@ export const contractReviewService = {
   <TabItem label="action.registration.ts">
 
 ```typescript
-// backend/src/features/contract-review/action.registration.ts
+// backend/src/features/artwork-review/action.registration.ts
 import { actionRegistry } from '../../config/action.registry.js';
-import { contractReviewService } from './contract-review.service.js';
+import { artworkReviewService } from './artwork-review.service.js';
 
-// When a new file is uploaded, queue a contract review automatically
+// When a new file is uploaded, queue an artwork review automatically
 actionRegistry.addActionAsync(
   'documents.document.uploaded',
-  'contract-review-on-upload',
+  'artwork-review-on-upload',
   async (context) => {
     const { userId, providerId, remotePath, fileName } =
       context as { userId: string; providerId: string; remotePath: string; fileName: string };
     if (fileName.toLowerCase().endsWith('.pdf')) {
-      await contractReviewService.queueFromUpload(userId, providerId, remotePath, fileName);
+      await artworkReviewService.queueFromUpload(userId, providerId, remotePath, fileName);
     }
   },
   30,
@@ -2192,10 +2202,10 @@ actionRegistry.addActionAsync(
 // When a document reference is deleted, discard its pending reviews
 actionRegistry.addActionAsync(
   'documents.document.deleted',
-  'contract-review-on-delete',
+  'artwork-review-on-delete',
   async (context) => {
     const { userId, documentId } = context as { userId: string; documentId: string };
-    await contractReviewService.cancelReviews(userId, documentId);
+    await artworkReviewService.cancelReviews(userId, documentId);
   },
   30,
 );
@@ -2205,7 +2215,7 @@ actionRegistry.addActionAsync(
   <TabItem label="schema.prisma">
 
 ```prisma
-model cr_review {
+model ar_review {
   id         String   @id @default(cuid())
   userId     String
   nodeId     String              // references structure_node.id
@@ -2226,7 +2236,7 @@ model cr_review {
 </Tabs>
 
 <Aside type="caution" title="Self-contained schemas only">
-Note the schema uses plain string fields (`nodeId`, `documentId`) with `@@index` — never `@relation` across module boundaries. This keeps `contract-review` independently installable and uninstallable, exactly as Document Management's own `doc_node_link` references nodes by plain string.
+Note the schema uses plain string fields (`nodeId`, `documentId`) with `@@index` — never `@relation` across module boundaries. This keeps `artwork-review` independently installable and uninstallable, exactly as Document Management's own `doc_node_link` references nodes by plain string.
 </Aside>
 
 ---
@@ -2278,7 +2288,7 @@ Use this when building a module that integrates with Document Management:
 - [ ] **Service access via the registry** — `serviceRegistry.get('document-management')` (or `getOptional`), never a direct feature-folder import.
 - [ ] **Public interface only where possible** — prefer the `DocumentManagementServiceInterface` methods; treat anything beyond them (e.g. `createDocument`) as tighter coupling.
 - [ ] **Event subscriptions** — `addActionAsync` on the `documents.*` hooks you care about, with priority 30+ (the module's own subscriptions run at 20).
-- [ ] **Provenance** — pass `computeHash: true` when creating references for evidence/audit use, and persist the returned `contentHash`.
+- [ ] **Provenance** — pass `computeHash: true` when creating references if you may need to show later that a file hasn't changed, and persist the returned `contentHash`.
 - [ ] **Graceful degradation** — never assume Document Management (or Structure) is present; check `isAvailable()` and handle absence.
 - [ ] **Download errors handled** — `getDownloadStream` / `getDownloadStreamByPath` inside `try`/`catch`, with a stream `'error'` listener attached straight away.
 - [ ] **Browse paged** — follow `hasMore` with `offset` (or use `useFolderPages`), and handle `truncated`.
