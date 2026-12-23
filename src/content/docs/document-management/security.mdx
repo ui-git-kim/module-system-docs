@@ -166,9 +166,9 @@ An earlier version of this section said Cloudflare Zero Trust Access was the gat
 
 How the built model works:
 
-- The companion mints a random **256-bit bearer token** and stores it in every provider row's `config.token` (rotating it on demand, on unlink and on re-registration); the module encrypts it at rest with AES-256-GCM (above) and never returns it. The adapter sends it on every request; the companion checks it with a timing-safe comparison **before** reading a body or touching the disk, and refuses with `401` otherwise.
-- **Cloudflare Tunnel** carries traffic encrypted from the edge to the user's machine, outbound-only, with no port forwarding and no inbound firewall holes. The WebDAV server binds loopback only; the tunnel is the sole way in.
-- **Read-only** is enforced twice — by the adapter's `assertWritable()` (below) and by the companion for every writing verb, including `MOVE` and `COPY`, which the module never issues itself.
+- The companion mints a random **256-bit bearer token** and stores it in every provider row's `config.token` (it makes a new one on demand, when the computer is unlinked, when the web app ends its access, and when it is linked to another web app); the module encrypts it at rest with AES-256-GCM (above) and never returns it. The adapter sends it on every request; the companion checks it with a timing-safe comparison **before** reading a body or touching the disk, and refuses with `401` otherwise.
+- **Cloudflare Tunnel** carries traffic encrypted from the edge to the user's machine, outbound-only, with no port forwarding and no inbound firewall holes. The encryption ends at Cloudflare and starts again there, so Cloudflare could read what passes: file names, and each file while it is opened. The WebDAV server binds loopback only; the tunnel is the sole way in.
+- **Read-only** is enforced twice — by the adapter's `assertWritable()` (below) and by the companion, which refuses every upload to a read-only folder. In every folder it also refuses `DELETE`, `MOVE` and `COPY`, and an upload over a file that is there.
 - **Path confinement** for a Local Connect folder is the companion's responsibility: the module does not sanitise paths for a user's own storage providers, so the companion mirrors `safeResolve` (below) and adds the checks a public origin needs, before any filesystem call.
 - Each shared folder is its own provider row at `https://<hostname>/s/<share-id>/`, so the module's folder routing (`?folder=`, node-type templates, `uploadPath`) always lands inside that folder.
 
@@ -756,7 +756,7 @@ Many kinds of app have files that must stay as they are. A plumbing business may
     SHA-256 `contentHash` shows whether the file has changed. Read-only providers prevent alteration through the module. `doc_recent_access` records what a person opened or downloaded, and when (their newest 100).
   </Card>
   <Card title="Data sovereignty" icon="seti:lock">
-    Files stay on the machine or provider that holds them. The app's database holds references and their details, which this module doesn't encrypt (only storage credentials are), never file content.
+    Files stay on the machine or provider that holds them. This module's tables hold references and their details, which it doesn't encrypt (only storage credentials are), not the files. Text that other modules read from a file can be in the same database.
   </Card>
 </CardGrid>
 
@@ -770,7 +770,7 @@ Three controls work together:
 
 ### Data sovereignty
 
-Because the module is a **connector, not storage**, a file stays on the storage it is on. What is made from it can be on the app's storage: the small previews of photos, and the [processed copies](#where-processed-copies-are-kept-v1370) another module makes. For a user's local machine served over WebDAV through Cloudflare Tunnel, the files physically remain on that machine. The cloud database holds only:
+Because the module is a **connector, not storage**, a file stays on the storage it is on. What is made from it can be on the app's storage: the small previews of photos, and the [processed copies](#where-processed-copies-are-kept-v1370) another module makes. For a user's local machine served over WebDAV through Cloudflare Tunnel, the files physically remain on that machine. They do pass through Cloudflare and the app's server while they are opened. This module's tables hold only:
 
 - **References** — provider ID, remote path, file name, MIME type, size
 - **Integrity data** — the SHA-256 `contentHash`
@@ -812,8 +812,8 @@ model doc_document {
 }
 ```
 
-<Aside type="caution" title="References and encrypted credentials, not content, in the cloud">
-The cloud database stores references and encrypted credentials — not files. Even a full database compromise exposes no file content and no usable credentials (without the app's encryption key). The files, and the data sovereignty over them, remain with the storage provider.
+<Aside type="caution" title="The files aren't in the database. Text read from them can be">
+This module's tables store references and encrypted credentials, not people's files. Someone who got hold of the whole database would find no usable credentials in it (without the app's encryption key), but could read every file name, folder, note and keyword. If the app has modules that read files, for search or AI, **the text they took from the files is in the same database**, and could be read too. The files themselves stay with the storage provider. Word templates an admin added are kept in the database.
 </Aside>
 
 ### Where processed copies are kept (v1.37.0)
@@ -829,9 +829,9 @@ A processed copy is what another module made from a file and handed to Document 
 
 ### Local Connect (ephemeral providers)
 
-The strongest form of data sovereignty is a source whose raw files **never leave the user's machine at all**. Mark such a provider **ephemeral** (`doc_storage_provider.isEphemeral`) — typically a [Local Connect companion-app](/document-management/roadmap/#local-connect-companion-app) WebDAV source reachable only while the user's machine is connected. The module then guarantees, for that source:
+The strongest form of data sovereignty is a source whose files **are kept on the user's machine and nowhere else**. The app reads them live, and what it reads can still be kept as text. Mark such a provider **ephemeral** (`doc_storage_provider.isEphemeral`) — typically a [Local Connect companion-app](/document-management/roadmap/#local-connect-companion-app) WebDAV source reachable only while the user's machine is connected. The module then guarantees, for that source:
 
-- **Raw bytes are never persisted server-side.** The module stores references and *derived* artefacts only — never raw content — for any source. A photo's preview from such a source is held in memory only, never written to disk (`utils/thumbnails.ts`).
+- **The file itself is never kept on the server.** The module stores references and what was *derived* from the file, not the file. It passes through Cloudflare and the app's server when somebody opens it or a module reads it. A photo's preview from such a source is held in memory only, never written to disk (`utils/thumbnails.ts`).
 - **Derived data persists independently — and never on the machine.** A parsed artefact for an ephemeral source is written to a **persistent** writable store (the app's storage first since v1.37.0, else the user's own default), never back onto the ephemeral provider (`resolveArtefactTarget`). So the searchable cognitive-pipeline KB (extracted text + embeddings) survives the machine going offline, while the original file stays on the machine. If no persistent store is configured, `putParsedArtefact` **fails loudly** rather than persisting derived data on the ephemeral source.
 - **The integrity anchor is captured while reachable.** `createDocument` computes the `contentHash` by default for an ephemeral source (see [Showing that a file hasn't changed](#showing-that-a-file-hasnt-changed) above), so a citation remains verifiable even after the raw original is offline.
 - **Offline is not an error.** A failed storage connection test on an ephemeral provider sets status `unavailable` (not `error`); already-ingested and derived data stays usable.
@@ -839,7 +839,7 @@ The strongest form of data sovereignty is a source whose raw files **never leave
 - **Offline uploads are staged durably, then organised into the folder — never onto a store that can vanish.** If you upload through the app while your Local Connect default is offline, the bytes are staged on the app storage (under `u/<userId>/<DOC_STAGING_PREFIX>/`, inside your own folder) and a `doc_pending_reconcile` row records the intent. On reconnect the bytes are written into your local folder and the reference **route is re-pointed** — the file is never duplicated, and a durable app upload never lands on the ephemeral store itself.
 
 <Aside type="note" title="The trade-off, made explicit">
-The raw original stays on the user's machine; only the **derived** knowledge base (extracted text + embeddings) lives in the app. That is a deliberate choice: the searchable index leaves the machine, the original does not. So a folder whose files must stay where they are, for privacy, for their size or because a contract says so, can be both *ingestible* and *never uploaded*.
+The original stays on the user's machine; the **derived** knowledge base (extracted text + embeddings) lives in the app. That is a deliberate choice, and people should know it before they use a file for search or AI: **the text of that file is then in the app**, and stays there while the computer is off. [What the web app keeps](/document-management/local-connect/security/#what-the-web-app-keeps) lists all of it. So a folder whose files must stay where they are, for privacy, for their size or because a contract says so, can be both *ingestible* and *never stored in the app as files*.
 </Aside>
 
 <Aside type="caution" title="A user's own references and their folder">
