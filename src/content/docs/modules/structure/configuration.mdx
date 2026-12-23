@@ -39,17 +39,9 @@ To opt in later, run `npx structure reconfigure --set enableEmbeddings=true`. Th
 ## Post-Installation
 
 <Steps>
-1. **Generate Prisma client**
-   ```bash
-   npx prisma generate
-   ```
+1. **Restart the backend.** `init` has already added the tables to your database and made the Prisma client. Don't run `prisma migrate dev`: on an app with modules it can offer to empty the whole database ([why](/starter-template/database/)).
 
-2. **Run migrations**
-   ```bash
-   npx prisma migrate dev
-   ```
-
-3. **Add routes** to `frontend/src/routes.tsx`
+2. **Add routes** to `frontend/src/routes.tsx`
    ```typescript
    import { structureRoutes } from '@/features/structure';
 
@@ -58,6 +50,14 @@ To opt in later, run `npx structure reconfigure --set enableEmbeddings=true`. Th
    ...structureRoutes,
    ```
 </Steps>
+
+**On a live database,** after each `npx prisma migrate deploy`, also run:
+
+```bash
+npx structure migrate-db
+```
+
+with that database's address in `backend/.env`. The app's own migrations make Structure's tables; this adds the parts they can't hold (search indexes and triggers).
 
 There is **no backend init step.** Structure sets `hasInit: false` — the API routes and the backend service self-register through side-effect imports (`route.registration.ts` / `service.registration.ts`) that run the moment the feature's backend `index.ts` is imported. You do not call `initStructure()` anywhere.
 
@@ -159,13 +159,13 @@ The atomic sequence behind `structure_node.reference`. One row per (user, node t
 |--------|------|-------------|
 | `id` | String | CUID primary key |
 | `userId` | String | User |
-| `nodeType` | String | References node type slug |
+| `nodeType` | String | The node type's slug (`connection:` and the slug for a connection type), or `numbers:` and what the numbers start with (`numbers:MAT-2026-`) for the highest given that starts so, by any type (v1.129.174) |
 | `period` | String | `'YYYY'` for a type that resets yearly, `''` for every other (default `''`) — so a yearly reset starts a new row rather than destructively resetting one |
 | `lastValue` | Int | Highest number **issued** for this key (default 0) |
 | `createdAt` | DateTime | Creation timestamp |
 | `updatedAt` | DateTime | Last update timestamp |
 
-`@@unique([userId, nodeType, period])` is the arbiter for the atomic increment: assignment is a single `INSERT … ON CONFLICT … DO UPDATE … RETURNING "lastValue"`, run inside the same transaction as the node create, so two concurrent creates cannot receive the same number and a failed create burns none. There are no other indexes — `[userId]` and `[userId, nodeType]` are leftmost prefixes of that unique. The table is mapped to `structure_reference_counters` in the database.
+`@@unique([userId, nodeType, period])` is the arbiter for the atomic increment: assignment is one statement that raises both rows (the type's and the one for how its numbers start), run inside the same transaction as the node create, so two concurrent creates cannot receive the same number and a failed create burns none. There are no other indexes — `[userId]` and `[userId, nodeType]` are leftmost prefixes of that unique. The table is mapped to `structure_reference_counters` in the database.
 
 <Aside type="note" title="Why the counter is not a column on the node type">
 A counter is **runtime state**, not configuration. `structure_node_type.referenceConfig` rides node-type JSON export/import, so a high-water mark stored beside it would travel between environments and hand an imported config the source environment's issued numbers. Keeping the two apart lets the format move freely while the counter stays with the rows it numbered.
@@ -438,6 +438,8 @@ The merge journal (table `structure_merges`): one row per merge of one entry int
 An app's own format templates (table `structure_format_templates`): a named set of **Format and checks** settings for one field type ("Mobile", "Invoice number"), made on App Structure's **Formats** tab and picked on a field. `id`, `userId` (`null` = app-level, the only kind for now), `name`, `description`, `fieldType`, `settings`, `createdBy`, `createdAt`, `updatedAt`. Structure's starter set lives in code, not here. A field using one holds its id and a copy of its settings, so a saved change is copied into those fields, and a template in use can't be deleted. The name is unique by a partial unique index (`1.89.0__format-template-names.sql`).
 
 ### Timestamp provider (v1.89.39)
+
+The four `RECORD_TSA_*` settings are the starter's, set on its Security page. Since v1.129.174 the installer no longer asks for them: one passed with Enter was written empty, and the starter doesn't start with an empty `RECORD_TSA_PROVIDER`. An install or update now comments out an empty one it finds.
 
 | Variable | Required | Notes |
 |---|---|---|
@@ -812,14 +814,16 @@ interface ReferenceConfig {
 - **Empty segments are omitted** — never a doubled separator. No prefix means no leading separator, and an explicit `separator: ''` joins the segments directly (`MAT20260147`).
 - **The year is the UTC year**, at runtime and in the migration alike, so a server in another time zone can never roll the period backwards and start reissuing numbers.
 - **Changing the format later never reissues.** Issued numbers are immutable, so editing the prefix, padding or separator only affects numbers handed out from then on.
-- **Give each enabled type a distinct format.** Uniqueness is per user across **all** types, not per type, so two enabled types configured with the same prefix, separator and padding compete for the same strings. Each has its own counter, so both will try to issue `MAT-0001` — the second one fails with *"Could not assign a unique reference number for node type … — check its reference format"* rather than silently issuing a duplicate.
+- **Types whose numbers look the same share one count (v1.129.174).** A reference is unique per person across **all** types, so two types that both write `MAT-2026-…` take turns: each skips the numbers the other gave. The type's settings name the other type. Give each its own prefix to keep them apart.
+- **A number is never given twice.** Not after its entry is deleted permanently, not by another type, and not after the format is changed and changed back or numbers are turned off and on. The highest number ever given is kept for each way a number can start (`MAT-2026-`), and the next one is above it. A number already in use further on, from an import, is skipped.
+- **Switching "Start again at 1 each year" part-way through a year** carries on from this year's highest number. The next year starts at 1.
 - **The format is own-config only.** Like governance, `referenceConfig` is not inherited through `superClasses` — a subtype does not pick up its parent's format and must set its own.
 
-**Backfill on enable.** Flipping a type's `referenceConfig.enabled` from off to on — through `PATCH /types/:slug` or a config import — numbers that type's **existing** entries in `createdAt, id` order and seeds the counter above the highest value assigned, in the same transaction as the config write (so an import's dry-run abort rolls it back too). This is the primary backfill path: `referenceConfig` is a new column, so on an upgrading host nothing is enabled at the moment the v1.35.0 migration runs and its SQL backfill only covers types that were somehow already enabled. Only `reference IS NULL` rows are candidates, whatever their status, so enabling, disabling and re-enabling never renumbers an entry that already has one — a re-enable simply numbers whatever arrived while references were off, continuing above the stored counter.
+**Backfill on enable.** Flipping a type's `referenceConfig.enabled` from off to on — through `PATCH /types/:slug` or a config import — numbers that type's **existing** entries, the oldest first (`createdAt, id`), above any number already given that starts the same, and raises the count to the highest assigned, in the same transaction as the config write (so an import's dry-run abort rolls it back too). This is the primary backfill path: `referenceConfig` is a new column, so on an upgrading host nothing is enabled at the moment the v1.35.0 migration runs and its SQL backfill only covers types that were somehow already enabled. Only `reference IS NULL` rows are candidates, whatever their status, so enabling, disabling and re-enabling never renumbers an entry that already has one — a re-enable simply numbers whatever arrived while references were off, continuing above the stored counter.
 
 **Immutability.** No create, update, public-API, bulk or metadata path can set or change a reference. The sole exception is the import door, `POST /nodes/bulk` — see [Nodes](#nodes) under API Endpoints below.
 
-The number itself comes from [`structure_reference_counter`](#structure_reference_counter), keyed on (user, node type, period).
+The number itself comes from [`structure_reference_counter`](#structure_reference_counter), keyed on (user, node type, period), with one more row for each way a person's numbers can start.
 
 ### AI Fields
 
@@ -1980,7 +1984,7 @@ Complete list of subcommands exposed by `npx structure <command>`.
 | `reconfigure` | `--dry-run`, `--force`, `--set <assignments...>`, `--skip-schema` | Change install-time answers (toggle gated features) and re-sync files/schema, e.g. `--set enableEmbeddings=true` |
 | `migrate` | `--dry-run` | Add version headers to existing files (for installations that pre-date version tracking) |
 | `migrate-db` | `--dry-run`, `--repair` | Run the module's database migrations (SQL + TS backfills). `--dry-run` lists pending migrations without applying; `--repair` reconciles schema drift instead — an additive-only heal (it never drops) of any module table, column or index the database is missing |
-| `uninstall` | `--force`, `--keep-data`, `--export <path>` | Remove the module. `--keep-data` preserves tables, `--export <path>` writes data to JSON before removal |
+| `uninstall` | `--force`, `--keep-data`, `--export <path>` | Remove the module. `--keep-data` preserves tables, `--export <path>` writes everything to a JSON file first, and stops if it can't (see [Uninstalling](#uninstalling)) |
 | `disable` | `--force` | Temporarily disable without removing files |
 | `enable` | `--force` | Re-enable a disabled module |
 | `info` | — | Print module name, version, features, and available commands |
@@ -2003,7 +2007,7 @@ Structure ships thirteen raw-SQL migrations, applied once per database (checksum
 | `1.43.0__live-unique-keys.sql` | **Retired in v1.129.124** (it keyed a name on `parentId`). Its slug half is `1.129.124__no-parent-columns.sql` |
 | `1.129.124__no-parent-columns.sql` | For a database made without the parent columns: blank slugs become `NULL`, live duplicate slugs get a free suffix, and the partial unique index `structure_nodes_userId_slug_live_key` is built where it is missing (a no-op where `1.43.0` built it). It also drops what is left of the name keys, and takes the marker of an old link off a connection the old **Connect new entries** setting made that was never moved to **Created in**. Idempotent |
 | `1.89.0__format-template-names.sql` | The partial unique index that keeps the app's own format template names unique (a plain key on `[userId, name]` never holds, because each `NULL` `userId` is distinct). The service turns a clash into a `409` |
-| `1.89.34__record-history-cascade.sql` | A row trigger on `structure_nodes` that deletes an entry's versions (`structure_node_revisions`) when the entry is permanently deleted, by whatever path: a purge, a type delete, account erasure or a database cascade |
+| `1.89.34__record-history-cascade.sql` | A row trigger on `structure_nodes` that deletes an entry's versions (`structure_node_revisions`) when the entry is permanently deleted, by whatever path: a purge, a type delete, account erasure or a database cascade. Since v1.129.174 the app makes this trigger itself where it is missing (a live database set up without `migrate-db`), removes the versions in the delete until then, and clears what earlier deletes left, except for anyone whose records are on hold |
 | `1.89.48__ref-ids.sql` | Keeps `structure_nodes."refIds"` (every id the data could name as a reference): a trigger on `data`, a backfill and a GIN index. Never adds the column itself (Prisma does) |
 | `1.90.0__list-type-ids.sql` | Rewrites stored field definitions from the old field type ids to the new ones (`numbered-list` → `list`, `list-item` → `assembled-list-item`) in node types, field templates and connection types, sub-fields included. Values are unchanged. A no-op on fresh installs |
 
@@ -2020,15 +2024,17 @@ npx structure update --dry-run  # Preview changes without applying
 npx structure update --force    # Force update through conflicts
 ```
 
-The update command pulls the latest template versions. If the schema has changed, it updates your Prisma schema block. Run `npx prisma generate` and `npx prisma migrate dev` after updating.
+The update command pulls the latest template versions. When the schema has changed, it also updates your Prisma schema block, the database in `backend/.env` and the Prisma client. Restart the backend afterwards. If it shows a database warning, run `npx structure migrate-db --repair` first. For a live database, see [Post-Installation](#post-installation). Don't run `prisma migrate dev`.
 
 ### Uninstalling
 
 ```bash
 npx structure uninstall
 npx structure uninstall --keep-data             # Keep database tables
-npx structure uninstall --export ./backup.json  # Dump data first
+npx structure uninstall --export ./backup.json  # Write the data to a file first
 ```
+
+**`--export`** (working since v1.129.174; before that it wrote nothing) writes every row Structure keeps to one JSON file: a list for each table, everyone's entries included, so keep it somewhere private. A path ending in `.json` is the file; any other path is a folder, and the file is named by the date. Secret values are written as stored, encrypted. Search data and the part of an API key that checks it are left out. It never writes over a file, and it reads the file back before going on. If anything goes wrong, it says so and **nothing is uninstalled**.
 
 This removes generated files and the schema block. You will need to manually clean up any references in your `routes.tsx` and `server.ts`.
 
