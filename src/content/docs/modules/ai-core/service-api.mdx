@@ -1,7 +1,7 @@
 ---
 title: Service API
 description: The full aiCoreService surface a consumer programs against, method by method
-lastUpdated: 2026-12-16
+lastUpdated: 2026-12-23
 sidebar:
   order: 6
 ---
@@ -46,6 +46,7 @@ This page describes AI Core as checked against module v1.81.23 (November 2026). 
 | [`getOperationInfo`](#getoperationinfo) | Public metadata about a job | `Promise<OperationInfo>` |
 | [`listOperations`](#listoperations) | The jobs a module can pick from (v1.81.5) | `Promise<OperationSummary[]>` |
 | [`estimateFileTokens`](#estimatefiletokens) | What a file costs on an operation's model, in tokens, before it is sent (v1.81.29) | `Promise<FileTokenEstimate>` |
+| [`checkCall`](#checkcall) | Where a call would go, on what terms, before anything is sent (v1.81.75) | `Promise<CallCheck>` |
 | [`listLibraries`](/modules/ai-core/trusted-libraries/#for-module-developers) | The trusted libraries the admin keeps, to offer by name (v1.81.63) | `Promise<LibraryInfo[]>` |
 | [`listCitationFormats`](#listcitationformats--formatcitations--ensurecitationformat) | The citation formats the admin has (v1.81.14) | `Promise<ai_citation_format[]>` |
 | [`formatCitations`](#listcitationformats--formatcitations--ensurecitationformat) | Write a run's citations in a format (v1.81.14) | `Promise<FormattedCitations>` |
@@ -124,6 +125,7 @@ run(operationId: string, input: RunInput, opts: RunOptions): Promise<RunResult>
 - `model-lacks-image-input` — media was attached but the model's **fetched** capabilities say it does not accept image input. An unknown capability proceeds; only a known-false one refuses.
 - `usage-limit-reached` (v1.61.0) — the host's [usage gate](#usage-gate-and-rate-limit-v1610) said no. Checked before any provider work, so a refused call spends nothing.
 - `spend-limit-reached` (v1.66.0) — one of AI Core's own [spending limits](#spending-limits-v1660) has been reached (the user's daily or monthly limit, or the app's monthly one). The message has no dollar amounts and says when the limit resets; `detail` is `{ limit, limitUsd, spentUsd, resetsAt, operationId, kind }`. When more than one limit has been reached, it names the one that resets last.
+- `model-not-approved` and `terms-not-recorded` (v1.81.75) — the call's [lock](#the-lock-on-a-call-v18175) doesn't name the model, or needs a term the admin hasn't recorded as a yes.
 - `model-unpriced` (v1.66.0) — a spending limit is on and the operation's model has no price, even after AI Core tried to fetch one from models.dev. The message names the model; `detail` carries `modelRecordId`, `modelName`, `providerId`, `modelId`, `operationId` and `lookup` (how the price lookup ended).
 - `operation-has-no-model-binding` — the operation binds neither a model purpose nor a pinned model.
 - `model-purpose-missing` / `model-purpose-disabled` — the purpose the operation binds does not exist, or is switched off.
@@ -170,7 +172,7 @@ interface RunStream {
 
 ```ts
 type RunStreamEvent =
-  | { type: 'start'; ref: string; operationId: string; modelRecordId: string; requestedModelId: string; streamed: boolean }
+  | { type: 'start'; ref: string; operationId: string; modelRecordId: string; modelName: string; requestedModelId: string; streamed: boolean }
   | { type: 'text-delta'; delta: string }
   | { type: 'status'; status: 'thinking' | 'searching' | 'writing'; tool?: string }   // v1.80.0
   | { type: 'reasoning-delta'; delta: string }   // v1.81.36: the model's visible thinking
@@ -967,6 +969,7 @@ estimateFileTokens(
   options?: {
     userSelectedModelRecordId?: string;  // a user's model pick, refused as a run refuses it
     count?: 'provider-or-estimate' | 'estimate'; // default 'provider-or-estimate'
+    lock?: CallLock;                     // v1.81.75: pass the call's lock here too
     signal?: AbortSignal;
   },
 ): Promise<FileTokenEstimate>
@@ -987,12 +990,51 @@ const cost = await aiCore?.estimateFileTokens?.('ai-chat/reply', { mediaType: fi
 if (cost !== undefined && cost.notRead === undefined) show(cost.tokens);
 ```
 
-- **The provider counts where it can.** Anthropic and Google count tokens for free: the file is sent to that provider to be counted, under the same terms as a run (the operation is resolved with every gate a run has). Pass `count: 'estimate'` to keep the file in the app.
+- **The provider counts where it can.** Anthropic and Google count tokens for free: the file is sent to that provider to be counted, under the same terms as a run (the operation is resolved with every gate a run has). Pass `count: 'estimate'` to keep the file in the app. **For a locked call, pass the same `lock`** (v1.81.75): this is a request to a provider like any other.
 - **Otherwise AI Core's figures for that provider:** a picture from its size (each provider's published rule, simplified), a PDF from its page count, text at about four characters a token. A provider AI Core has no rule for: 1,600 a picture and 3,000 a PDF page. When a count fails, the estimate is returned with `note: 'count-failed'`.
 - **A Word file** is turned into text as a run turns it (that never leaves the app), then counted as text, with its `characters`.
 - **A file a run would not read** comes back with `tokens: 0` and `notRead`: a Word file's reason (`too-large`, `damaged`…), `not-converted-yet` (`.doc`, Excel, PowerPoint, OpenDocument), `download-failed`, `model-cannot-take` (the model takes no pictures or PDFs), or `kind-not-supported`.
 - **Refused as a run is refused:** an unknown operation is a `NotFoundError`, an operation that is off or has no model under acceptable terms a `RefusedError`, and one that writes no answer (an embedding job, a System prompt) a `BadRequestError`.
 - **Nothing is recorded.** It is no paid call, so there is no ledger row, and no file reaches a log. Files up to 25 MB.
+
+## `checkCall`
+
+Whether a run would go ahead, which model it would reach and on what terms (v1.81.75). Nothing is sent to a provider and nothing is recorded, so an app can show a person where their words are about to go.
+
+```ts
+checkCall(operationId: string, opts: {
+  userId: string;
+  tenantId?: string;
+  lock?: CallLock;                      // see "The lock on a call"
+  userSelectedModelRecordId?: string;
+  sensitivityFloor?: 'normal' | 'sensitive';
+}): Promise<CallCheck>
+
+type CallCheck =
+  | {
+      allowed: true;
+      model: { recordId: string; displayName: string; modelId: string; providerId: string; providerName: string };
+      tools: string[];                  // the ids of the tools the call may have
+      terms: {
+        noTraining: boolean | null;
+        zeroRetention: boolean | null;
+        confidentiality: boolean | null;
+        keptDays: number | null;        // the most days what is sent is kept; 0 = not kept
+        recordedAt: string | null;      // when the admin recorded them (ISO)
+      };
+    }
+  | { allowed: false; reason: string; detail?: Record<string, unknown> };
+```
+
+- **The same checks as a run,** by the same code: the operation, its prompt segments, the model, sensitive work, the lock, the spending limits and the usage gate. A `reason` is the one `run()` would refuse with, or an error's `code` (`not_found`).
+- **`terms` is only what the admin recorded.** `null` means nobody has. The standard terms AI Core assumes elsewhere are never given here.
+- **It can still be refused later.** An admin can change something, or a spending limit can be reached, between the check and the call. A run also checks what is in it: words that are too long, or a prompt variable with no value. The call's own lock is what holds.
+- **`tools` is what the call may have.** A run still leaves out one it can't give, and names it: `app-tools` when you send no tools.
+- **A lock that can't be read throws** a `BadRequestError`, as `run()` does: it is a mistake in the code, not an answer.
+- With a spending limit on and no price for the model, it looks the price up in the public price list, as a run does, but doesn't save it. That request says nothing about the person. A spending warning is left for the call itself to raise.
+- **To tell whether AI Core has locks at all,** test `typeof aiCore.checkCall === 'function'`. An older version takes no notice of `lock`.
+
+---
 
 ## Editing an operation's prompt from a consumer UI
 
@@ -1186,6 +1228,7 @@ interface RunOptions {
   spaceId?: string | null;              // v1.80.1 the primary scope wall: every search of Structure keeps to this primary scope; null (v1.81.67) = in none
   nodeId?: string;                      // v1.81.4 the Structure node this call is about (Structure variables read it)
   supplied?: Record<string, Array<string | SuppliedItem>>; // v1.81.0 named lists for the Context builder's Supplied list blocks
+  lock?: CallLock;                      // v1.81.75, in-process only: the models and tools this call may use, and nothing else
   lookFor?: string[];                      // v1.81.61 the messages' own words, newest first, for Retrieval blocks to search with (20 messages, 4,000 characters each; the rest is left off). Never sent to the model
   libraries?: Array<{ id: string; sent: 'each' | 'asked' }>; // v1.81.63 the trusted libraries this call uses, in order (at most 20)
   suppliedTitles?: Record<string, string>; // v1.81.33 each list's display name ({ 'next-steps': 'Next steps' }): where its items came from, and its citations
@@ -1210,6 +1253,8 @@ interface RunOptions {
 
 **`spaceId` (v1.80.1)** is the id of the entry of the primary scope this call belongs to (the option keeps its code name). `null` (v1.81.67) says it belongs to none, so only what belongs to every one is read; left out, the one the user has open when the call starts is used, for the whole call. Every search AI Core makes of Structure keeps to it, and leaves out the node types the user may not read. When the primary scope can't be confirmed, only what belongs to every one is searched (global node types, and the person's own entries of Shared ones) and feedback names `space-not-confirmed`. See [the primary scope wall](/modules/ai-core/integration/#the-primary-scope-wall-v1801).
 
+**`lock` (v1.81.75)** names what the call may use. See [The lock on a call](#the-lock-on-a-call-v18175).
+
 **`internal` was removed in v1.66.0.** It let any caller skip the usage gate (and would have skipped the spending limits). AI Core marks its own nested calls with a private marker instead, so a call from another module is always checked. See [Spending limits](#spending-limits-v1660).
 
 **`signal` while a spending limit is on or a usage gate is registered (v1.66.0).** Aborting stops work not yet started — a call whose signal has already fired sends nothing to the provider (it fails with a `ProviderCallError` and its ledger row is `no-call`), and a flow starts none of its remaining steps — but a provider call already sent runs to its deadline, so what it cost is counted, by AI Core's limits and in the figures your gate reads. With no limit on and no gate registered, aborting ends the call at once.
@@ -1219,6 +1264,43 @@ interface RunOptions {
 **HTTP callers (`callerSupplied`).** The `/run` and flow-run routes set an internal `callerSupplied` flag, because the request body comes from the client. It changes two things: only variables with `source: 'caller'` take a value (see [`getOperationInfo`](#getoperationinfo); a flow-run body carries no variables, so there only the marker check applies), and a caller segment that names a marker id the catalogue does not hold is refused with **400** instead of degrading to a named gap (a disabled marker still degrades). A caller segment's `marker` must also be a kebab or `owner/`-namespaced id over HTTP. In-process `aiCore.run()` calls leave the flag unset.
 
 **`maxOutputTokens` is a tighten-only cap.** It may **lower** the operation's configured output limit, never raise it. A request above the configured cap is not honoured, and the refusal to raise is recorded as a `parameterTransform` in the ledger — so the cap is honest either way. Since v1.61.0, a model whose parameter rules say it does not accept `maxOutputTokens` gets no cap at all (the drop is recorded as an `unsupported` change), and when your own cap is what cut the answer short, the run reports `output-truncated-by-caller-cap` and `complete-output` without setting a `reason` — so it does not land on the review queue. `userSelectedModelRecordId` must be in the operation's allow-list, or the call refuses (`model-not-in-allow-list`).
+
+### The lock on a call (v1.81.75)
+
+For a conversation that may go to one approved model and nowhere else.
+
+```ts
+interface CallLock {
+  models: string[];                     // the model records this call may reach
+  tools: string[];                      // the tools it may have
+  requireRecorded?: Array<'noTraining' | 'zeroRetention' | 'confidentiality'>;
+  entries?: 'none';                     // AI Core puts none of the app's entries in the prompt
+}
+
+await aiCore.run('ai-chat/reply', input, {
+  userId,
+  lock: { models: ['claude-opus'], tools: ['app-tools'], requireRecorded: ['noTraining', 'confidentiality'] },
+});
+```
+
+It is held in code, so no wording to a model is relied on. An empty list allows none.
+
+- **The model.** One that isn't on the list, or that lacks a term the lock needs, is refused before anything leaves: `model-not-approved` or `terms-not-recorded`, with a ledger row. Another model is never used in its place. A person's own pick is held to it too.
+- **Terms.** Only a yes the admin recorded counts. Nothing is assumed, and the app-wide [override](/modules/ai-core/configuration/#the-override) doesn't apply. For the models Anthropic always keeps for 30 days, zero retention counts only when it is recorded on the model itself.
+- **Tools.** One that isn't on the list is left out and named `tool-not-allowed:<id>`: the provider's own web search and page reader, the checked web search, the entry search, and the app's own tools, which go by the one id `app-tools`.
+- **Steps inside the call.** A context's search by meaning, reranking and the look-up helper each run on a model of their own. If it isn't approved, the step is skipped and named, and the reply goes on.
+- **Flows.** Every step's model is checked before the first step runs, and one that isn't approved refuses the whole flow. A paused flow keeps its lock. Resuming it with another can only add to it, and the flow keeps that too.
+- **`entries: 'none'`.** Retrieval, Library and Structure records blocks, and variables that read an entry, are left empty and named. A tool the lock allows can still read entries, and so can your own call to [`retrieve`](#retrieve).
+- **It only tightens.** A call made inside a locked one (a step, one of your tools, another module calling AI Core back) is held to both locks, until that work is done, even if the person presses Stop first.
+- **Work that isn't waited for is not held.** If a tool starts something and answers without waiting for it, that work is on its own once the tool and the call have ended: give it a lock of its own.
+- **A lock AI Core can't read is refused,** never ignored: a missing list, or a field from a later version.
+- **In-process only.** AI Core's own HTTP routes refuse a request that has a `lock` (400), so nobody thinks it was held.
+
+**What it doesn't cover.** AI Core makes three other kinds of request, and none carries what was written: fetching a file from a link your app gave it, looking up a price, and listing a provider's models. What your own tools send is yours to hold.
+
+**An entry saved during a locked call is an ordinary entry.** What reads it later runs on its own operations and models, outside the lock: Structure's fields filled by AI, or a search index built from entries. Keep such an entry's type out of AI, or don't give the call a tool that saves.
+
+---
 
 ### `RunResult`
 
@@ -1340,6 +1422,8 @@ interface Feedback {
 
   `prompt-cache-defeated-by-injection-nonce` is retired: with caching on, flagged material no longer stops caching, because its fence tag is keyed per content.
 
+  Gaps left by a [lock](#the-lock-on-a-call-v18175) (v1.81.75): `tool-not-allowed:<id>`, `entries-not-allowed:retrieval`, `:library` and `:structure-query` (with the context's prefix), `prompt-variable-field-unresolved:<name>:entries-not-allowed`, and `retrieval-model-not-approved` or `retrieval-model-terms-not-recorded` where a context's search was skipped.
+
   Look-up helper gaps (v1.81.58): `look-up-helper-unavailable:reader` or `:web`, `look-up-helper-failed:<tool>`, `look-up-helper-page-unknown` and `look-up-limit-reached:look_up_on_the_web`. See [The look-up helper](/modules/ai-core/providers-and-adapters/#the-look-up-helper-v18158).
 
   Answer gaps added in v1.80.0, all in `missing` only, never in `reason`:
@@ -1383,6 +1467,7 @@ interface RunAudit {
   ledgerId: string;
   operationId: string;
   modelRecordId: string;
+  modelName: string;                // v1.81.75: the model's display name, for a screen that shows it
   modelPurposeId: string | null;    // the purpose that resolved the model; null when the operation pins a model
   requestedModelId: string;         // the pinned id sent to the provider
   reportedModelId: string | null;   // what the provider says actually served the call
