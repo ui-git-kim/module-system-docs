@@ -208,7 +208,7 @@ These lines are skipped, each with a `[WARN] .template-ignore line N: '<entry>' 
 Some paths stay template-owned whatever the file says:
 
 - **What the update runs or reads**, because a protected stale copy would run the next update: `update-template.ps1`, `update-template.sh`, `update-template.bat`, `VERSION`, everything under `scripts/lib/`, and these scripts: `install-all.mjs`, `line-holds.mjs`, `retired-deps.mjs`, `router-imports.mjs` (since v2.15.6), `route-sections.mjs` (since v2.19.6), `sync-deps.mjs`, `sync-package-scripts.mjs`, `sync-env.mjs`, `sync-schema-fields.mjs`, `prisma-migrate-safe.mjs`, `link-modules.mjs`, `shadcn-baseline.mjs`, `shadcn-baseline.json`, and `ensure-pgvector.mjs` / `.ps1` / `.sh`.
-- **What the update removes from apps:** `docs/`, `.claude/`, `.template-archive/` and the [template-only files](#template-only-files) (`create-app.*`, `CLAUDE.app.md`). The removal runs regardless.
+- **What the update removes from apps:** the [template-only files](#template-only-files) (`create-app.*`, `CLAUDE.app.md`, and the template's own files in `docs/`, `.claude/` and `.template-archive/`). The removal runs regardless. Your own files in those three folders need no entry: the update never touches them (v2.21.24).
 
 An entry that lies entirely inside one of these (`scripts/install-all.mjs`, `VERSION`, `.claude/`) is skipped with a warning. A broader entry that covers some of what the update runs or reads, or one of `docs/`, `.claude/` and `.template-archive/` (`scripts/`, `update-template.*`), gets a warning naming them, and still protects everything else it matches: `scripts/` still protects a customised `scripts/bump-app-version.ps1`. A broader entry that covers a template-only file gets no warning: `*.md` covering `CLAUDE.app.md` is accepted, and is simply never applied to that file.
 
@@ -304,9 +304,11 @@ After resolving the conflicts and committing, resume the pipeline with the `-Con
 
 Continue mode skips the merge itself (already done by hand) and runs everything that comes after it. Three behaviours differ from a normal run:
 
-- **The migration always runs.** After your resolution commit the merge-base diff is empty, so the script can't tell whether the interrupted merge carried schema changes. the drift-safe apply (`migrate diff` → `migrate deploy`) no-ops cleanly when the schema and database already agree.
+- **The migration always runs.** After your resolution commit the merge-base diff is empty, so the script can't tell whether the interrupted merge carried schema changes. The drift-safe apply (`migrate diff` → `migrate deploy`) no-ops cleanly when the schema and database already agree. Since v2.21.24 that also holds when an earlier Continue wrote the migration: it isn't written twice.
 - **A merge still in progress is refused.** If `MERGE_HEAD` exists or files are still unmerged, the script tells you to finish resolving and committing first — in any mode, not just Continue.
 - **Being behind the template head is refused.** Continue expects the resolved merge commit to already be in your history. If the template has commits you haven't merged (the merge was aborted, or the template released again while you were resolving), Continue would reconcile your schema and dependencies against code that was never merged — so it refuses and points you at a normal `npm run template:update`, which merges *and* runs the pipeline.
+
+If you settle a conflict and forget to continue, the next update does the database step for both (v2.21.24). It finds where the unfinished one started in `.git/template-update-from`.
 
 The conflict-exit message prints the exact resume command, and Continue is idempotent — re-running it heals a half-applied update at any point.
 
@@ -340,6 +342,7 @@ The conflict-exit message prints the exact resume command, and Continue is idemp
    ```bash
    cd backend && npm run db:migrate
    ```
+   When the change would delete what people saved, or may not hold it, the update makes no database change and says so under **Next Steps**, with the commands to run once you've decided. See [Renaming a field](/starter-template/database/#renaming-a-field). As long as the database isn't done, the update ends with "The code is updated, but the database is not" and exit code `1` (v2.21.24).
 
 3. **Generate Prisma client** (`install:all` calls this as its last step — run manually only if that step failed)
    ```bash
@@ -355,13 +358,46 @@ The conflict-exit message prints the exact resume command, and Continue is idemp
    ```bash
    git push
    ```
+
+6. **If the app is live, put the update there too.** See [When the app is live](#when-the-app-is-live).
 </Steps>
+
+### When the app is live
+
+The update changes your own copy of the app, and the database your copy uses. The live app gets it when you put it there. On the server, in the app's folder, in this order:
+
+```bash
+git pull --ff-only
+(cd frontend && npm ci --include=dev)
+(cd backend && npm ci --include=dev)
+npm run build
+npm run db:live                    # updates the live database
+sudo systemctl restart my-app      # with systemd
+pm2 restart all --update-env       # with PM2
+sudo sh deploy/https-setup.sh      # if you used https:live
+```
+
+If one fails, stop there. What was running goes on running, but don't restart it until the cause is put right: then do them all again, which does no harm. [Update the app](/getting-started/deployment/#update-the-app) has the same steps as one block, and how to go back.
+
+- **The order matters.** Building first means a failed build leaves the live database alone. The database comes before the restart, so the new code never meets the old database. The old version runs on meanwhile, which is fine, because an update normally only adds.
+- **Use `npm ci`, not `npm run install:all`.** It installs exactly what you tested. `install:all` fetches the newest versions.
+- **`npm run db:live`** (v2.21.24) says which database it works on and what that one hasn't had, makes those changes, and then compares the database with the app. When nothing is waiting, it changes nothing. If one is refused, it says which and why: [When a change is refused](/starter-template/database/#when-a-change-is-refused). It stops before it deletes anything people saved, and names it. If that is meant, take a copy first ([Backup & Restore](/getting-started/backup-restore/)), then run `npm run db:live -- --allow-data-loss`, and straight after it the rest of the list: the restart, and `sudo sh deploy/https-setup.sh` if you used `https:live`. The old version may fail on what is gone, and people keep getting the old pages until that last step.
+- **Forgot it?** The app still starts. Its log says what is waiting, and so does **Admin → System** (v2.21.24). It never changes the database by itself.
+- **More than one server?** Run `npm run db:live` once, before you restart the first one.
+- **The app's own login may not change tables?** Put the address with a login that may in `DIRECT_DATABASE_URL`. Only the database commands use that one. If it names another database than `DATABASE_URL` does, `db:live` says so.
+- **An app run from a container** has no `npm run db:live` inside it. Run it from the folder the image was built from, before you swap the containers.
+
+<Aside type="caution" title="Modules with database changes of their own">
+Some modules keep changes to their data in `backend/prisma/module-migrations/`. `db:live` doesn't make those, and nothing on a server can yet: it is on the [module starter's list](/module-starter/upstream-issues/). **Admin → System** names the ones that are waiting.
+
+Until then, after `db:live`, on the computer where you install modules: put the live database's address in `DIRECT_DATABASE_URL` in `backend/.env`, run `npx <module> migrate-db --dry-run` to see what is waiting, then `npx <module> migrate-db`. Do it for each module that is named, and **put your own address back straight after**. Never run `npx <module>` on the server: npm would fetch somebody else's package of that name. Nobody has tried this on a live database yet, so take a copy first.
+</Aside>
 
 ### Post-merge reconciliation
 
 As part of the post-merge pipeline, the update script runs a few reconciliation steps — schema and dependency reconciliation just *before* `install:all`, the rest just after — so that template infrastructure added since your app was created reaches the user-owned files it lives in:
 
-- **Foundation npm scripts** — `node scripts/sync-package-scripts.mjs` reconciles the template's foundation scripts into your user-owned `package.json` files and commits them automatically (`chore: sync foundation npm scripts from template`). Root: the `deps:*` family, `install:all` (pointed at the template-owned `scripts/install-all.mjs` since v2.13.0), `security:setup-kms`, `predev`/`prebuild`/`pretest` (`pretest` since v2.14.0; since v2.15.6 they also run the [`react-router-dom` check](#bare-routes-render-blank-a-module-preview-never-loads), and since v2.19.6 the [public pages check](#public-pages-in-an-existing-app-v2196)), and the `test*` + `type-check*` wrappers. **From v1.54.0 it also reconciles the sub-packages** — `frontend/package.json` (`type-check`, `test`, `test:watch`) and `backend/package.json` (`type-check`, `pretest`, `test`, `test:watch`) — so the CI workflow and root wrappers stop hitting "Missing script: type-check" on apps created before those scripts existed. Managed keys are **forced to the canonical command** (CI depends on their exact behaviour); everything else in `scripts` is yours and never touched. Note the deliberate contrast with dependency reconciliation below: script *commands* are template-owned (canonical), dependency *versions* are user-owned (presence-only).
+- **Foundation npm scripts** — `node scripts/sync-package-scripts.mjs` reconciles the template's foundation scripts into your user-owned `package.json` files and commits them automatically (`chore: sync foundation npm scripts from template`). Root: the `deps:*` family, `install:all` (pointed at the template-owned `scripts/install-all.mjs` since v2.13.0), `security:setup-kms`, `db:live` (v2.21.24), `predev`/`prebuild`/`pretest` (`pretest` since v2.14.0; since v2.15.6 they also run the [`react-router-dom` check](#bare-routes-render-blank-a-module-preview-never-loads), and since v2.19.6 the [public pages check](#public-pages-in-an-existing-app-v2196)), and the `test*` + `type-check*` wrappers. **From v1.54.0 it also reconciles the sub-packages** — `frontend/package.json` (`type-check`, `test`, `test:watch`) and `backend/package.json` (`prebuild` and `db:live` since v2.21.24, `type-check`, `pretest`, `test`, `test:watch`) — so the CI workflow and root wrappers stop hitting "Missing script: type-check" on apps created before those scripts existed. Managed keys are **forced to the canonical command** (CI depends on their exact behaviour); everything else in `scripts` is yours and never touched. Note the deliberate contrast with dependency reconciliation below: script *commands* are template-owned (canonical), dependency *versions* are user-owned (presence-only).
 - **Foundation env keys** — `node scripts/sync-env.mjs` appends any missing foundation keys to `frontend/.env` and `backend/.env` without overwriting existing values: `VITE_SENTRY_DSN` (frontend) and `SECURITY_PROFILE`, `SECURITY_ENCRYPTION_KEY` (generated when the security level needs one and no key custody is set), `SECURITY_KMS_*`, `SECURITY_EDGE` / `SECURITY_POSTURE_ENFORCE`, `SECURITY_ADMIN_ALLOW_ENV_WRITE`, `SECURITY_AUDIT_SINK`, `SENTRY_DSN`, `EMAIL_PROVIDER`, `JOBS_RUNNER`, the `MODULES_*` policy keys, since v2.13.1 the API rate limits (`RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_MAX`, `RATE_LIMIT_USER_MAX`) and `DB_POOL_IDLE_TIMEOUT_MS`, and since v2.14.2 `DB_CONNECT_TIMEOUT_MS` / `DB_POOL_MAX` and `DATABASE_URL_UNPOOLED` (backend). Secrets and optional tuning knobs land as commented placeholders. The comment text of a key already in your file is never rewritten, so v2.14.2's reworded `JOBS_RUNNER` and `DB_POOL_IDLE_TIMEOUT_MS` comments only appear in new apps. `.env` files are gitignored, so nothing is committed — the new keys just appear in your working tree to review and fill in. A value you already set is never changed. That includes an old `RATE_LIMIT_MAX=300`, which v2.13.1 replaced with a default of 3000: raise it or delete the line (see [Rate limits](/starter-template/configuration/#rate-limits)).
 - **Foundation dependencies** (v1.51.0+) — `node scripts/sync-deps.mjs` runs *before* `install:all` and appends any foundation dependency your user-owned `package.json` files are missing (currently `vitest` as a devDependency in `frontend/` and `backend/`, `recharts` `^3.0.0`, since v2.13.1 `cn` `^0.2.6`, since v2.21.7 `@neon/auth` `^0.8.2` in `frontend/`, and since v2.15.3 `@vitejs/plugin-react` `^6.1.2` as a devDependency in `frontend/`, and `nodemailer` `^10.0.10` in `backend/`). Presence-only: a dep you already list — in either `dependencies` or `devDependencies`, at any version — is never touched; version bumping stays with `deps:update`. Additions are committed automatically (`chore: sync foundation dependencies from template`). `cn` is needed straight away: the merged `frontend/src/lib/utils.ts` re-exports `cn()` from it, so the frontend won't build until this step and `install:all` have run. If the update stopped on a merge conflict, finish it with [`-Continue`](#resuming-after-a-conflict--continue). Your lockfiles are yours (`*-lock.json`), so the template's lockfile isn't what counts: the install records `cn` in your own `frontend/package-lock.json`, and the update commits the regenerated lockfiles for you (`chore: lockfiles regenerated by template update`). **From v1.54.0 the same run also reconciles foundation `overrides`** — pins for transitive dependencies, currently in `backend/package.json`: `@types/express-serve-static-core` at `~5.0.0` (5.1.x widened `ParamsDictionary` values to `string | string[]`, breaking `type-check` in handlers that destructure `req.params`), and from v2.13.0 to v2.14.1 `mysql2` at `^3.22.0` (the Prisma 7 CLI up to 7.10.0 pinned an older `mysql2` with high-severity advisories). v2.14.2 drops the `mysql2` entry: Prisma 7.10.1 pins mysql2 3.24.4, past both advisories. An app that already has the override keeps it, which is harmless (it only keeps mysql2 on the newest 3.x), and you may delete it. **v2.15.1 adds one to `frontend/package.json`:** `zod` at `$zod`. Neon's SDK pins zod exactly (`4.5.4` in `@neondatabase/auth` and `@neondatabase/auth-ui`), so npm installs extra copies under it, and 4.5.4 has the high-severity [GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5) (fixed in 4.6.6). `$zod` points those copies at your app's own `zod`, leaving one patched copy. npm only accepts a `$` reference to a package you list directly, so the override is added only when `frontend/package.json` lists `zod` (the template's does). The override reaches every package, not only Neon's, so anything your frontend lists must work with zod 4. The one known exception was the shadcn CLI before 4.22.0 (zod 3: `o.deepPartial is not a function`), and since v2.15.3 the install step keeps a listed `shadcn` on `@latest`. **v2.15.4 adds a third:** `"@rolldown/plugin-babel": { "@babel/plugin-transform-runtime": "^7.29.0" }`. Without it, v2.15.3's update failed the frontend install with `ERESOLVE` in apps that list shadcn. See [v2.15.4](/starter-template/changelog/#v2154). **v2.15.2 adds a second:** `"@neondatabase/auth-ui": { "@neondatabase/auth": "$@neondatabase/auth" }`. `@neondatabase/auth-ui` 0.4.0-beta, which the SDK depends on, asks for its peer `@neondatabase/auth` at exactly `0.6.0-beta`; on the 0.7 line that nests a second SDK copy, and an app that lists auth-ui itself fails to install with `ERESOLVE`. The override binds the peer to your own `@neondatabase/auth`. It is an object value, which overrides auth-ui's own dependencies rather than its version, so since v2.15.2 sync-deps adds it even when you list auth-ui directly; a `$` reference inside it needs the package it names (`@neondatabase/auth`) to be a direct dependency, which sync-deps has recorded by then. The full rule is under [Reaching host apps](/starter-template/scripts/#reaching-host-apps). Equally presence-only: an override you already declare for the same package is never touched, and deleting the override after retyping your own handlers is permanent — it won't come back.
 - **Schema models and fields** — whole foundation models your schema lacks are added (v2.13.0 adds `AuthDeviceRetiredToken`, the table behind [refresh-token reuse detection](/starter-template/device-tokens/#token-model)). Since v2.13.0, `node scripts/sync-schema-fields.mjs` also adds new template **fields and indexes** to models you already have. Before, a multi-file schema, or a `schema.prisma` kept as yours after a conflict, never received them, so backend code could query a column your database didn't have. It only ever adds; a field whose type differs, or a relation field, is listed for you to check by hand. The migration step then turns the additions into a real migration. **Removed indexes** work differently. v2.13.1 dropped five indexes nothing used: `Notification` `@@index([tenantId])`, `AuthDevice` and `AuthDeviceEnrolment` `@@index([userId])`, `AuthDeviceRetiredToken` `@@index([deviceId])` and `Space` `@@index([deletionState])`. A single `schema.prisma` that merges cleanly loses them, and the update's migration drops them from the database. A multi-file schema (or a `schema.prisma` kept as yours after a conflict) keeps them, because this step only adds. That is harmless: the extra indexes just cost a little space and write time. To remove them, delete the lines yourself and run `cd backend && npm run db:migrate`.
@@ -564,18 +600,22 @@ These files exist in the template but should never exist in apps. The update scr
 
 - `create-app.ps1`, `create-app.sh`, `create-app.bat` — one-time scaffolding scripts
 - `CLAUDE.app.md` — since v2.14.4. create-app turns it into the new app's `CLAUDE.md`, so every app has deleted it; a template edit to it is resolved as deleted instead of stopping the update on a modify/delete conflict. v2.14.4 itself edits the file, and the update script updates itself before it merges, so the new rule already applies to that merge
-- `docs/` — the module-system docs submodule, only meaningful in the template repo
-- `.claude/` — user-specific Claude Code config (since v2.13.0 create-app removes it from new apps too)
-- `.template-archive/` — reserved for the upcoming archive-on-removal feature
+- the template's `docs/` submodule — the module-system docs, only meaningful in the template repo
+- the template's own files in `.claude/` — Claude Code settings for the template repo (since v2.13.0 create-app removes them from new apps too)
+- the template's own files in `.template-archive/` — reserved for the upcoming archive-on-removal feature
 
-When git detects any of these as "modify/delete" conflicts (most commonly `docs` when its submodule pointer bumps on the template side), the script resolves them automatically by removing the path — including stripping the submodule registration from `.gitmodules` for `docs`.
+When git reports one of these as a conflict (most commonly `docs`, whose submodule pointer moves with every docs change), the script settles it by removing the template's side, including the submodule's section in `.gitmodules`.
+
+<Aside type="note" title="Your own docs/ and .claude/ stay (v2.21.24)">
+Only files the template itself has are removed. Your app's own `docs/` folder (also one that git ignores), your own docs submodule, and everything of yours in `.claude/` stay, also when a file there has the same name as one of the template's. They are kept aside in `.git/template-update-own` while git merges. If the update is stopped before it puts them back, the next one does that first. A file you changed in between is then kept beside it, as `<file>.changed`. Before v2.21.24 each update removed both folders whole. Git ignores `.claude/`, so what was lost from it isn't in your history. A `docs/` folder you had committed is: `git log --diff-filter=D --name-only -- docs` lists the commits that removed it.
+</Aside>
 
 ### Documentation Submodule
 
 The template's `docs/` folder is a git submodule pointing to the shared module system documentation. This is intentional for the template itself, but apps don't need it.
 
 <Aside type="tip">
-  Apps should either remove the `docs/` submodule entirely, or replace it with their own documentation. See [App Documentation](/starter-template/roadmap/#app-documentation) in the roadmap.
+  An app can put its own documentation in `docs/`: a folder or a submodule of its own. Updates leave it alone. See [App Documentation](/starter-template/roadmap/#app-documentation) in the roadmap.
 </Aside>
 
 To remove the docs submodule from your app:

@@ -312,15 +312,19 @@ All commands run from the `backend/` directory:
 npx prisma generate
 
 # Apply a schema change the DRIFT-SAFE way (diff -> migration file -> deploy).
-# This is the default and never resets the database. Run from backend/;
-# add `-- --name your_change` to name the migration.
+# This is the default. It never resets the database, and stops before it
+# deletes saved data. Add `-- --name your_change` to name the migration.
 npm run db:migrate
 
 # Escape hatch: plain `prisma migrate dev` (interactive; drift-checks and CAN
 # reset). Use only on a NON-vector app.
 npm run db:migrate:dev -- --name your_migration_name
 
-# Apply pending migrations (production / CI)
+# On a live server: make the changes this database hasn't had. It stops before
+# it deletes saved data. It works here and in the app's folder.
+npm run db:live
+
+# The same without those checks (CI)
 npx prisma migrate deploy
 
 # Reset database (drops all data!)
@@ -331,8 +335,108 @@ npx prisma studio
 ```
 
 <Aside type="caution">
-  **Never use `prisma db push`.** And prefer **`npm run db:migrate`** over `prisma migrate dev`. `migrate dev` drift-checks the whole database and **resets** it when the DB carries runtime-created objects its migration history can't track — a vector app's pgvector/Lakebase extensions and HNSW indexes (their shape depends on the configured vector width, so they can't be static migration files). `db:migrate` computes the delta **offline** with `prisma migrate diff`, writes a real migration file, and applies it with `prisma migrate deploy` — the same tracked, deployable migrations, but never a reset. (Ported from `scripts/prisma-migrate-safe.mjs`; `db:migrate:dev` keeps the raw `migrate dev` for non-vector apps.)
+  **Never use `prisma db push`.** And prefer **`npm run db:migrate`** over `prisma migrate dev`. `migrate dev` drift-checks the whole database and **resets** it when the DB carries runtime-created objects its migration history can't track — a vector app's pgvector/Lakebase extensions and HNSW indexes (their shape depends on the configured vector width, so they can't be static migration files). `db:migrate` computes the delta **offline** with `prisma migrate diff`, writes a real migration file, and applies it with `prisma migrate deploy` — the same tracked, deployable migrations, but never a reset. (`db:migrate:dev` keeps the raw `migrate dev` for non-vector apps.)
 </Aside>
+
+### What `db:migrate` promises
+
+Change the schema, run `npm run db:migrate`, and commit the schema together with the new folder under `prisma/migrations/`. Since v2.21.24 the command keeps four promises:
+
+| Promise | How |
+|---|---|
+| It never deletes what people saved without being told to | A change that removes a table or a field, or gives a field a type that may not hold everything in it, stops before anything is written. It names each one ([Renaming a field](#renaming-a-field)). More room (`Int` to `BigInt`, a longer `VarChar`) goes straight through |
+| Each change is written once | It runs all your migrations, in order, in a small Postgres in memory (it comes with Prisma), and compares **what they make** with the schema. So an edit you committed without its migration is still picked up, and what a migration already says isn't written again, committed or not |
+| It never undoes what you wrote by hand | A search index or a worked-out field can't be said in the schema, so Prisma would take it out again. The command leaves it, and names it when the schema wants the same thing in another way ([SQL of your own](#sql-of-your-own)) |
+| It says it's done only when it is | Afterwards it compares the real database with the schema, and names anything missing ([When the database lacks something](#when-the-database-lacks-something)) |
+
+It ends with exit code `0` when done, `1` when something isn't done or is missing, and `3` when it stopped because saved data would be deleted, or may not fit.
+
+### Renaming a field
+
+Prisma can't tell a rename from "remove this field, add that one", and the second deletes everything saved in the field, on the live app too. So keep the old name in the database, and use the new one in the code:
+
+```prisma
+model Person {
+  id     String  @id
+  mobile String? @map("phone") // called phone in the database
+}
+```
+
+Nothing changes in the database, so there is nothing to lose. For a table, it's `@@map("OldName")` in the model.
+
+**If the name in the database must change too**, write that migration yourself, because Prisma never writes a rename. Make a folder such as `prisma/migrations/20261223090000_rename_phone/`, put one line in its `migration.sql`, then run `npm run db:migrate`. It applies your line and adds nothing of its own:
+
+```sql
+ALTER TABLE "Person" RENAME COLUMN "phone" TO "mobile";
+```
+
+The folder's date and time only decide the order, so give it a name that sorts after the last folder there is. One that sorts earlier runs earlier on a new live database. The command names such a folder, says what to call it instead, and stops if a new database would fail on it. Its own folders always go last.
+
+**If you do want to delete it**, say so: `npm run db:migrate -- --allow-data-loss`. For a field of another type, it's safer to add a new field, copy the values across, and remove the old one in a later release.
+
+<Aside type="caution" title="The live app gets the same change">
+What is written here runs again on the live database. `npm run db:live` stops there too before it deletes what people saved (v2.21.24), also when somebody wrote the SQL by hand (`DELETE FROM`, `TRUNCATE`, a `DO` block). `prisma migrate deploy` asks nothing. Read the new `migration.sql` before you commit it.
+</Aside>
+
+### SQL of your own
+
+Some things have no word in a Prisma schema: a `USING gin` or `hnsw` index, a rule over two fields, a field the database works out itself. Put their SQL in a folder of its own, in the same way, and run `npm run db:migrate`:
+
+```sql
+CREATE INDEX "Note_words" ON "Note" USING gin (to_tsvector('english', "text"));
+```
+
+The command runs it once and never takes it out again. That also means that if you no longer want it, you write that migration too (`DROP INDEX "Note_words";`).
+
+One thing does take it out: removing the field it is on, or giving that field a type that means making it again. The command names what goes with the field, before and after. If you still want it, write it once more in a new folder.
+
+**A type in the database's own words**, such as `Unsupported("vector(1536)")`, is written by hand as well when it changes. Prisma doesn't compare those words, so nothing is written for them. The command does compare them, names the field, and ends with `1` until a folder of yours makes the change. That folder also has to say what happens to what is saved: a list of 1536 numbers doesn't fit a field for 3072.
+
+You can add such lines below the SQL that Prisma wrote. Give them a comment of your own (`-- Search`), and not one of Prisma's (`-- CreateIndex`): that comment is how the command knows which lines are Prisma's.
+
+### When a change is refused
+
+The database can refuse a change, for example a new required field on a table that already has rows. The command shows the database's own reason and takes its new migration back. Fix the schema (here: give the field a `@default`, or make it optional), and run it again.
+
+Your own database may have no rows in that table, and the live one may. So the command warns when it writes something that only an empty table is sure to take (**"A live database may refuse this"**): a required field without a default, a field that must now be filled in, or a unique rule on a field that was there already.
+
+Prisma runs a migration one statement at a time and keeps the ones before the refused one, so another part of the same change may already be in the database. The next run does the rest.
+
+**On a live database**, a refused migration stays marked as failed, and nothing after it runs until you settle it. `npm run db:live` names it, and says so again each time you run it. Put the cause right (two people with one phone number, say, where the number must now be unique). Then take the mark away and run it again:
+
+```bash
+cd backend
+npx prisma migrate resolve --rolled-back 20261223090000_add_phone
+npm run db:live
+```
+
+Parts of it may be in the database already. If the command wrote the whole migration, `db:live` sees which parts those are, and runs only the rest. It can't when a part is there in another way than the migration makes it, such as a field that somebody added by hand with another type. It then says **"The database has that already"** each time. Make that part the same as in the migration, or do what **A part is there** says below.
+
+**If somebody wrote in it by hand**, the command can't tell what has run, and the file would start from its top again: an `UPDATE` that has run would be done twice. So look in the database first:
+
+- **Nothing of it is there:** settle the cause and do the two commands above.
+- **A part is there:** run the lines that are left yourself. Save them in a file, then `npx prisma db execute --file <file>`. After that, record the migration as done, and run `npm run db:live`:
+
+  ```bash
+  npx prisma migrate resolve --applied 20261223090000_add_phone
+  ```
+
+`--applied` runs nothing, so whatever is missing stays missing.
+
+If the reason is that the login may not change tables, put the address with one that may in `DIRECT_DATABASE_URL`, and take the mark away with `--rolled-back` as above.
+
+### When the migrations can't make a new database
+
+The command can say **"On an empty database … fails, so a new live database can't be made from these migrations."** One of your folders needs something that no folder before it makes: a table that somebody made by hand, for example. The command still works, starting from the schema at the last commit. But the app can't go live on a new database until that is put right: make what is missing in a folder that sorts before the one it names, with `IF NOT EXISTS`, so that databases which have it already aren't stopped by it. Then run `npm run db:migrate`.
+
+### When the database lacks something
+
+The command ends by naming what the schema has and the database doesn't, with the SQL for it. The words in brackets say what to do:
+
+- **"written in …, but never run on this database"**: that migration was marked as done without being run, or somebody removed the thing by hand. Don't write a new migration, because other databases get it from the one that exists. Run the SQL on this database only: save it in a file, then `cd backend && npx prisma db execute --file <file>`.
+- **"never written as a migration"**: the field was committed together with a migration that doesn't mention it. Put the SQL in a new folder, such as `prisma/migrations/20261223090000_add_missing/migration.sql`, and run `npm run db:migrate`.
+
+It can also say **"It still differs from the schema here"**. Every table, field and choice is there, but an index, a rule, a type or "must be filled in" isn't as the schema has it. That isn't counted as a failure, because an app may shape an index or a field itself while it runs. If you know of no such reason, the schema was changed and committed without a migration: put the SQL shown in a new folder in the same way.
 
 ---
 
