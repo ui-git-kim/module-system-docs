@@ -75,6 +75,8 @@ frontend/src/features/auth/
 │   ├── oauth-errors.ts           # ?error= codes → fixed messages (v2.14.2)
 │   ├── password-policy.ts        # 8–128 character rule (v2.14.2)
 │   ├── refresh-session.ts        # Re-read the session past the SDK's cache (v2.14.4)
+│   ├── finish-sign-in.ts         # Wait until the app knows of a sign-in (v2.21.22)
+│   ├── sign-in-route.ts          # Where a person goes once signed in (v2.21.22)
 │   └── verify-email-dialog.ts    # VerifyEmailDialog's open/close decisions (v2.14.4)
 ├── hooks/
 │   ├── useSession.ts             # Session hook + TypeScript types
@@ -222,18 +224,24 @@ export const router = createBrowserRouter([
 
 The `AuthProtectedRoute` component:
 1. Shows a full-screen loading spinner while checking the session
-2. Redirects to `/auth/sign-in` if the user is not authenticated
-3. Renders children if authenticated, inside a `<Suspense>` that shows the same spinner (v2.14.0)
+2. Says "We couldn't check your sign-in" when the check itself failed, and keeps trying (v2.21.22). The person stays on the page's address, and the page opens as soon as the check works. A check ends after 15 seconds (`lib/session-check-limit.ts`)
+3. Redirects to `/auth/sign-in` if nobody is signed in
+4. Renders children if authenticated, inside a `<Suspense>` that shows the same spinner (v2.14.0)
 
 ```tsx
 // frontend/src/features/auth/components/AuthProtectedRoute.tsx
 import { Suspense } from 'react';
 import { Navigate, useLocation } from 'react-router';
-import { LoadingState } from '@/components/page-blocks';
+import { LoadingState, RetryPanel } from '@/components/page-blocks';
 
 export function AuthProtectedRoute({ children }: { children: React.ReactNode }) {
-  const { data, isPending } = useSession();
+  const { data, isPending, error, refetch } = useSession();
   const location = useLocation();
+
+  // Simplified: the real one holds this while it asks again, so the screen doesn't blink.
+  if (error && error.status !== 401 && !data?.user) {
+    return <RetryPanel title="We couldn't check your sign-in" onRetry={() => refetch()} /* … */ />;
+  }
 
   if (isPending) {
     return <LoadingState className="min-h-screen" />;
@@ -554,6 +562,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     tenantId: identity.id,    // one user is one tenant, so the tenant is the user
     authMethod: 'jwt',
     // Only when the token carries a boolean emailVerified claim
+    ...(identity.name !== undefined ? { name: identity.name } : {}), // the name on their sign-in
     ...(identity.emailVerified !== undefined ? { emailVerified: identity.emailVerified } : {}),
   };
   next();
@@ -570,6 +579,8 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 `verifyNeonJwt(token, keySet, options)` and `buildJwtVerifyOptions({ authUrl, issuer?, audience? })` are exported from `auth.middleware.ts`. Tests pass a local key set (`createLocalJWKSet`), so the real verification runs offline.
 
 **`req.user.emailVerified` (v2.14.2)** is set only when the token carries a boolean `emailVerified` claim. It is a snapshot from when Neon minted the token (up to 15 minutes old), and it is absent for device tokens. Neon leaves email verification off by default, so treat anything but `true` as unverified. Nothing in the starter gates on it.
+
+**`req.user.name` (v2.21.22)** is a snapshot in the same way: the name on the person's sign-in, tidied up, and absent when the sign-in has none, for device tokens and for access keys. To show somebody's name, read the `User` row.
 
 **`NEON_AUTH_URL` must use https (v2.14.2).** Its JWKS is the only key that verifies sign-ins, so over plain http anyone on the network path could swap in their own keys. The backend refuses to boot unless `NEON_AUTH_URL` uses `https://`. Plain `http://` is allowed only when the hostname is exactly `localhost`, `127.0.0.1` or `[::1]`. Since v2.14.4 the frontend applies the same rule to `VITE_NEON_AUTH_URL`, the address the browser sends passwords to: a set value that fails it stops `vite dev` and every `vite build`, whatever the mode (see [Configuration](/starter-template/configuration/#environment-files)). The backend also logs a boot WARN when the URL ends in `/.well-known/jwks.json`, which means Neon's `jwks_url` was pasted instead of its base URL.
 
@@ -1207,7 +1218,7 @@ On the first API call after sign-in, the user profile is automatically created i
 
 ```typescript
 // backend/src/features/user/user.service.ts
-async getOrCreateProfile(userId: string, email: string) {
+async getOrCreateProfile(userId: string, email: string, name?: string) {
   let user = await prisma.user.findUnique({ where: { id: userId } });
 
   if (!user) {
@@ -1217,6 +1228,7 @@ async getOrCreateProfile(userId: string, email: string) {
       data: {
         id: userId,        // Uses Neon Auth user ID as primary key
         email,
+        name: name ?? null, // the name on their sign-in (v2.21.22)
         role: userCount === 0 ? 'admin' : 'user',  // First user = admin
         preferences: {},
       },
@@ -1427,12 +1439,18 @@ The pages call `authClient` directly, with no provider. Since v2.14.2, email sig
 ```tsx
 import { authClient } from '../lib/client';
 import { signInWithEmail, signUpWithEmail } from '../lib/email-verification';
+import { finishSignIn } from '../lib/finish-sign-in';
+import { addressAfterSignIn } from '../lib/sign-in-route';
 
 // Sign in with email + password: resolves 'signed-in' or 'verify-email'
 const outcome = await signInWithEmail({ email, password });
 
 // Sign up: resolves 'signed-in' or 'verify-email' (sends callbackURL `${origin}/`)
 const outcome = await signUpWithEmail({ name, email, password });
+
+// Signed in? Wait until the app knows it, then go on (v2.21.22)
+await finishSignIn();
+navigate(addressAfterSignIn(routeState), { replace: true });
 
 // Google OAuth (full-page redirect). A failed callback returns to errorCallbackURL.
 await authClient.signIn.social({
@@ -1522,6 +1540,19 @@ import { VerifyEmailDialog } from '@/features/auth/components/VerifyEmailDialog'
 <Aside type="caution" title="Not yet tried against a live Neon project">
 On Neon's default settings (verification off), every email/password user sees **Not verified** and **Verify email**. Whether Neon then sends a code, or refuses with `VERIFICATION_EMAIL_NOT_ENABLED` (shown as "This app isn't set up to send verification emails."), hasn't been checked live, and neither has the full flow: the code arriving, the badge flipping without a reload, the emailed link from another tab, and the screen-reader announcement and focus move. Check the modes you use on a branch first.
 </Aside>
+
+### Going on after a sign-in
+
+`signIn.email()` resolves when Neon accepts the sign-in, a moment **before** `useSession()` holds the person. A page that moves on at once meets `AuthProtectedRoute` while it still sees nobody, and the person lands back on an empty form. So a page of your own that signs somebody in must `await finishSignIn()` (`lib/finish-sign-in.ts`, v2.21.22) before it calls `navigate()`.
+
+`finishSignIn()` reads the session from Neon itself, not from the SDK's own copy, which can still hold whoever was signed in before, and then waits until `useSession()` holds that same person. When it can't, it rejects with words to show as they are:
+
+| What happened | The person reads |
+|---|---|
+| Neon accepted the sign-in and then knows of none: the browser refused its cookie | Your details are right, but your browser didn't keep you signed in. It may be blocking cookies. Allow them for this app or try another browser, then sign in again. |
+| The sign-in service can't be reached, or doesn't answer within 15 seconds | Your details are right, but we couldn't open the app. Check your connection, then try again. |
+
+**Where it goes.** `AuthProtectedRoute` hands the page the person asked for to the sign-in form, and `addressAfterSignIn()` turns it back into an address with its tab (`?…`) and its place on the page (`#…`). It passes between the sign-in and sign-up pages too, so somebody who has to make an account first still arrives where they were headed. Neon's one-time code from an earlier Google sign-in is left out. A Google sign-in returns to the page alone, without those two parts, because Neon adds its own part to that address and doesn't document how it treats one that already has them.
 
 ### OAuth sign-in errors
 
@@ -1617,7 +1648,7 @@ The Style module can set these, or register CSS through the `styleRegistry` targ
 
 ## Sign Out
 
-Use `signOutAndClear()` — it calls `authClient.signOut()`, then clears the TanStack Query cache in a `finally`. That frees the previous account's cached profile (including a base64 avatar), notifications, and settings immediately, and closes a same-tab privacy gap where the old data would otherwise linger (until `gcTime`) and be briefly readable after a user switch. Since v2.13.0 it also forgets any [step-up](#step-up-the-confirm-its-you-dialog) grant, so it can't carry over to the next account. Since v2.13.1 it also clears the shell's [device caches](/starter-template/shell-layout/#no-flash-on-refresh-device-caches) (the cached shell settings and each user's last role). The starter wires it into `NavUser`, the `DataPrivacyPage` and the `AccountDeletionGate` screen. Callers own any navigation afterwards.
+Use `signOutAndClear()` — it calls `authClient.signOut()` and, once that has worked, clears the TanStack Query cache. That frees the previous account's cached profile (including a base64 avatar), notifications, and settings immediately, and closes a same-tab privacy gap where the old data would otherwise linger (until `gcTime`) and be briefly readable after a user switch. Since v2.13.0 it also forgets any [step-up](#step-up-the-confirm-its-you-dialog) grant, so it can't carry over to the next account. Since v2.13.1 it also clears the shell's [device caches](/starter-template/shell-layout/#no-flash-on-refresh-device-caches) (the cached shell settings and each user's last role). The starter wires it into `NavUser`, the `DataPrivacyPage` and the `AccountDeletionGate` screen. Callers own any navigation afterwards.
 
 ```tsx
 import { signOutAndClear } from '@/features/auth';
@@ -1627,6 +1658,10 @@ async function handleSignOut() {
   window.location.href = '/auth/sign-in';
 }
 ```
+
+**When it fails (v2.21.22).** If the sign-in service can't be reached, `signOutAndClear()` rejects and clears nothing. The person is still signed in, so say so and let them try again. Where there is no room for a message, use `showFailure()` from `@/lib/show-failure`.
+
+**Somebody else on the same tab (v2.21.22).** Signing out clears only the tab where it was pressed. In any other tab, `AuthProtectedRoute` notices that a different person is signed in, drops what the first one loaded, and starts the app afresh. State a module keeps outside the query cache, in a variable or a store of its own, isn't covered: tie it to the user's id.
 
 `authClient.signOut()` remains the underlying primitive — reach for it directly only if you deliberately want to end the session **without** dropping the cache.
 
