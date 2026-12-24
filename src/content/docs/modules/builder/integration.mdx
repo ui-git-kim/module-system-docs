@@ -24,7 +24,7 @@ const builderService = serviceRegistry.get('builder');
 // Now you can call any builder service method
 const blocks = await builderService.getBlocks(userId, { projectId });
 const components = await builderService.getNativeComponents();
-const config = await builderService.getConfig('sharedFields');
+const fieldTemplates = await builderService.getSharedFields();
 ```
 
 ### Type-Safe Access
@@ -42,103 +42,141 @@ declare module '../../config/service.registry.js' {
 
 ### Available Service Methods
 
-Methods that change app-wide state take an optional trailing `actorId`, the admin who made the change. It defaults to `'system'` for boot work. When an `actorId` is passed, the change is audited: an `audit: true` log line plus the matching action hook (see [Hooks the Builder Fires](#hooks-the-builder-fires)).
+Three arguments come up again and again:
+
+- **`actorId`** is the admin who made a change to something everybody shares. The change is audited under that id: an `audit: true` log line plus the matching action hook (see [Hooks the Builder Fires](#hooks-the-builder-fires)). Where it is optional it defaults to `'system'`, for work the app does by itself. The three config setters (`setConfig`, `setBuilderStyle`, `setIconLibrary`) are the exception: without an `actorId` they audit nothing.
+- **`isAdmin`** says the caller is an admin, and defaults to `false`. Pass the result of your own role check, never something a client sent.
+- **`style`** is a combined shadcn style such as `radix-vega`.
+
+A refused call throws one of the starter's errors, with the HTTP status given below.
+
+**Components**
 
 | Method | Return Type | Description |
 |--------|------------|-------------|
 | `getNativeComponents()` | `NativeComponentRow[]` | All component definitions |
-| `saveNativeComponent(input, actorId?)` | `NativeComponentRow` | Create or update (upsert). Throws `400` if the component fails catalogue validation |
+| `saveNativeComponent(input, actorId?)` | `NativeComponentRow` | Create or update (upsert). `400` if the component isn't valid |
 | `deleteNativeComponent(type, actorId?)` | `boolean` | Delete by type |
-| `importNativeComponents(components, actorId?)` | `{ imported, created, updated, errors }` | Bulk import. Invalid rows are skipped and listed in `errors` |
-| `importComponentsJson(jsonData, actorId?)` | `{ imported, created, updated, errors }` | Import from JSON format |
-| `getBlocks(userId, filters?)` | `BuilderBlock[]` | Blocks for a user; `filters` = `{ projectId?, collectionId?, isGlobal?, isSystem? }` — scope with `{ projectId }`, `{ isGlobal: true }`, or `{ isSystem: true }` (system blocks are visible to all users) |
-| `getBlock(userId, id)` | `BuilderBlock \| null` | Single block (own or system) |
-| `createBlock(userId, input)` | `BuilderBlock` | Create with auto-changelog. A `categoryId` or `collectionId` the user doesn't own is stored as `null` |
-| `updateBlock(userId, id, input, isAdmin?)` | `BuilderBlock \| null` | Update with changelog append (the latest 100 entries are kept). With `isAdmin`, any system block can be updated; without it, only the user's own non-system blocks |
-| `deleteBlock(userId, id, isAdmin?)` | `boolean` | Delete a block. The same system-block rule as `updateBlock` |
-| `duplicateBlock(userId, id, overrides?)` | `BuilderBlock` | Copy a block (including system). The category is kept only when the source block is the user's |
-| `getCategories(userId)` | `BlockCategoryRow[]` | User's categories |
+| `importNativeComponents(components, actorId?)` | `{ imported, created, updated, errors }` | Add a list of components your code brings with it. A component that exists is merged into, and a row that isn't valid is skipped and listed in `errors`. Fires one event for the whole list. An admin's file goes through [configuration export and import](#configuration-export-and-import) instead |
+| `paletteShadcnComponentNames()` | `string[]` | The shadcn components the preview needs: the standard set plus every one the palette references (from each `importPath`'s `…/ui/<name>`) |
+
+**Blocks, categories and collections**
+
+| Method | Return Type | Description |
+|--------|------------|-------------|
+| `getBlocks(userId, filters?, isAdmin?)` | `(BuilderBlock \| SharedSystemBlock)[]` | The user's blocks. `filters` = `{ projectId?, collectionId?, isGlobal?, isSystem? }`. `{ isSystem: true }` returns the system blocks, whoever made them |
+| `getBlock(userId, id, isAdmin?)` | `BuilderBlock \| SharedSystemBlock \| null` | One of the user's blocks, or a system block |
+| `createBlock(userId, input, isAdmin?)` | `BuilderBlock` | Create a block and start its changelog. A `categoryId` or `collectionId` that isn't the user's is stored as `null`. `400` unless the block has a project or is global or system, `403` for a system block without `isAdmin` |
+| `updateBlock(userId, id, input, isAdmin?)` | `{ block, systemBlock } \| null` | Update a block and add to its changelog (the latest 100 entries are kept). With `isAdmin`, any system block can be updated; without it, only the user's own non-system blocks. `409` (`block_changed`) if the block was saved after `input.expectedUpdatedAt`. An admin who turns somebody else's system block back into a regular one takes it over |
+| `deleteBlock(userId, id, isAdmin?)` | `{ systemBlock } \| null` | Delete a block. The same system-block rule as `updateBlock` |
+| `duplicateBlock(userId, id, overrides)` | `BuilderBlock \| null` | Copy a block (including a system block) to `overrides.projectId`, or as a global block with `overrides.isGlobal`. `400` with neither. The category is kept only when the source block is the user's |
+| `getCategories(userId)` | `BlockCategoryRow[]` | The user's categories |
 | `createCategory(userId, input)` | `BlockCategoryRow` | Create a category |
-| `deleteCategory(userId, id)` | `boolean` | Delete (clears blocks' categoryId) |
-| `getCollections(userId)` | `BlockCollectionRow[]` | User's collections |
+| `deleteCategory(userId, id)` | `boolean` | Delete (clears blocks' `categoryId`) |
+| `getCollections(userId)` | `BlockCollectionRow[]` | The user's collections |
 | `getCollection(userId, id)` | `BlockCollectionRow \| null` | Single collection |
 | `createCollection(userId, input)` | `BlockCollectionRow` | Create a collection |
 | `updateCollection(userId, id, input)` | `BlockCollectionRow \| null` | Update a collection |
-| `deleteCollection(userId, id)` | `boolean` | Delete (clears blocks' collectionId) |
+| `deleteCollection(userId, id)` | `boolean` | Delete (clears blocks' `collectionId`) |
+| `userOwnsProject(userId, projectId, opts?)` | `boolean` | Whether the project belongs to the user. Never true for a deleted project; with `{ attach: true }` an archived project is refused too |
+
+A `null` result means the block, category or collection isn't one the caller may use. The three deletes refuse with `409` (`record_hold`) while the user it belongs to has their records on hold, and so does taking over that user's system block.
+
+A `SharedSystemBlock` is what everybody except an admin gets of a system block: `id`, `name`, `displayName`, `description`, `data`, `variant`, `isSystem` and `updatedAt`. It says nothing about who made the block or where they keep it.
+
+**Settings and field templates**
+
+| Method | Return Type | Description |
+|--------|------------|-------------|
 | `getConfig(key)` | `{ key, value } \| null` | Get a config value. Key names are exported as `CONFIG_KEYS` |
-| `setConfig(key, value, actorId?, auditDetail?)` | `{ key, value }` | Set a config value. Audited as `builder.config.updated` only when `actorId` is given (cache and flag writes aren't) |
-| `getProjectNodeType()` | `string` | The effective project node type (config, else `projects`; briefly cached) |
-| `getConfiguredProjectNodeType()` | `string \| null` | The admin's **stored** type, uncached; `null` when none is set (v1.33.0) |
-| `setProjectNodeType(nodeType, actorId)` | `{ key, value }` | Change the project node type; audited as `builder.projectNodeType.changed` with the previous and new type (v1.33.0) |
+| `setConfig(key, value, actorId?)` | `{ key, value }` | Set a config value. Audited as `builder.config.updated` only when `actorId` is given |
+| `getProjectNodeType()` | `string` | The project node type in use (the setting, else `projects`; briefly cached) |
+| `getConfiguredProjectNodeType()` | `string \| null` | The admin's **stored** type, uncached; `null` when none is set |
+| `projectNodeTypeExists(slug)` | `boolean` | Whether structure has a type with that slug |
+| `setProjectNodeType(nodeType, actorId)` | `{ key, value }` | Change the project node type; audited as `builder.projectNodeType.changed` with the previous and new type |
 | `getSharedFields()` | `Record<string, unknown>` | All shared field templates (`{}` when unset) |
-| `saveSharedField(name, field, actorId?)` | `Record<string, unknown>` | Create/update shared field |
-| `deleteSharedField(name, actorId?)` | `Record<string, unknown>` | Delete shared field |
-| `getShadcnIndex(forceRefresh?)` | `object` | Get cached shadcn component index |
-| `getShadcnComponent(name, style?, forceRefresh?)` | `object` | Get cached component source (no HTTP route since v1.33.0; the syncs use it) |
-| `syncBuilderComponents(names, style?, skipExisting?, actorId?)` | `{ synced, errors, allDependencies }` | Sync pristine components. Throws `409` in production |
-| `resolveComponentSources(style, names, forceRefresh?, options?)` | `{ files, allDependencies, errors }` | Resolve rewritten component sources for a style, in memory (no file writes). The single fetch, rewrite and icon pipeline behind the pristine sync, the snapshots and the source-update check. `options` = `{ shouldSkip?(name), iconLibrary? }` (v1.33.0) |
+| `saveSharedField(name, field, actorId)` | `Record<string, unknown>` | Create or update a shared field template |
+| `deleteSharedField(name, actorId)` | `Record<string, unknown>` | Delete a shared field template |
+| `getBuilderStyle()` | `string` | The app's shadcn style (`radix-vega` if the stored value isn't supported) |
+| `setBuilderStyle(style, actorId?)` | `string` | Set the shadcn style. `400` if it isn't a supported one |
+| `getIconLibrary()` | `string` | The icon library |
+| `setIconLibrary(library, actorId?)` | `string` | Set the icon library |
+
+**Component sources**
+
+| Method | Return Type | Description |
+|--------|------------|-------------|
+| `getShadcnIndex(forceRefresh?)` | `object` | shadcn's list of components, cached for a day |
+| `getShadcnComponent(name, style?, forceRefresh?)` | `object` | One component's source from shadcn, cached. `502` (`shadcn_unavailable`) when shadcn can't be reached |
+| `resolveComponentSources(style, names, forceRefresh?, options?)` | `{ files, allDependencies, failed }` | Download components and what they depend on, rewritten for the preview, without saving anything. `options` = `{ shouldSkip?(name) }`. `failed` lists `{ name, reason, notFound }` |
+| `syncBuilderComponents(names, style?, skipExisting?, actorId?)` | `{ synced, allDependencies, errors }` | Write pristine source files. `409` in production |
+| `syncNewPristineComponents(style?, actorId?)` | `{ added, errors, checked, writesEnabled }` | Write the pristine files the palette is **missing**, never overwriting one. In production it does nothing and returns `writesEnabled: false` |
+| `checkComponentSourceUpdates()` | `{ checkedAt, slugs, errors, checked, writesEnabled }` | Compare every pristine file with shadcn's latest. `slugs` are the ones that differ, `checked` is how many were compared |
+| `getComponentSourceUpdates()` | `{ checkedAt, slugs }` | The result of the last check |
+| `getComponentSourceDiff(type)` | `{ slug, current, latest, hasUpdate } \| null` | A component's pristine file and shadcn's latest, for the diff view |
+| `promoteComponentSource(type, actorId?)` | `{ slug, promoted, error? } \| null` | Replace a component's pristine file with shadcn's latest, and add any file it needs that isn't there. Nothing changes when the app couldn't build with it, and `error` says why. `409` in production |
 | `getProjectComponentSet(projectId)` | `builder_component_set \| null` | The project's pinned component snapshot |
-| `syncProjectComponentSet(projectId, style, names?)` | `{ set, errors }` | Create/replace the project's snapshot |
-| `checkProjectComponentUpdates(projectId)` | `{ changed, added, removed, checkedAt } \| null` | Diff latest sources vs the pinned snapshot (stores the candidate as `pending`). Throws `503` when no source could be fetched |
-| `promoteProjectComponentUpdate(projectId)` | `builder_component_set \| null` | Promote the pending candidate to the live snapshot; `null` when there is no pending update |
-| `paletteShadcnComponentNames()` | `string[]` | The shadcn slugs to sync: `DEFAULT_SYNC_COMPONENTS` plus every component the palette references (from each `importPath`'s `…/ui/<slug>`) |
-| `getGlobalComponentSet()` | `builder_component_set \| null` | The app-wide fallback set (reserved `projectId = "__global__"`) used for global/system/no-project blocks |
-| `syncGlobalComponentSet(style?, actorId?)` | `{ set, errors }` | Create/replace the global set from the whole palette (style defaults to the builder style); audited as `builder.globalComponentSet.synced` |
-| `syncNewPristineComponents(style?, actorId?)` | `{ added, errors }` | Add palette components **missing** from the `ui/pristine/` folder (never overwrites); called after import. Returns an empty result in production |
-| `checkComponentSourceUpdates()` | `{ checkedAt, slugs, errors }` | Diff each synced pristine source against the latest registry source; returns the slugs with an update |
-| `getComponentSourceDiff(type)` | `{ slug, current, latest, hasUpdate } \| null` | Current pristine vs latest registry source for a component (for the diff view) |
-| `promoteComponentSource(type, actorId?)` | `{ slug, promoted, error? } \| null` | Overwrite a component's pristine file with the latest registry source. Throws `409` in production; audited as `builder.pristine.promoted` |
-| `getBuilderStyle()` | `string` | Get current shadcn style (`radix-vega` if the stored value isn't supported) |
-| `setBuilderStyle(style, actorId?)` | `string` | Set shadcn style (must be one of `SHADCN_STYLES`) |
-| `getIconLibrary()` | `string` | Get current icon library |
-| `setIconLibrary(library, actorId?)` | `string` | Set icon library |
-| `findUserByHandle(handle)` | `{ id: string } \| null` | Resolve a registry handle to a user id (an indexed `registry_handle` lookup; until the one-time legacy migration has run it can also fall back to `preferences`-only handles) |
-| `setUserHandle(userId, handle)` | `'ok' \| 'taken'` | Claim or change the caller's registry handle. `registry_handle` is the uniqueness authority; returns `'taken'` on conflict (the `PUT /handle` route maps that to 409) |
-| `userOwnsProject(userId, projectId, opts?)` | `boolean` | Ownership guard shared by the block + registry routes. A soft-deleted project is never owned; with `{ attach: true }` archived projects are refused too |
-| `mintRegistryToken(userId, projectId)` | `string \| null` | Generate/rotate the project's registry token; returns the plaintext **once** (`null` if not owner). Throws `503` (`encryption_key_missing`) without a usable encryption key |
-| `revealRegistryToken(userId, projectId)` | `string \| null` | Decrypt (through the host's `auditedDecrypt`) and return the stored token so the owner can re-copy it (`null` if absent or not owner) |
-| `revokeRegistryToken(userId, projectId)` | `boolean` | Remove the project's registry token (`false` if not owner) |
-| `setRegistryVisibility(userId, projectId, visibility)` | `boolean` | Set `data.visibility` (`'public' \| 'private'`); `false` if not owner |
-| `setRegistryIncludeGlobal(userId, projectId, includeGlobal)` | `boolean` | Set `data.includeglobal` (whether the registry also serves the owner's global blocks); `false` if not owner (v1.33.0) |
-| `decryptStoredRegistryToken(projectData, ownerUserId, projectId)` | `string \| null` | Pure decrypt used by the `/r` hot path (bound to the project); `null` when absent or undecryptable |
-| `refreshProjectBlockCount(projectId)` | `Promise<void>` | Re-count a project's blocks into its stored metadata. Best effort: failures are logged, never thrown. It returned a boolean before v1.33.0 |
-| `purgeOrphanedComponentSets()` | `number` | Delete component snapshots whose project node no longer exists (never the `__global__` set); used by the one-time init sweep (v1.33.0) |
+| `syncProjectComponentSet(projectId, style, names?, actorId?)` | `{ set, errors, failed }` | Create or replace the project's snapshot. `set` is `null`, and nothing changes, when nothing could be downloaded |
+| `checkProjectComponentUpdates(projectId)` | `{ diff, failed } \| null` | Compare the snapshot with shadcn's latest and keep the result as `pending`. `diff` = `{ changed, added, removed, checkedAt }`. `null` without a snapshot, `503` when nothing could be downloaded |
+| `promoteProjectComponentUpdate(projectId, actorId?)` | `builder_component_set \| null` | Make the pending update the snapshot; `null` when there is none |
+| `getGlobalComponentSet()` | `builder_component_set \| null` | The app-wide set, for global and system blocks and for projects without a set of their own |
+| `syncGlobalComponentSet(style?, actorId?)` | `{ set, errors, failed }` | Create or replace the app-wide set from the whole palette (the style defaults to the app's) |
 
-<Aside type="caution" title="Removed in v1.33.0">
-`getNativeComponent(type)` and `getAllConfig()` were removed from `builderService`. Nothing called them, and `getAllConfig` also returned server-managed cache and flag rows. The builder hasn't launched, so it makes clean breaks with no deprecation period. Use `getNativeComponents()` and `getConfig(key)` (with `CONFIG_KEYS`) instead.
-</Aside>
+The component-set methods don't check who is asking. Call `userOwnsProject` first when a user names the project.
 
 <Aside type="note">
-The registry token/visibility methods are covered in full — routes, encryption, and hooks — in [Private Registries](/modules/builder/private-registries/).
+Block scoping is done through the `getBlocks` filters, not dedicated methods. `getBlocksByProject`, `getGlobalBlocks`, `getSystemBlocks`, `getBlocksByCollection`, `checkHandle` and `claimHandle` belong to the **frontend** API client, which is also called `builderService` (`services/builder.service.ts`). Calling them on `serviceRegistry.get('builder')` fails.
 </Aside>
 
-<Aside type="note">
-Block scoping is done through the `getBlocks(userId, filters?)` argument, not dedicated methods. `getBlocksByProject`, `getGlobalBlocks`, `getSystemBlocks`, `getBlocksByCollection`, `checkHandle` and `claimHandle` are **frontend** API-client wrappers (`builderService` in `services/builder.service.ts`), not backend service methods — calling them on `serviceRegistry.get('builder')` would fail. At the backend, handle availability is `findUserByHandle` (surfaced by `GET /check-handle`) and claiming is `setUserHandle` (behind `PUT /handle`).
-</Aside>
+### Registry Settings and Project Data
+
+Two more services are exported from the builder's backend barrel. They aren't in the `serviceRegistry`, so import them, and only from a module that lists `builder` in its `depends`:
+
+```typescript
+import { projectRegistryService, projectDataService } from '../builder/index.js';
+
+const registry = await projectRegistryService.getRegistry(userId, projectId);
+const counts = await projectDataService.blockCounts(userId);
+```
+
+- **`projectRegistryService`** holds handles, each project's published name, public or private, **Include my global blocks**, and tokens. `getRegistry(userId, projectId)` returns the settings as a `ProjectRegistry`, or `null` when the project isn't the user's. It says whether there is a token, never what it is. The other methods, the routes and the encryption are in [Private Registries](/modules/builder/private-registries/).
+- **`projectDataService`** moves or removes the builder's data when projects are merged, when a merge is undone, and when a project is permanently deleted. The [structure hooks](#hooks-the-builder-listens-to) already call it, so the one method another module needs is `blockCounts(userId)`: how many blocks each of the user's projects has, by project id. A project with none is left out.
+
+The builder keeps all of this in its own tables. It writes nothing to a project's structure entry, so don't look for registry settings or a block count in `node.data` or `node.metadata`.
 
 ---
 
 ## Per-project component snapshots
 
-Each project can vendor its own timestamped snapshot of the shadcn component sources for its chosen library + style — a lockfile for the generated UI. Different projects can therefore use different libraries (radix **or** base) and styles concurrently, and updates stay explicit and reviewable.
+Each project can keep its own timestamped snapshot of the shadcn component sources for its chosen library + style — a lockfile for the generated UI. Different projects can therefore use different libraries (radix **or** base) and styles at the same time, and updates stay explicit and reviewable.
 
-- **Storage:** the `builder_component_set` table (one row per project) holds `library`, the combined `style` key (e.g. `radix-vega`), `syncedAt`, the `files` map (`{ componentName: rewrittenSource }`), a derived `baseClasses` manifest (see [below](#base-class-manifest)), and an optional `pending` update candidate.
-- **Management UI:** the **Component Sources** panel in the project's Blocks tab drives **Sync**, **Check for updates** (diff-only), **Re-sync**, and **Update files** (promote the pending candidate). Every route is scoped by project ownership. This UI is backed by an internal `useProjectComponentSet(projectId)` hook (`{ set, isLoading, sync, checkUpdates, promote, … }`); it is used within the module and is intentionally **not** part of the public frontend export surface.
-- **Style source:** the library + style come from the project's config, which the [style module](/modules/style/) writes to the structure node's `theme_config` field (`{ componentLibrary, styleName, cssVars }`). The builder derives the registry key as `` `${componentLibrary}-${styleName}` `` and fetches sources from `ui.shadcn.com`.
+- **Storage:** the `builder_component_set` table (one row per project) holds `library`, the combined `style` key (e.g. `radix-vega`), `syncedAt`, the `files` map (`{ componentName: rewrittenSource }`), a derived `baseClasses` manifest (see [below](#base-class-manifest)), and an optional `pending` update.
+- **Management UI:** the **Component sources** card on the project's Blocks tab has **Sync components** (**Sync again** once there is a snapshot), **Check for updates**, and **Update files**, which accepts what the check found. It names every component that couldn't be downloaded. Each route checks that the project belongs to the user. The card uses an internal `useProjectComponentSet(projectId)` hook, which isn't part of the public frontend exports.
+- **Failed downloads:** a component that couldn't be downloaded keeps the source it has, as long as the style is the same. Only a component shadcn no longer has counts as removed, so a bad connection can't take one away.
+- **Style source:** the library + style come from the project's config, which the [style module](/modules/style/) writes to the structure node's `theme_config` field (`{ componentLibrary, styleName, cssVars }`). The builder derives the registry key as `` `${componentLibrary}-${styleName}` ``, uses `radix-vega` until a style is chosen, and downloads sources from `ui.shadcn.com`.
 
 ### Runtime rendering
 
 The preview iframe compiles snapshot sources at runtime and **overlays them on the static pristine map** (globbed from `ui/pristine/*.tsx`), which is the base layer:
 
-1. `IframeCanvas` forwards the snapshot to the iframe via the `foundry:component-set` message on ready and whenever it changes.
-2. `CanvasPage` compiles each source with Sucrase (`typescript` + `jsx` + `imports`, automatic JSX runtime) and executes it via `new Function` with a `require()` shim: relative imports resolve to other snapshot files (or a synthesised `./utils` `cn`), and external imports resolve from a curated `externalScope` — `react`, `radix-ui`, the `@base-ui/react/*` subpaths, `class-variance-authority`, `clsx`, `tailwind-merge`, `lucide-react`, `cmdk`, `vaul`, `react-day-picker`, `react-resizable-panels`, `input-otp`, and more.
-3. The compiled snapshot is **merged over** the static pristine map (`{ ...uiComponentMap, ...compiled }`), so a component present only in pristine — e.g. one just added by an import — still renders when a snapshot is active. Compilation is lazy, memoised, and cycle-guarded; a source that fails to compile is skipped in isolation, and any component the code references but can't resolve renders as an isolated `(preview unavailable)` placeholder rather than throwing.
+1. `IframeCanvas` sends the snapshot to the iframe in the `foundry:component-set` message, when the canvas is ready and whenever the snapshot changes.
+2. `CanvasPage` compiles each source with Sucrase (`typescript` + `jsx` + `imports`, automatic JSX runtime) and executes it via `new Function` with a `require()` shim. Relative imports resolve to other files in the snapshot, and `./utils` to the `cn` package. Every other import has to be in the canvas's `EXTERNAL_SCOPE`: `react`, `cn`, `clsx`, `tailwind-merge`, `class-variance-authority`, `lucide-react`, `radix-ui`, `@base-ui/react` and its subpaths, `cmdk`, `vaul`, `input-otp`, `react-day-picker`, `react-resizable-panels`, `embla-carousel-react`, `recharts`, `sonner`, `next-themes` (a stand-in that always answers with the preview's own light or dark), and the starter's `@/components/icon-picker`.
+3. The compiled components are **merged over** the static pristine map (`{ ...uiComponentMap, ...components }`), so a component that only exists in pristine still renders when a snapshot is active.
+
+A source that can't be compiled is left out by itself. If the block uses it, the alert above the preview names it and says why, and the failure goes to `reportError`. The block then shows the app's own copy of that component, or a labelled "(preview unavailable)" box if there is none.
 
 ### Global component set
 
-Blocks are also edited and saved **without a project** — as global or admin/system blocks — so the preview can't depend on a per-project snapshot. A single **global component set** (a `builder_component_set` row under the reserved `projectId = "__global__"`) provides the app-wide sources. `IframeCanvas` treats the global set as a **base layer** and **overlays** a selected project's snapshot on top of it per-component (`{ ...globalSet.files, ...projectSet.files }`), falling back to the static pristine map only when neither exists. Merging (rather than project-*replaces*-global) means a freshly-imported component renders even under a project whose snapshot predates it — no per-project re-sync required.
+Blocks are also edited and saved **without a project** — as global or system blocks — so the preview can't depend on a per-project snapshot. A single **global component set** (a `builder_component_set` row under the reserved `projectId = "__global__"`) provides the app-wide sources. `IframeCanvas` puts a selected project's snapshot on top of it, component by component (`{ ...globalSet.files, ...projectSet.files }`). A newly added component therefore renders in a project whose snapshot is older than it, without syncing that project again.
 
-**Populated by component import.** After the definitions upsert, the admin Import tab first calls `POST /components/sync-pristine` — which incrementally writes any palette component **missing** from the `ui/pristine/` folder (`syncNewPristineComponents` → `syncBuilderComponents(names, style, skipExisting)`), so the dev preview's glob picks them up. It then calls `POST /components/global-set/sync` (best-effort — the write path is the DB, which is what production uses since its filesystem is read-only), resolving the palette's shadcn sources (`paletteShadcnComponentNames()`) and storing them with a `baseClasses` manifest. Existing pristine files are never overwritten — updates flow through a check/promote cycle (roadmap). Since v1.33.0 the pristine step is development-only: in production `POST /components/sync-pristine` returns an empty result and the global set is the only write. Read the global set via `GET /components/global-set` (any authenticated user); both syncs are admin-only.
+An admin fills the set in one of two ways:
+
+- **Importing a configuration file** that changes components refreshes it in the background once the import is saved.
+- **Admin → Block Builder → Settings → Preview components → Fetch** refreshes it on request. Use this after adding a component by hand, which doesn't refresh the set by itself.
+
+Both download the whole palette (`paletteShadcnComponentNames()`), store it in the database, and in development also add any **missing** file to `ui/pristine/`. Existing pristine files are never overwritten. They are updated one at a time, by checking and promoting. A production server doesn't write source files, so there the database set is the only copy that changes.
+
+Any signed-in user can read the set through `GET /api/v1/builder/components/global-set`. Refreshing it is for admins: `POST /api/v1/builder/components/global-set/sync` answers `502` when nothing could be downloaded, and leaves the set as it was.
 
 ### Base-class manifest
 
@@ -160,44 +198,15 @@ Each `data-slot` entry always has a `base` string; components built on `cva()` (
 }
 ```
 
-Extraction is a dependency-free scan (no AST): it reads the first string literal(s) of the `cn(…)` on each `data-slot` element and, when that element wires up a `cva()` helper, reconstructs the base + variant tables from the `cva` definition. `data-slot` elements with no `className` (e.g. `Sheet`, `SheetTrigger`) and anything whose classes are a dynamic template literal are omitted rather than mis-parsed. The manifest rides on the per-project component-set the builder already serves (`GET /projects/:id/component-set` → `set.baseClasses`), and a snapshot synced before the manifest existed is backfilled on first read.
+Extraction is a dependency-free scan (no AST): it reads the first string literal(s) of the `cn(…)` on each `data-slot` element and, when that element wires up a `cva()` helper, reconstructs the base + variant tables from the `cva` definition. `data-slot` elements with no `className` (e.g. `Sheet`, `SheetTrigger`) and anything whose classes are a dynamic template literal are omitted rather than mis-parsed. The manifest comes with the project's component set (`GET /api/v1/builder/projects/:projectId/component-set` → `set.baseClasses`). A set that has none gets it at its next sync or update.
 
 ---
 
 ## Filter Registry
 
-The builder uses filter hooks on both frontend and backend to allow companion modules to modify behaviour without tight coupling.
+The builder passes two values through the frontend `filterRegistry`, so companion modules can change them without tight coupling. It has no backend filters of its own.
 
-### Backend Filters
-
-#### `structure.node.beforeCreate` — Project Slug Assignment
-
-**Hook:** `builder-project-slug`
-**Priority:** 20
-
-The project slug is the permanent registry namespace, and the projects type locks it — but `structure` never *generates* a slug. This filter gives every new node of the configured `projectNodeType` that arrives without one (`''` counts as missing) a kebab-case slug derived from its name, made unique per user with `-2`, `-3`, … (structure's `@@unique([userId, slug])` spans **every** node type, and soft-deleted nodes keep theirs, so the check covers all of the user's nodes). Since v1.33.0 a client-supplied slug is kept only when it is already kebab-case. Otherwise the filter derives a unique kebab-case slug from it, so the `@<slug>` alias and the install folder (`components/<installDir>/`) agree. A brand-new project has no consumers yet, and existing slugs are never changed.
-
-### Stored block count — `metadata.builder.blockCount`
-
-The block count is **persisted** to each project node's metadata through structure's `updateNodeMetadata(nodeId, userId, 'builder', { blockCount })` — an atomic, namespaced write — whenever a block is created, duplicated, deleted or moved between projects (plus a one-time boot backfill). Because it's stored, it arrives on **list** reads too, so the card badge and the Blocks column work on project lists without a request per row.
-
-```typescript
-// A project node's metadata:
-{
-  metadata: {
-    ...otherModules,
-    builder: { blockCount: 5 },  // 0 once its last block is deleted
-  },
-}
-```
-
-<Aside type="note">
-This replaced the `structure.node.response` enrichment filter (v1.32.0). That filter only ran on single-node reads, so the list-view column always showed "—" and the card badge never rendered. Consumers should still treat an absent `metadata.builder.blockCount` as zero (a project with no blocks may never have had one written).
-</Aside>
-
-### Frontend Filters
-
-#### `builder.canvas.globalCss` — Preview Theme CSS
+### `builder.canvas.globalCss` — Preview Theme CSS
 
 **Type:** Sync filter (via `filterRegistry.apply()`)
 
@@ -219,8 +228,8 @@ const globalCss = useMemo(() => {
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `value` | `string` | Base CSS string with `:root` variables, `.dark` overrides, and base layer styles |
-| `context.projectId` | `string \| null` | Currently selected project ID |
-| `context.darkMode` | `boolean` | Whether the preview is in dark mode. Set by the Preview panel's light/dark toggle (v1.33.0); before that it was always `false` |
+| `context.projectId` | `string \| undefined` | The selected project's ID, or `undefined` when there is no project |
+| `context.darkMode` | `boolean` | Whether the preview is in dark mode. Set by the Preview panel's light/dark toggle |
 
 **Registering a filter** (example from a style module):
 
@@ -239,41 +248,38 @@ filterRegistry.register(
 );
 ```
 
-The resulting CSS is sent to the iframe via the `foundry:global-css` postMessage and re-sent whenever the theme, dark mode, or filter output changes. The IframeCanvas subscribes to `filterRegistry.subscribe()` so it reacts immediately when companion modules register or update their filters.
+The resulting CSS is sent to the iframe in the `foundry:global-css` message, and again whenever the theme, dark mode, or filter output changes. `IframeCanvas` subscribes to `filterRegistry.subscribe()`, so it reacts immediately when a companion module registers or updates its filter.
 
-#### `builder.registry.componentsJson` — Registry Config Snippet
+### `builder.registry.componentsJson` — Registry Config Snippet
 
 **Type:** Sync filter (via `filterRegistry.apply()`)
 
-Enriches the `components.json` snippet shown on the project's Registry tab. By default, the snippet only contains the `registries` key. Companion modules can add `$schema`, `style`, `tailwind`, `aliases`, and other shadcn configuration keys.
+Enriches the `components.json` snippet shown on the project's Registry tab. By default, the snippet only contains the `registries` key. Companion modules can add `$schema`, `style`, `tailwind`, `aliases`, and other shadcn configuration keys. The snippet is shown, and the filter runs, only when the user has a handle and the project isn't archived.
 
 ```typescript
 // How the builder applies the filter (inside ProjectRegistryTab):
-const componentsJsonSnippet = useMemo(() => {
-  const baseConfig: Record<string, unknown> = {
-    // Namespace is keyed on the project SLUG, not the user handle.
-    registries: { [`@${node.slug}`]: registryEntry },
-  };
-
-  const enriched = filterRegistry.apply(
+const componentsJson = useMemo(() => {
+  const entry = isPrivate
+    ? { url: itemUrl, headers: { Authorization: `Bearer \${${tokenVariable}}` } }
+    : itemUrl;
+  const config = filterRegistry.apply<Record<string, unknown>>(
     'builder.registry.componentsJson',
-    baseConfig,
-    { handle, slug: node.slug, registryUrl, nodeId: node.id }
+    { registries: { [`@${slug}`]: entry } },
+    { handle, slug, itemUrl, nodeId: node.id },
   );
-
-  return JSON.stringify(enriched, null, 2);
-}, [handle, registryUrl, isPrivate, node.slug, node.id]);
+  return JSON.stringify(config, null, 2);
+}, [handle, itemUrl, isPrivate, slug, tokenVariable, node.id]);
 ```
 
 **Filter signature:**
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `value` | `Record<string, unknown>` | Base config object with `registries` key (keyed on `@${node.slug}`) |
-| `context.handle` | `string` | User's registry handle |
-| `context.slug` | `string` | Project slug — the per-project registry namespace source |
-| `context.registryUrl` | `string` | Full registry base URL |
-| `context.nodeId` | `string` | Current project node ID |
+| `value` | `Record<string, unknown>` | Base config object with the `registries` key (keyed on `` `@${slug}` ``) |
+| `context.handle` | `string` | The user's registry handle |
+| `context.slug` | `string` | The project's published name, which is its registry namespace. It is the builder's own and never changes, so it can differ from `node.slug` |
+| `context.itemUrl` | `string` | The address of one block, with `{name}` where the block's name goes |
+| `context.nodeId` | `string` | The project's node ID |
 
 **Registering a filter** (example from a style module):
 
@@ -312,34 +318,41 @@ The builder both **listens to** and **fires** action hooks via the `actionRegist
 
 ### Hooks the Builder Listens To
 
-All structure subscriptions (this section and the `beforeCreate` filter above) are registered from the module's gateable `init` (`registerStructureHooks()` in `structure-hooks.ts`), so they stop when the builder is disabled — and so does the public registry, which `init` mounts too, so a registry is never served while its token-hygiene hooks aren't running. Payloads are typed from structure's published hook contract (`../structure/index.js`), so a breaking structure change fails the host build.
+The builder subscribes from its gateable `init` (`registerStructureHooks()` in `structure-hooks.ts`), so the handlers stop when the builder is disabled. The public registry is mounted from `init` too, so it is never served while the handlers that protect it aren't running. The next start then gives projects made in the meantime their registry settings, finishes the merges and undone merges it missed, and clears what belonged to projects purged in the meantime. Payloads are typed from structure's published hook contract (`../structure/index.js`), so a breaking structure change fails the app's build.
 
 | Hook | Handler | What it does |
 |------|---------|--------------|
-| `structure.node.created` | `builder-project-slug-fallback` | A project that arrives without a slug gets one. Single creates already have it (from `beforeCreate`); this covers structure's **bulk** create, which skips `beforeCreate` and by default fires `node.created` per row |
-| `structure.nodes.bulkCreated` | `builder-bulk-project-slugs` | The same for a bulk create with `skipHooks`, which fires this one event instead: project rows among `nodeIds` that have no slug get one |
-| `structure.node.duplicated` | `builder-duplicated-project` | structure copies `node.data` verbatim, so the copy would accept the **original's** bearer token. The sealed token is stripped (visibility is kept — a private copy fails closed with `401` until its owner mints a token), structure's `<slug>-copy-<timestamp>` is replaced with a clean slug from the copy's name, and the stored block count is reset (blocks aren't copied). The event fires once, for the root copy, so with `includeChildren` every project-type **descendant** of the copy is handled too (the root may be a folder) |
-| `structure.node.purged` *(structure ≥ 1.38.0)* | `builder-purged-projects` | structure's permanent delete of soft-deleted entries. The purged projects' blocks, categories, collections and component snapshot are erased with them. structure caps the purged id list at 500 (its `count` has the total), so a truncated list falls back to an orphan sweep: builder rows whose project node no longer exists (never project-less rows or the app-wide `__global__` set) |
-| `structure.nodeType.deleted` *(with `purgedNodes`, structure ≥ 1.38.0)* | `builder-purged-node-type` | A node type deleted together with its soft-deleted entries carries only a count, so it runs the same orphan sweep |
-| `structure.node.merged` | `builder-merged-project` | The merged-away project's blocks, categories and collections are re-pointed to the canonical **row by row** — a name the canonical already has stays on the archived duplicate instead of failing the move. The canonical keeps its own component snapshot (the duplicate's moves only if it has none), and if structure's data backfill copied the duplicate's token onto a canonical that had none, that copy is stripped |
+| `structure.node.created` | `builder-project-registry` | Gives a new project its registry settings: a published name, and the starting visibility the admin chose |
+| `structure.nodes.bulkCreated` | `builder-project-registries` | The same for projects created in bulk with `skipHooks`, which fires this one event instead |
+| `structure.node.duplicated` | `builder-duplicated-project` | A copied project starts as any new one does. It gets its own published name, and none of the original's token or visibility |
+| `structure.node.merged` | `builder-merged-project` | Moves blocks, categories, and collections to the project that was kept. A name it already has gets a number (`hero-2`). The component snapshot moves only when the kept project has none. When blocks from a private project come into a public one, the kept project becomes private before anything moves |
+| `structure.node.unmerged` | `builder-unmerged-project` | Undoes that move: the same rows go back, under their old names where those are free. The component snapshot goes back too, unless the kept project has synced it since. The undo publishes nothing new, and it doesn't overrule what the user chose since. A project that closed because of the merge opens again only if every block it would serve is one it served then, unchanged. Making the kept project private by hand covers the project that comes back too |
+| `structure.node.deleted`, `structure.nodes.bulkDeleted` | `builder-deleted-project`, `builder-deleted-projects` | A last look for merges it missed, because structure's record of a merge goes when either entry is deleted for good. Nothing is removed |
+| `structure.node.purged` | `builder-purged-projects` | Permanently deletes what the user had in the purged projects: blocks, categories, collections, component snapshots, and registry settings. System blocks are kept, without the project |
+| `structure.nodeType.deleted` | `builder-purged-node-type` | The same, for everybody, when the **project type** is deleted together with the entries in its trash. Other types are ignored |
+| `security.recordHoldLifted` | `builder-hold-lifted` | Finishes the clean-ups that skipped a user while their records were on hold |
 
-<Aside type="caution" title="structure.node.deleted is deliberately not handled">
-In structure 1.37.x a node delete is a **restorable soft delete** (`status: 'deleted'`). Until v1.32.0 the builder hard-deleted the project's blocks, categories, collections and component snapshot on that event, so a restored project came back empty. Builder rows are now **kept**: the public `/api/v1/r` resolver only serves `status: 'active'` projects, and attaching new blocks/collections/snapshots requires an active project. They are erased when the project is **purged** (structure ≥ 1.38.0's permanent delete, handled above) or when the account is deleted. On structure 1.37.x, which has no purge, a deleted project's builder data is retained until account deletion.
+Structure doesn't wait for these handlers, and one can be missed. So the merge handlers only prompt the builder to look: it reads structure's own record of merges, `structure_merges`, and follows every step it hasn't followed yet, oldest first, one user at a time. When that fails, it tries twice more within a few seconds, and again at the user's next merge or delete and at the next start.
+
+The clean-ups skip a user whose records are on hold. One that has to work out for itself which projects are gone does nothing when structure has no entries at all. The sweeps at startup and after a hold is lifted also stop when more than half of the projects they look for are missing, because that is what a half-restored database looks like.
+
+<Aside type="caution" title="structure.node.deleted removes nothing">
+Deleting a node in structure is a **restorable soft delete** (`status: 'deleted'`), so the builder keeps the project's blocks, categories, collections, and component snapshot. They come back with the project. Until then its registry is offline, because `/api/v1/r` serves only `status: 'active'` projects, and nothing new can be attached to it. The data goes when the project is **purged** or the account is deleted.
 </Aside>
 
 ### Hooks the Builder Fires
 
-The builder fires 22 action hooks from its backend service via `actionRegistry.doActionAll()`: 11 CRUD hooks, 6 registry hooks and, since v1.33.0, 5 hooks for admin changes to app-wide state. Companion modules can subscribe to these hooks to react to builder lifecycle events — for example, updating analytics, triggering notifications, or syncing external systems.
+The builder fires 28 action hooks through `actionRegistry.doActionAll()`. Companion modules can subscribe to them to react to builder events — for example, updating analytics, triggering notifications, or syncing external systems.
+
+A hook about something everybody shares carries the **actor** — the admin who made the change, or `'system'` for work the app did itself — as both `userId` and `actorId`, matching the starter's convention.
 
 #### Native Component Hooks
-
-These are app-wide catalogue events (the `native_component` table has no owner). Their context carries the **actor** — the admin who made the change, or `'system'` for boot-time seeding — as both `userId` and `actorId`, matching the starter's actor convention. Since v1.33.0 each one also writes an `audit: true` log line.
 
 | Hook | Fired When | Context |
 |------|-----------|---------|
 | `builder.component.saved` | A native component is created or updated (upsert) | `{ userId, actorId, type, component }` |
 | `builder.component.deleted` | A native component is deleted | `{ userId, actorId, type }` |
-| `builder.component.imported` | A bulk catalogue import finishes (one event, not one per row) | `{ userId, actorId, created, updated, errors }` (`errors` is a count) |
+| `builder.component.imported` | A list of components is added, by code or from a configuration file (one event, not one per component) | `{ userId, actorId, created, updated, errors, removed? }` (all counts; `removed` is there for a configuration file) |
 
 #### Block Hooks
 
@@ -348,6 +361,18 @@ These are app-wide catalogue events (the `native_component` table has no owner).
 | `builder.block.created` | A new block is saved, or an existing one is **duplicated** (then `sourceBlockId` is set) | `{ userId, blockId, block, sourceBlockId? }` |
 | `builder.block.updated` | An existing block is updated | `{ userId, blockId, block }` |
 | `builder.block.deleted` | A block is deleted | `{ userId, blockId }` |
+
+These fire for system blocks too, just after the matching [system block hook](#system-block-hooks).
+
+#### System Block Hooks
+
+| Hook | Fired When | Context |
+|------|-----------|---------|
+| `builder.systemBlock.created` | An admin creates a block for everybody | `{ userId, actorId, blockId, action, previousOwnerId, tookOver }` |
+| `builder.systemBlock.updated` | An admin changes a system block, or turns a block into one or back | the same |
+| `builder.systemBlock.deleted` | An admin deletes a system block | the same |
+
+`action` says what happened: `created`, `updated`, `shared` (an ordinary block became a system block), `unshared` (the reverse), `taken-over` (the same, for a block somebody else made), or `deleted`. `tookOver` is `true` only for `taken-over`. `previousOwnerId` is the user the block belonged to before the change, or `null` when it is new or its author's account is gone.
 
 #### Category Hooks
 
@@ -365,38 +390,42 @@ These are app-wide catalogue events (the `native_component` table has no owner).
 | `builder.collection.deleted` | A collection is deleted | `{ userId, collectionId }` |
 
 <Aside type="note">
-The `block` and `collection` objects in context are the full database row after the operation. For delete hooks, only the ID is provided since the record no longer exists.
+The `block`, `category` and `collection` objects in context are the full database row after the operation. For delete hooks, only the ID is provided, because the row no longer exists.
 </Aside>
 
 #### Registry Hooks
 
-Fired after a project's registry state or a handle is written. See [Private Registries](/modules/builder/private-registries/) for the full token/visibility flow.
+Fired when a token is made, shown, or removed, and when a registry setting or a handle changes. Saving the value a setting already has fires nothing. See [Private Registries](/modules/builder/private-registries/) for the full token/visibility flow.
 
 | Hook | Fired When | Context |
 |------|-----------|---------|
-| `builder.registryToken.minted` | A registry token is generated or rotated | `{ userId, projectId }` |
-| `builder.registryToken.revealed` | The owner reveals the token (v1.33.0) | `{ userId, projectId }` |
+| `builder.registryToken.minted` | A registry token is generated or rotated | `{ userId, projectId, rotated }` |
+| `builder.registryToken.revealed` | A user reveals their project's token | `{ userId, projectId }` |
 | `builder.registryToken.revoked` | A registry token is removed | `{ userId, projectId }` |
-| `builder.registryVisibility.changed` | A registry is switched public↔private | `{ userId, projectId, visibility }` |
-| `builder.registryIncludeGlobal.changed` | The owner switches **Include my global blocks** (v1.33.0) | `{ userId, projectId, includeGlobal }` |
-| `builder.handle.claimed` | A user claims or changes their registry handle (it re-points every registry URL they've handed out) | `{ userId, handle }` |
+| `builder.registryVisibility.changed` | A registry becomes public or private | `{ userId, projectId, visibility, reason? }`. `reason` is `merged` or `unmerged` when a merge, or undoing one, changed it |
+| `builder.registryIncludeGlobal.changed` | **Include my global blocks** is switched | `{ userId, projectId, includeGlobal }` |
+| `builder.handle.claimed` | A user claims or changes their registry handle (it changes every registry address they've handed out) | `{ userId, handle }` |
+| `builder.handle.released` | A user gives their handle up | `{ userId, handle }` |
 
-Each of these also writes an `{ audit: true }` log line (never containing the token), and they are declared as the manifest's `auditEvents`. A reveal is also recorded by the host's `auditedDecrypt` as `security.dataAccessed` (resource `builder.registryToken:<projectId>`), which does reach the host's audit sink.
+#### Component Set Hooks
+
+| Hook | Fired When | Context |
+|------|-----------|---------|
+| `builder.projectComponentSet.synced` | A project's component snapshot is created or replaced | `{ userId, actorId, projectId, style, components, failed }` (`components` and `failed` are counts) |
+| `builder.projectComponentSet.promoted` | A project's pending update is accepted | `{ userId, actorId, projectId, style, changed, added, removed }` (the last three are counts) |
+| `builder.globalComponentSet.synced` | The app-wide component set is replaced | `{ userId, actorId, style, components, failed }` (both counts) |
 
 #### App-wide Admin Change Hooks
 
-Added in v1.33.0. These fire when an admin changes state that affects every user, or when boot work makes such a change, in which case the actor is `'system'`. Like the catalogue hooks, the context carries the actor as both `userId` and `actorId`. Each one writes an `audit: true` log line, and all are declared in `auditEvents`.
-
 | Hook | Fired When | Context |
 |------|-----------|---------|
-| `builder.config.updated` | An admin writes a config value: builder style, icon library, or a shared field saved or deleted | `{ userId, actorId, configKey, value?, sharedField?, removed? }`. `value` is included only when it is a scalar. The field is `configKey`, not `key`, because the host audit sink redacts a field named `key` |
-| `builder.projectNodeType.changed` | The project node type is changed (`PUT /config/projectNodeType`) | `{ userId, actorId, previousNodeType, projectNodeType }` |
-| `builder.pristine.synced` | Pristine sources are written: `POST /shadcn/sync-builder`, `POST /components/sync-pristine` or the first-boot sync | `{ userId, actorId, style, components, errors, skipExisting }` (`components` lists the synced slugs; `errors` is a count) |
-| `builder.pristine.promoted` | A component's pristine source is promoted | `{ userId, actorId, type, slug }` |
-| `builder.globalComponentSet.synced` | The app-wide global component set is replaced | `{ userId, actorId, style, components, errors }` (both counts) |
+| `builder.config.updated` | An admin changes a setting (builder style, icon library, the registry settings) or a field template | `{ userId, actorId, configKey, value?, sharedField?, removed? }`. `value` is included only when it is a scalar. When a configuration file changes field templates, the context has `created`, `updated`, and `removed` counts instead |
+| `builder.projectNodeType.changed` | The project node type is changed | `{ userId, actorId, previousNodeType, projectNodeType }` |
+| `builder.pristine.synced` | Pristine source files are written, by an admin or on the first start | `{ userId, actorId, style, components, errors, skipExisting }` (`components` lists the names; `errors` is a count) |
+| `builder.pristine.promoted` | A component's pristine file is replaced with shadcn's latest | `{ userId, actorId, type, slug, components }` (`components` lists the files written) |
 
 <Aside type="note">
-Declaring a hook in `auditEvents` doesn't subscribe it to the host's **durable** audit sink. Only token reveals reach that sink (through `auditedDecrypt`). The `audit: true` log lines are the trail for everything else. A durable record is on the [roadmap](/modules/builder/roadmap/).
+All 28 are declared as the security manifest's `auditEvents`, and the ones that change access or something everybody shares also write an `audit: true` log line, which never holds a token. Declaring a hook doesn't put it in the app's lasting record. What gets there comes from the starter: a revealed token (`security.dataAccessed`), an admin's requests, including changes to system blocks, and every configuration export and import. Recording the rest is on the [roadmap](/modules/builder/roadmap/).
 </Aside>
 
 #### Subscribing to Builder Hooks
@@ -417,45 +446,67 @@ actionRegistry.addActionAsync(
 );
 ```
 
-All 22 hooks follow the same pattern — use `actionRegistry.addActionAsync()` with the hook name and a unique registration ID.
+All 28 hooks follow the same pattern — use `actionRegistry.addActionAsync()` with the hook name and a unique registration ID.
+
+---
+
+## Configuration Export and Import
+
+The builder's admin configuration goes through the starter's [ConfigTransfer](/starter-template/config-transfer/), mounted at `/api/v1/builder/admin/config` for admins. The file has three sections: `components` (native components), `fields` (field templates) and `settings` (project node type, what a new registry starts as, and whether public registries are allowed). It never holds a user's blocks or registries. A real import asks for the emailed code at the `hardened` and `strict` security levels.
+
+Once an import is saved it fires `builder.component.imported`, `builder.config.updated`, and `builder.projectNodeType.changed`, each only if something of that kind changed. A practice run fires none. The file's fields are in the [JSON Reference](/modules/builder/json-reference/).
+
+---
+
+## Help Articles
+
+The builder registers two articles on the app's Support page, `builder.who-can-install-my-blocks` and `builder.private-registry-tokens`, in the category `blocks`. It also registers three [merge fields](/starter-template/help-feature/#module-fields) that any article in the app can use:
+
+| Field | Kind | Value |
+|-------|------|-------|
+| `builder.publicRegistriesAllowed` | condition | Whether registries may be public in this app |
+| `builder.registriesStartPublic` | condition | Whether a new project's registry starts public |
+| `builder.registryDomain` | text | The app's registry domain, when it has one |
 
 ---
 
 ## Security Registry
 
-The builder registers with the starter's `securityRegistry` (via `security.registration.ts`) so its per-user data participates in the platform's data-classification and account-deletion flows.
+The builder registers with the starter's `securityRegistry` (via `security.registration.ts`), so its per-user data takes part in the app's data map, account deletion, and data export.
 
-- **Data-classification manifest** — `securityRegistry.register()` classifies the `block`, `block_category`, `block_collection`, `registry_handle` and `builder_component_set` models as **`owned`** user data. (These are model names; since v1.33.0 the first four map onto `builder_*` tables, see [Configuration → Table names](/modules/builder/configuration/#table-names-v1330).) It declares the registry, handle and (since v1.33.0) admin app-wide `auditEvents`. `native_component`, `builder_config`, the app-wide `'__global__'` component set and **system** blocks, categories and collections are deliberately **excluded**: they are shared state, not per-user data. No `encryptedFields` are declared: the registry token is sealed with `encryptField` on every write regardless of security tier, and that field declares *tier-dependent* encryption (declaring it would make the posture check falsely report the token as plaintext). As a result, minting a token needs `SECURITY_ENCRYPTION_KEY` even at the `standard` tier, which the posture check doesn't ask for. Init warns at boot when no key is ready, and minting answers `503` (`encryption_key_missing`).
-- **Account-deletion handler** — `securityRegistry.registerDeletionHandler({ id: 'builder.user-data', order: 40, … })` runs in a single `prisma.$transaction`. Since v1.33.0 it first **disowns** the subject's system blocks: their `userId`, `projectId`, `categoryId` and `collectionId` are cleared and `isEntry` is turned off. It does the same for system categories and collections (`userId` and `projectId` cleared). So shared content an admin authored survives that admin's deletion, and current admins keep managing it. Then it hard-deletes the subject's **non-system** blocks, categories and collections, their registry handle, and the component snapshots of **all** their projects (including soft-deleted ones). `order: 40` runs it before structure's handlers, because snapshots are keyed only by `projectId` and the project ids must be read before structure removes the nodes. It refuses to run without a subject id (conformance C9), is idempotent, and returns `{ action: 'hard-delete', recordsAffected }`.
-- **Personal-data export handler** (starter v2.13.0) — `securityRegistry.registerExportHandler({ id: 'builder.user-data', … })` contributes the subject's blocks, block categories, collections and registry handle to the account data export. Component snapshots (vendored shadcn source, not personal data) and the sealed registry token (a credential) are not exported.
-
-Companion modules or operators auditing the per-user data cascade can rely on this manifest to know exactly what the builder owns and removes on deletion.
+- **Data map** — `securityRegistry.register()` lists the builder's per-user tables under `dataCategories`, by their database names: `builder_block`, `builder_block_category`, `builder_block_collection`, `builder_registry_handle`, `builder_component_set`, `builder_project_registry`, and `builder_project_merge`, all `owned`. `builder_system_blocks` is `preserved`: it stands for the rows of `builder_block` that everybody shares. The native components, `builder_config`, and the app-wide component set hold nothing of a user's, so they aren't listed.
+- **Row security** — `builder_project_registry` and `builder_project_merge` are in `ownedModels` with `rowSecurity: true`, so the database itself keeps each user's rows apart. The older per-user tables have no `tenantId`, and are kept apart by the queries alone.
+- **Encrypted field** — `sealedToken` on `builder_project_registry` is declared with `always: true`, because a registry token is encrypted at every security level. Generating one therefore needs `SECURITY_ENCRYPTION_KEY` even at `standard`. Without it the builder logs a warning at startup, and generating a token answers `503` (`encryption_key_missing`). When the app moves to a new key, the reseal handler `builder.registry-token` encrypts each token again.
+- **Account deletion** — the handler `builder.user-data` (`order: 40`) first lets go of the user's **system** blocks, categories, and collections. They stay for everybody, without their author, their project, or the notes in their changelog. Then it hard-deletes the user's other blocks, categories, and collections, their handle, their registry settings and merge records, and the component snapshots of **all** their projects. It runs before structure's handlers, because it reads the user's project ids from structure. It throws without a user id, can safely run again, and returns `{ action: 'hard-delete', recordsAffected, detail? }`, where `detail` counts the shared blocks that were kept. A second handler, `builder.system-blocks`, records why those are kept.
+- **Personal-data export** — the export handler `builder.user-data` adds the user's blocks, folders, collections, registry handle, and registry settings, with the names of projects and folders instead of ids. Component snapshots (shadcn's own source) and the registry token (a credential) are left out.
 
 ---
 
 ## Structure Module Registries (Frontend)
 
-The builder integrates deeply with the Structure module's frontend registries for project detail pages.
+The builder adds to structure's project pages through its frontend registries.
 
-Every registration below is **project-only**. Each keeps `nodeTypes: '*'` (admins still control per-type visibility under *Node Types → Integrations*) and adds an `isVisible` predicate — or, for the card badge, a `null` render — for any node type that isn't the configured `projectNodeType`, since blocks and the registry resolve only for that type. The predicates are synchronous, so they read a cached copy of the type (`config/project-node-type.ts`, default `projects`). A post-auth loader registered with the starter's `shellInitRegistry` fills it, usually before the first structure page renders; the admin Settings save updates it in place. If a predicate already answered with a stale value, structure's queries are reset so its memoised tab / widget / column lists recompute.
+Everything below is **project-only**. Each registry entry keeps `nodeTypes: '*'` and adds an `isVisible` check (for the card badge, a `null` render) that hides it on any node type except the project node type. The checks are synchronous, so they read a cached copy of the type (`config/project-node-type.ts`, default `projects`). A loader registered with the starter's `shellInitRegistry` fills it after sign-in, and saving the admin setting updates it in place.
+
+<Aside type="note" title="Structure decides whether a part shows">
+Structure keeps everything a module registers **off** for a node type until it is switched on there, on the **Pages** tab of the type's editor. The builder switches on all of its parts for the `projects` type it creates, and both tabs for a type an admin picks as the project node type. The widget, badge, and column on such a type are the admin's to switch on.
+</Aside>
 
 ### Node Tab Registry
 
 Two tabs are registered for project node detail pages:
 
 **Blocks Tab** (`builder-blocks`)
-- Shows all blocks scoped to the project
-- Provides "Open in Builder" and "Delete" actions (duplication is available from the Blocks Library page / `POST /blocks/:id/duplicate`, not this tab)
-- Supports toggling global blocks visibility
-- On a shared-type node viewed by someone other than its owner, shows a read-only notice instead of block tools (blocks attach only to projects you own)
+- Shows the project's blocks and, with the **global** toggle on, the user's global blocks
+- **New block** opens the builder for this project. Each block's menu opens it in the builder or deletes it (copying is on the Blocks Library page)
+- Has the **Component sources** card (see [Per-project component snapshots](#per-project-component-snapshots))
+- Shows a read-only notice to anybody else who can open the project, because blocks can be added only to your own projects
 - Order: 45
 
 **Registry Tab** (`builder-registry`)
-- Shows the `components.json` configuration snippet for shadcn CLI
-- Displays the project's registry URL, install commands, and available blocks
-- Provides the public↔private visibility toggle and the full token lifecycle (generate/rotate, reveal, revoke). Rotate and Revoke ask for confirmation (v1.33.0)
-- **Include my global blocks** switch (v1.33.0). When it is on, the registry and the tab's block list also include the owner's global blocks, and a project block wins on a name clash
-- Owner-only: other viewers get a read-only notice; a project with no slug yet gets an explanatory alert instead of `@null` commands
+- **Access** card: public or private, **Include my global blocks**, and the token (generate, reveal, rotate, revoke). Making the registry public, adding global blocks to a public one, rotating, and revoking all ask for confirmation
+- The `components.json` snippet, install commands, and the blocks that can be installed. These need a registry handle and a project that isn't archived
+- Shows a read-only notice to anybody else who can open the project
 - Order: 46
 
 See [Private Registries](/modules/builder/private-registries/) for the full token/visibility flow.
@@ -464,28 +515,23 @@ See [Private Registries](/modules/builder/private-registries/) for the full toke
 
 **Blocks Summary Widget** (`builder-blocks-summary`)
 - Appears on the node overview page
-- Shows a compact summary with recent blocks and quick-add button (owner-only; other viewers of a shared-type project see a one-line notice)
+- Shows the number of blocks, the three latest, and a **New block** button. Anybody else who can open the project sees a one-line notice
 - Size: 2x1, Order: 40
 
 ### Node Card Extension Registry
 
 **Block Count Badge** (`builder-block-count`)
-- Small badge on node cards in list/grid views
-- Shows the number of blocks (the stored `metadata.builder.blockCount`); hidden at zero
-- Rendered with `createElement` — the component is never called as a plain function, so its hooks follow React's rules
+- Small badge on project cards with the number of blocks, hidden at zero
 - Position: badge, Order: 30
 
 ### Node Column Registry
 
 **Block Count Column** (`builder-block-count`)
-- Shows block count in table views (`sortable`, by `getSortValue`)
+- Shows the number of blocks in table views (sortable)
 - Width: 80px, Alignment: centre
-- Reads the stored `node.metadata.builder.blockCount`
 - Order: 50
 
-<Aside type="note">
-v1.32.0 removed the builder's two node actions (`builder-new-block` in `detail-header`, `builder-view-blocks` in `context-menu`) and the Blocks tab's `getBadge` — structure 1.37.x never renders those action locations or `getBadge`, so all three were dead config. The Blocks tab's own **New Block** button covers the first.
-</Aside>
+The badge and the column read the same query, `GET /api/v1/builder/projects/block-counts`, so a page of projects asks for its counts once. It answers `{ counts }`, by project id, for the user's own projects, and leaves out a project with no blocks.
 
 ---
 
@@ -495,7 +541,7 @@ The builder exports a `propertyPanelTabRegistry` that companion modules use to a
 
 **Registry file:** `config/property-panel-tab.registry.ts`
 
-Since v1.33.0 it is a [`BaseRegistry`](/starter-template/base-registry/) subclass, like the starter's own registries, so it also has `get`, `has`, `unregister`, `subscribe` and the other base methods. Two things differ from a plain `BaseRegistry`. Re-registering an id **replaces** the tab (useful for HMR or a companion that registers again), and `register()` returns `boolean`. Tabs are sorted by `order` (lower first, default **50**), and the built-in Properties tab is always first. The panel subscribes to the registry, so a tab registered after the panel mounts still appears. Each tab renders inside its own `Suspense` and error boundary, so a `React.lazy` tab code-splits and a crash stays inside that tab.
+It is a [`BaseRegistry`](/starter-template/base-registry/) subclass, like the starter's own registries, so it also has `get`, `has`, `unregister`, `subscribe` and the other base methods. One thing differs: re-registering an id **replaces** the tab (useful for HMR or a companion that registers again). `register()` returns `boolean`. Tabs are sorted by `order` (lower first, default **50**), and the built-in Properties tab is always first. The panel subscribes to the registry, so a tab registered after the panel mounts still appears. Each tab renders inside its own `Suspense` and error boundary, so a `React.lazy` tab code-splits and a crash stays inside that tab.
 
 ### Tab Props
 
@@ -517,7 +563,7 @@ import type { PropertyPanelTabProps } from '@/features/builder';
 
 propertyPanelTabRegistry.register({
   id: 'style',              // Unique identifier
-  moduleId: 'style',        // Optional: owning module, for provenance (v1.33.0)
+  moduleId: 'style',        // Optional: the module the tab comes from
   label: 'Style',           // Tab label shown in the tab bar
   component: StylePanel,    // Component receiving PropertyPanelTabProps
   order: 30,                // Optional: sort order (default 50; Properties is always first)
@@ -536,7 +582,7 @@ The builder exports a `codeGenerationRegistry` that companion modules use to hoo
 
 **Registry file:** `config/code-generation.registry.ts`
 
-Since v1.33.0 it is a `BaseRegistry` subclass, like `propertyPanelTabRegistry`: re-registering an id replaces the hook, `register()` returns `boolean`, and hooks are kept sorted by `order`. The `useCodeGeneration` hook subscribes to the registry, so a hook registered late regenerates the Code tab.
+It is a `BaseRegistry` subclass, like `propertyPanelTabRegistry`: re-registering an id replaces the hook, `register()` returns `boolean`, and hooks are kept sorted by `order`. The `useCodeGeneration` hook subscribes to the registry, so a hook registered late regenerates the Code tab.
 
 ### Hook Interface
 
@@ -544,10 +590,10 @@ Since v1.33.0 it is a `BaseRegistry` subclass, like `propertyPanelTabRegistry`: 
 interface CodeGenerationHook {
   id: string;
 
-  // Optional: owning module, for provenance (v1.33.0)
+  // Optional: the module the hook comes from
   moduleId?: string;
 
-  // Optional: run order, lower first (default 50, v1.33.0)
+  // Optional: run order, lower first (default 50)
   order?: number;
 
   // Extra import statements for the generated file
@@ -600,28 +646,26 @@ codeGenerationRegistry.register({
 
 The code generation pipeline works in three stages:
 
-1. **Imports** — the tree-walker collects component imports, then each registered hook's `getImports()` appends additional import lines
+1. **Imports** — the builder collects the component imports, then each registered hook's `getImports()` adds more import lines. An npm package they import is listed in the block's `registry-item.json`, so the app that installs the block gets it too
 2. **Component Body** — each hook's `getComponentBody()` injects code before the JSX return statement (state declarations, event handlers, etc.)
-3. **Props Transform** — during serialisation, `serializePropsWithHooks()` calls each hook's `transformProps()` on every node's props map, allowing mutation (add onClick, modify className, etc.)
+3. **Props Transform** — as each node's JSX is written, every hook's `transformProps()` is called on that node's props map in turn, so it can add `onClick`, modify `className`, and so on
 
-Since v1.33.0 all three stages apply hooks **in `order`**, lower first. Hooks with the same order keep their registration order. Before v1.33.0 they ran in import order. With one companion nothing changes, but if two companions both transform `className`, give them explicit orders. `generateFullCode(block, registry, variant?, codeGenHooks?)` takes an optional fourth argument, which defaults to the registered hooks in run order.
+All three stages apply hooks **in `order`**, lower first. Hooks with the same order keep their registration order. If two companion modules both transform `className`, give them explicit orders. `generateFullCode(block, registry, variant?, codeGenHooks?)` takes an optional fourth argument, which defaults to the registered hooks in run order.
 
 ---
 
 ## Header Toolbar
 
-The builder registers six items in the header toolbar, all visible only on the `/builder` route:
+The builder registers four items in the header toolbar, all visible only on the `/builder` route:
 
 | ID | Type | Position | Icon | Label | Order |
 |----|------|----------|------|-------|-------|
 | `builder-project-selector` | `custom` | left | — | Select project | 10 |
-| `builder-undo` | `action` | left | `Undo2` | Undo | 20 |
-| `builder-redo` | `action` | left | `Redo2` | Redo | 21 |
 | `builder-import` | `action` | left | `Upload` | Import block | 30 |
 | `builder-clear` | `action` | left | `Trash2` | Clear canvas | 31 |
 | `builder-save` | `action` | left | `Save` | Save block | 35 |
 
-Actions dispatch custom DOM events (e.g. `builder:save-request`, `builder:undo`) that the `BuilderPage` component listens for.
+Each action dispatches a DOM event on `window`. `BuilderPage` listens for `builder:import-request`, `builder:clear-request`, and `builder:save-request`.
 
 ---
 
@@ -661,23 +705,19 @@ The builder registers two sidebar navigation items:
 The builder registers a custom field in the Personal Information settings:
 
 ```typescript
-// Same fallback as the Registry tab's URLs.
-const registryDomain = import.meta.env.VITE_REGISTRY_DOMAIN || 'usefoundryui.app';
-
 personalInfoFieldsRegistry.register({
-  id: 'handle',
+  id: 'builder-registry-handle',
   type: 'custom',
-  label: 'Registry Handle',
-  description: `Claiming a handle publishes each of your projects' shadcn registries at <handle>.${registryDomain}. Registries are public until you make one private on its project's Registry tab.`,
+  label: 'Registry handle',
+  description: "A handle gives your projects an address their blocks can be installed from. …",
   order: 10,
-  storage: 'preferences',
   component: HandleField,
 });
 ```
 
-Since v1.33.0 the field is labelled **Registry Handle**. It was "Shadcn Private Registry Handle", which suggested that claiming a handle made something private. In fact, claiming a handle is what turns registry serving **on**, and every project's registry is **public by default** until it is made private on its Registry tab. The new description says so. Behaviour is unchanged.
+The field has no `storage`, because the handle isn't a profile preference. It lives in the builder's own table, and `HandleField` reads and saves it through the builder's API: `GET`, `PUT`, and `DELETE /api/v1/builder/handle`, with `GET /api/v1/builder/check-handle` to see whether a name is free. Don't read a handle from `preferences`; on the backend use `projectRegistryService.getHandle(userId)`.
 
-**Claim flow (v1.31.2+).** The `registry_handle` table is the uniqueness authority, not `preferences`. When you save a handle, `HandleField` runs `checkHandle` → `claimHandle`, which hits `PUT /handle` → `builderService.setUserHandle(userId, handle)`; the claim is atomic against `registry_handle` (DB-level uniqueness + a reserved-name denylist), and a race returns 409. Since v1.33.0, `PUT /handle` also asks for step-up at the `hardened` and `strict` tiers, and a failed availability check shows the API's own message. `preferences.handle` is kept only as a display copy. The public `/r` resolver reads the authoritative mapping through `findUserByHandle`, an indexed `registry_handle` lookup. Legacy `preferences`-only handles are copied into the table by a one-time boot migration.
+Changing or releasing a handle asks for confirmation first, because it changes the address of every registry the user has. Claiming one makes the user's public projects installable at that address. Private ones still need a token, and a registry is private until the user makes it public, unless the admin has set new registries to start public.
 
 ---
 
@@ -719,32 +759,30 @@ export {
 export { useNativeComponentsAdmin } from './hooks/useNativeComponentsAdmin';
 ```
 
-<Aside type="caution" title="Pages are no longer exported (v1.32.0)">
-The barrel no longer re-exports `BuilderPage`, `BlocksLibraryPage` or `CanvasPage`. The routes lazy-load them, and a static re-export pulled every page — and CanvasPage's full lucide runtime scope — into whichever chunk imported the barrel, defeating the code split (the same fix structure made in v1.34.20). Navigate to the routes (`/builder`, `/blocks`) instead of importing the pages.
-</Aside>
+What each hook takes and returns is in [Usage](/modules/builder/usage/).
 
-Changes in v1.33.0 to what the barrel exposes:
-
-- **Removed** (a pre-launch clean break with no deprecation period; nothing in the builder, the style or colour modules, or the host app used them): the `isContainer` and `getDefaultChildren` members of `useNativeComponents()` / `useComponentRegistry()`, and `ComponentDefinition.defaultConfig`. Instead, use `isContainerType(type, registry)` from `hooks/useBlockTree`, `registry[type]?.defaultChildren`, and each property's `default` (the catalogue never populated `defaultConfig`). `useBlockTree`'s `cloneTree`, `updateNode` and `removeNode` went too; use `updateNodeIn`, `removeNodeIn` or `structuredClone`.
-- **Type changes:** `PropertyDefinition` gained `required?: boolean` (mapped from the catalogue's `isRequired`) and lost the never-implemented `richText` and `classNameKey`. `PropertyPanelTab.order` is now optional, and both registry item types gained `moduleId?` and `order?`.
-- **Not in the barrel but importable from the registry files:** `usePropertyPanelTabs()` and `useCodeGenerationHooks()`, React hooks that re-render when a tab or hook is registered.
+- **Pages aren't exported.** The routes lazy-load them, and exporting one would pull it into every bundle that imports the barrel. Link to `/builder` and `/blocks` instead.
+- **Two more hooks can be imported from the registry files:** `usePropertyPanelTabs()` and `useCodeGenerationHooks()` return what is registered and re-render when something is added.
 
 ### Backend Exports
 
-These TypeScript interfaces are exported from the builder's backend barrel (`features/builder/index.ts`) for use by other modules:
+The builder's backend barrel (`features/builder/index.ts`) exports its services and types for use by other modules:
 
 ```typescript
 export { BUILDER_SERVICE_KEY } from './service.registration.js'; // 'builder' — the serviceRegistry key
 export { builderRoutes } from './builder.routes.js';
 export { registryRoutes } from './registry.routes.js';
-export { builderService, CONFIG_KEYS } from './builder.service.js'; // CONFIG_KEYS: builder_config key names (v1.33.0)
+export { builderService, CONFIG_KEYS } from './builder.service.js'; // CONFIG_KEYS: builder_config key names
 export { registryService } from './registry.service.js';
+export { projectRegistryService } from './project-registry.service.js';
+export { projectDataService } from './project-data.service.js';
 export { initBuilderModule } from './builder.config.js';      // called by module.registration's init
 export type {
   NativeComponentRow,
   NativeComponentProperty,
   CreateNativeComponentInput,
   BuilderBlock,
+  SharedSystemBlock,
   CreateBlockInput,
   UpdateBlockInput,
   ChangelogEntry,
@@ -752,16 +790,14 @@ export type {
   BlockCollectionRow,
   CreateCollectionInput,
   UpdateCollectionInput,
+  ProjectRegistry,
+  RegistryVisibility,
 } from './builder.types.js';
 ```
 
-Changes in v1.33.0:
-
-- `CONFIG_KEYS` is exported, with the `builder_config` key names: `PROJECT_NODE_TYPE`, `SHARED_FIELDS`, `BUILDER_STYLE`, `ICON_LIBRARY`, `PRISTINE_SOURCE_UPDATES`, the `shadcn:*` cache keys and the one-time flag keys. Read settings with `builderService.getConfig(CONFIG_KEYS.PROJECT_NODE_TYPE)`, for example.
-- `registryService.generateRegistryJson(block, projectSlug?)` now takes the **project slug** as its second parameter. Before, it took the project node's `data` object. The item's file installs to `components/<installDir>/<name>.tsx`, where the new `registryService.installDirFor(projectSlug)` returns the kebab-case form of the slug (the same as the slug for a kebab-case slug, and `foundry` if nothing survives). An old-style object argument still works, but falls back to the `foundry` folder.
-- `NativeComponentProperty` lost the never-implemented `richText` and `classNameKey`. `isRequired` and `description` remain, and the property panel now uses them.
-- `NativeComponentRow`, `BuilderBlock`, `BlockCategoryRow` and `BlockCollectionRow` are now aliases of Prisma's generated model types, so the hand-written row types are gone.
-- `builderService.getNativeComponent()` and `getAllConfig()` were removed (see [Available Service Methods](#available-service-methods)).
+- **`CONFIG_KEYS`** holds the `builder_config` key names. The settings are `PROJECT_NODE_TYPE`, `REGISTRY_STARTS_AS`, `PUBLIC_REGISTRIES_ALLOWED`, `SHARED_FIELDS`, `BUILDER_STYLE` and `ICON_LIBRARY`. The rest are the builder's own caches and flags. Read a setting with `builderService.getConfig(CONFIG_KEYS.REGISTRY_STARTS_AS)`, for example. A setting nobody has changed may have no row, so `null` is a normal answer.
+- **`registryService.generateRegistryJson(block, projectSlug?)`** builds a block's `registry-item.json`. It lists the npm packages the generated code imports under `dependencies`, and the shadcn components it uses under `registryDependencies`. The file installs to `components/<folder>/<name>.tsx`, where `registryService.installDirFor(projectSlug)` gives the folder: the project's published name in kebab-case, or `blocks` when nothing of the name is usable.
+- **`NativeComponentRow`, `BuilderBlock`, `BlockCategoryRow` and `BlockCollectionRow`** are Prisma's generated types for those tables.
 
 ---
 
@@ -769,22 +805,22 @@ Changes in v1.33.0:
 
 The builder's preview runs code: it compiles the generated JSX, the project's component snapshot and the global set at runtime with Sucrase, and executes them with `new Function`. This section says what that code can reach, and what you need if you deploy a Content Security Policy.
 
-**The preview iframe is not a security boundary.** `IframeCanvas` loads `/builder/canvas`, a route of the same app on the same origin, with `sandbox="allow-same-origin allow-scripts"`. A same-origin frame with both tokens can script `window.parent` directly, and could even remove its own sandbox. So everything the canvas compiles and runs executes **with the signed-in viewer's session**. The sandbox only stops well-behaved preview content from submitting forms, opening popups or navigating the top window. (The v1.13.0 changelog called this a sandbox, which overstated it. A correction note was added in v1.33.0.)
+**The preview iframe is not a security boundary.** `IframeCanvas` loads `/builder/canvas`, a route of the same app on the same origin, with `sandbox="allow-same-origin allow-scripts"`. A same-origin frame with both tokens can script `window.parent` directly, and could even remove its own sandbox. So everything the canvas compiles and runs executes **with the signed-in viewer's session**. The sandbox only stops well-behaved preview content from submitting forms, opening popups or navigating the top window.
 
 Treat every input the canvas runs as **trusted code**:
 
-- the user's own blocks (code generation escapes and validates what it emits; see [Changelog v1.33.0](/modules/builder/changelog/#v1330--october-2026))
-- the admin-defined catalogue (native components). `jsxTag`, property keys, `codeAlias`, the wrapper tag and `importPath` are validated on save and import. For rows stored before that, the code generator applies the same shapes and skips an unsafe tag, prop name or import path.
-- the shadcn component sources synced from `ui.shadcn.com` into the global set and project snapshots (fetched JSON is accepted only when the final host after redirects is `ui.shadcn.com`)
-- the Tailwind runtime, which since v1.33.0 is bundled from the installed `@tailwindcss/browser` (installed at 4.3.3, with the lockfile pinning the exact version) and served from your own origin, so no CDN code runs in the app
+- the user's own blocks. Code generation escapes and validates what it emits
+- the native components an admin defines. `jsxTag`, property keys, `codeAlias`, the wrapper tag and `importPath` are validated on save and import, and the code generator skips an unsafe tag, prop name or import path
+- the shadcn component sources synced from `ui.shadcn.com` into the global set and project snapshots. They are fetched from that host only, and a redirect is refused
+- the Tailwind runtime, bundled from the installed `@tailwindcss/browser` and served from your own origin, so no CDN code runs in the app
 
-**What the module enforces.** Both `postMessage` directions are pinned. The parent accepts messages only when `event.source` is the iframe's own window and `event.origin` is `window.location.origin`. The canvas accepts them only from `window.parent` on that same origin. Every `postMessage` targets `window.location.origin`, never `'*'`, so no other page or window can drive the canvas. Since v1.33.0 both listeners also drop non-object data and type-check every payload field.
+**What the module enforces.** Both `postMessage` directions are pinned. The parent accepts messages only when `event.source` is the iframe's own window and `event.origin` is `window.location.origin`. The canvas accepts them only from `window.parent` on that same origin. Every `postMessage` targets `window.location.origin`, never `'*'`, so no other page or window can drive the canvas. Both listeners also drop non-object data and type-check every payload field.
 
-**What is still open.** Real isolation means running the canvas on an origin that holds **no session**. Modules can register only auth-protected routes (`layout: 'shell'` or `'bare'`, both inside the starter's `AuthProtectedRoute`). A session-less origin would therefore redirect to login, and an opaque-origin sandbox (dropping `allow-same-origin`) would need CORS headers on the app's module chunks. This needs an **upstream starter feature**: a public, shell-less route type or a separate minimal preview entry that modules can register. Ideally it would sit on a dedicated preview origin that sets `frame-ancestors` to the app. It has been raised with the starter and is tracked on the [roadmap](/modules/builder/roadmap/#from-the-cleanup--security-audit-2026-10-13).
+**What is still open.** Real isolation means dropping `allow-same-origin`, which leaves the frame with no origin and no session of its own. Moving the canvas to a public route (`layout: 'public'`) isn't enough, because the frame would still share the app's origin. Without that origin, messages have to be checked by window only, the app's script files need cross-origin headers, and the canvas has to start without browser storage. This is tracked on the [roadmap](/modules/builder/roadmap/).
 
 ### Content Security Policy
 
-The [starter's recommended frontend CSP](/getting-started/cloudflare-edge/#step-5-set-the-frontend-csp) breaks the preview, which then hits the 15-second watchdog ("The preview didn't load"), for two reasons:
+The [starter's recommended frontend CSP](/getting-started/cloudflare-edge/#step-5-set-the-frontend-csp) breaks the preview, which then shows "The preview didn't load" after 15 seconds, for two reasons:
 
 - `frame-ancestors 'none'` refuses to frame `/builder/canvas`, even from the same origin.
 - The canvas compiles code at runtime with `new Function`, which needs `script-src 'unsafe-eval'`.
@@ -798,7 +834,7 @@ Don't loosen the app-wide policy to fix this, because that would weaken script p
    default-src 'self';
    script-src 'self' 'unsafe-eval';
    style-src 'self' 'unsafe-inline';
-   img-src 'self' data: blob:;
+   img-src 'self' data: blob: https://api.example.com https://*.googleusercontent.com;
    font-src 'self' data:;
    connect-src 'self' https://api.example.com https://*.neon.tech;
    frame-ancestors 'self';
@@ -807,13 +843,13 @@ Don't loosen the app-wide policy to fix this, because that would weaken script p
    object-src 'none'
    ```
 
-   Use the same `connect-src` as your app policy, because the canvas boots the whole app. Keep `style-src 'unsafe-inline'` on the canvas: the injected theme CSS and the Tailwind runtime's generated styles are inline `<style>` elements.
+   Use the same `connect-src` and `img-src` as your app policy, because the canvas boots the whole app. Keep `style-src 'unsafe-inline'` on the canvas: the injected theme CSS and the Tailwind runtime's generated styles are inline `<style>` elements.
 3. **The parent `/builder` page needs no change.** Its `default-src 'self'` already allows a same-origin frame.
 
-No CDN allowance is needed since v1.33.0. If you had added `https://cdn.jsdelivr.net` to `script-src` only for the builder preview, remove it.
+No CDN needs allowing.
 
 <Aside type="caution" title="unsafe-eval still matters here">
-Until the canvas moves to a session-less origin, `'unsafe-eval'` on `/builder/canvas` applies to a page that holds the viewer's session. The path-scoped policy keeps eval out of the rest of the app, but it doesn't make the canvas itself safe to run untrusted code. Once isolation lands, the canvas policy moves to the preview origin and the app keeps `script-src 'self'` with no exceptions.
+Until the canvas is isolated, `'unsafe-eval'` on `/builder/canvas` applies to a page that holds the viewer's session. The path-scoped policy keeps eval out of the rest of the app, but it doesn't make the canvas itself safe to run untrusted code.
 </Aside>
 
 ---
@@ -828,7 +864,7 @@ Here's how a hypothetical **analytics** module might integrate with the builder:
     // backend/src/features/analytics/builder-metrics.ts
     import { serviceRegistry } from '../../config/service.registry.js';
 
-    async function getProjectBlockMetrics(userId: string, projectId: string) {
+    export async function getProjectBlockMetrics(userId: string, projectId: string) {
       const builderService = serviceRegistry.get('builder');
 
       const blocks = await builderService.getBlocks(userId, { projectId });
@@ -836,27 +872,30 @@ Here's how a hypothetical **analytics** module might integrate with the builder:
 
       return {
         totalBlocks: blocks.length,
-        globalBlocks: blocks.filter(b => b.isGlobal).length,
+        systemBlocks: blocks.filter((b) => b.isSystem).length,
         collections: collections.length,
-        lastUpdated: blocks[0]?.updatedAt || null,
+        lastUpdated: blocks[0]?.updatedAt ?? null, // newest first
       };
     }
     ```
   </TabItem>
   <TabItem label="Frontend">
-    ```typescript
+    ```tsx
     // frontend/src/features/analytics/components/BuilderStats.tsx
-    import { useProjectBlocks } from '@/features/builder/hooks/useProjectBlocks';
+    import { Text } from '@/components/typography';
+    import { Spinner } from '@/components/ui/spinner';
+    import { useProjectBlocks } from '@/features/builder';
 
     export function BuilderStats({ projectId }: { projectId: string }) {
-      const { blocks, isLoading } = useProjectBlocks(projectId);
+      const { blocks, isLoading, error } = useProjectBlocks(projectId, { includeGlobal: false });
 
-      if (isLoading) return <div>Loading...</div>;
+      if (isLoading) return <Spinner />;
+      if (error) return <Text muted>{error}</Text>;
 
       return (
         <div>
-          <p>Total blocks: {blocks.length}</p>
-          <p>With code: {blocks.filter(b => b.generatedCode).length}</p>
+          <Text>Total blocks: {blocks.length}</Text>
+          <Text>With code: {blocks.filter((b) => b.generatedCode).length}</Text>
         </div>
       );
     }

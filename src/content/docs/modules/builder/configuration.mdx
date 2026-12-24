@@ -1,55 +1,52 @@
 ---
 title: Configuration
-description: Environment variables, config tables, and module initialisation for the Block Builder
+description: Environment variables, admin settings, config tables, and module initialisation for the Block Builder
 sidebar:
   order: 1
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-The Block Builder module uses a database-driven configuration system. Its one environment variable, `REGISTRY_DOMAIN`, is optional and declared for both the frontend and the backend. Private registries also need the host's `SECURITY_ENCRYPTION_KEY`. All other configuration lives in the `builder_config` table and is managed through the admin UI or API.
+The Block Builder works without any configuration. An admin changes how it behaves on its [admin page](#admin-page), and those choices are kept in the `builder_config` table. It has one environment variable of its own, `REGISTRY_DOMAIN`, which is optional. Private registries also need the app's `SECURITY_ENCRYPTION_KEY`.
 
 ---
 
 ## Environment Variables
 
-| Variable | Side | Required | Default | Description |
-|----------|------|:--------:|---------|-------------|
-| `VITE_REGISTRY_DOMAIN` | Frontend | No | `usefoundryui.app` | Domain used to build the registry install URLs shown on the Registry tab, and the domain named in the Registry Handle field's description. Override for custom domains or local development. The tab always builds `https://<handle>.<domain>` URLs. |
-| `REGISTRY_DOMAIN` | Backend | No | `usefoundryui.app` | The domain whose subdomains are user handles on the public registry: a request whose **raw `Host`** is exactly `<handle>.<REGISTRY_DOMAIN>` resolves to that handle. **Must match the frontend value.** If it is **unset or empty**, it defaults to the same `usefoundryui.app` as the frontend, so there is no disabled mode. The value is trimmed and lowercased. On any host that isn't a handle subdomain (the API's own domain, localhost, an IP), the handle comes from the `?handle=` query parameter instead. A **reserved** label (`api`, `www`, `app`, …) is never a handle — such a request falls through to `?handle=` (v1.32.0+). |
-| `SECURITY_ENCRYPTION_KEY` | Backend (host) | For private registries | — | The starter's field-encryption key (base64, 32 bytes, for example from `openssl rand -base64 32`). Registry tokens are sealed with it at **every** security tier, including `standard`, where the host's posture check doesn't ask for a key. Without a usable key, minting a token answers `503` with code `encryption_key_missing`, and init logs a warning at boot. It isn't a builder variable, so set it the way you set the host's other secrets. |
+Both are backend variables. The frontend gets what it needs from the API.
 
-The registry URL pattern is: `https://{handle}.{REGISTRY_DOMAIN}/api/v1/r/{project-slug}/{block-name}.json`
+| Variable | Required | Default | Description |
+|----------|:--------:|---------|-------------|
+| `REGISTRY_DOMAIN` | No | — | A domain whose subdomains are [registry handles](/modules/builder/private-registries/#the-handle), so `https://<handle>.<REGISTRY_DOMAIN>/api/v1/r/…` serves that person's registries. Leave it empty to use the app's own address with `?handle=`, which always works. |
+| `SECURITY_ENCRYPTION_KEY` | For private registries | — | The starter's field-encryption key (base64, 32 bytes, for example from `openssl rand -base64 32`). Registry tokens are encrypted with it at **every** security level, including `standard`, where the starter doesn't ask for a key. It isn't a builder variable, so set it the way you set the app's other secrets. |
 
-<Aside type="note">
-The module's env manifest declares `REGISTRY_DOMAIN` on both sides. The scaffold auto-prefixes every frontend env var with `VITE_`, so the frontend reads it as `import.meta.env.VITE_REGISTRY_DOMAIN`, while the backend reads `process.env.REGISTRY_DOMAIN`. The backend matches the raw `Host` header, never `req.hostname`: with `trust proxy` on, `req.hostname` honours a client-supplied `X-Forwarded-Host`, which would let one request resolve another user's registry under this URL. Registry responses add `Host` and `Authorization` to `Vary`.
-</Aside>
+Set `REGISTRY_DOMAIN` only when every subdomain of that domain reaches this app's backend over HTTPS (a wildcard DNS record and certificate), and the request arrives with its original `Host` header. The builder reads the handle from that header and never from `X-Forwarded-Host`, which a caller can set to anything.
 
 ---
 
-## Installation Prompts
+## Setup Questions
 
-The builder has **no interactive prompts** during `npx builder init`. It installs with sensible defaults and seeds configuration automatically.
+The builder asks **no setup questions** during `npx --no builder init`. It installs with sensible defaults and seeds its configuration when the app starts.
 
 ---
 
 ## Module Initialisation
 
-`initBuilderModule()` runs on **every backend start**, from the builder's gateable `init` callback in `module.registration.ts` (module contract v1.3.0). The host runs module `init`s in dependency-first order after every module has registered and before routes mount, and **skips** it when the builder is disabled — or, under a non-`warn` `MODULES_DEPENDENCY_POLICY`, when `structure` is missing or out of range. On a starter with no module registry (pre-v1.48) it runs immediately instead.
+While the builder is enabled, every backend start does three things from the `init` callback in `module.registration.ts`:
 
-The same `init` also mounts the public `/api/v1/r` registry and subscribes the builder's structure hooks (project slug assignment, duplicate/merge handling — see [Integration](/modules/builder/integration/#hooks-the-builder-listens-to)), so a **disabled builder** stops serving every project's registry and stops reacting to structure events.
+- mounts the public registry at `/api/v1/r`
+- subscribes to structure's events, so the builder's data follows its projects ([Integration](/modules/builder/integration/#hooks-the-builder-listens-to))
+- runs `initBuilderModule()` in the background
 
-Every step is idempotent and runs in its own guard — a failing step is logged and retried on the next boot without skipping the steps after it. In order:
+A **disabled builder** does none of them, so it stops serving every project's registry. When `structure` is missing or out of range, the starter's [`MODULES_DEPENDENCY_POLICY`](/starter-template/modules-feature/) decides: `fail` (the default in production) stops the app from starting, `degrade` starts it without the builder's `init`, and `warn` (the default elsewhere) runs `init` anyway.
 
-<Aside type="caution" title="Before v1.32.0 this never ran">
-Since a scaffold change in January 2026 nothing called `initBuilderModule()` — the scaffold's `hasInit` flag only exports it. Seeding, the slug lock retrofit and the first pristine sync silently never happened on hosts installed or updated after that. From v1.32.0 the module registration calls it, so the **first boot after updating** does the catch-up work below in one go. None of it rewrites a project's `updatedAt`, and the pristine sync only *adds* missing files.
-</Aside>
+Each step of `initBuilderModule()` can safely run again, and runs on its own: one that fails is logged and tried again at the next start, and the steps after it still run.
 
-### 1. Resolve the project node type
+### 1. Resolve the project type
 
-The type comes from the `projectNodeType` config. An absent row — or the `null` the old *All node types* option stored — means the `projects` default, and the row is then written as `projects` so admin settings reflect it. An admin's own choice is never overwritten. Every consumer resolves the type through one service method, `builderService.getProjectNodeType()`.
+The project type is the structure type whose entries are the builder's projects. It comes from the `projectNodeType` config row, and is `projects` when an admin hasn't chosen another. An admin's choice is never overwritten.
 
-When the type is `projects` and no live `projects` type exists anywhere, init seeds an app-level one with these defaults:
+When the type is `projects` and no such type exists, init creates an app-level one:
 
 ```typescript
 {
@@ -60,105 +57,101 @@ When the type is `projects` and no live `projects` type exists anywhere, init se
   icon: 'Briefcase',
   color: '#06B6D4',
   moduleId: 'builder',
-  rules: { isRoot: true, isHierarchical: false },
+  rules: {},
   features: { color: true },
-  // Locks the slug — it's the permanent registry namespace
-  builtInFieldConfig: { slug: { editableBy: 'system' } },
   fields: [],
   navigation: {
     mainNav: { enabled: true, order: 30 },
-    sidebarNav: { showEmpty: true },
-    pageNav: { style: 'tabs' },
+    pageNav: { style: 'tabs', builtInTabs: { overview: true } },
     listPage: { defaultView: 'grid' },
+  },
+  integrations: {
+    tabs: { 'builder-blocks': { enabled: true }, 'builder-registry': { enabled: true } },
+    widgets: { 'builder-blocks-summary': { enabled: true } },
+    cardExtensions: { 'builder-block-count': { enabled: true } },
+    columns: { 'builder-block-count': { enabled: true } },
   },
 }
 ```
 
-If an admin already created a **private** `projects` type, nothing is seeded: `structure` treats a slug as unique across the app-level and per-user rows together (it refuses an app-level type that would shadow a user's), so init logs a warning and uses that type as is. Share it in Structure admin to make it available to everyone.
+The `integrations` matter: structure shows another module's tab, widget or column on a type only where the type switches it on.
 
-Then the **slug lock** is applied to whichever type the builder actually serves — `builtInFieldConfig.slug.editableBy: 'system'` on every live row with that slug, preserving any other `builtInFieldConfig` keys. The slug is the permanent shadcn registry namespace (`npx shadcn add @slug/block`), so `structure` ignores slug changes in `updateNode` and renders the slug read-only on the create form. Changing the project node type in admin settings applies the lock (and assigns missing slugs) immediately, without a restart.
+Two situations are logged as warnings instead of being changed:
 
-### 2. Check for blocks on other node types (once — `builder:other-type-blocks-checked`)
+- **Somebody already has a private `projects` type.** It is used as it is, and nobody else has a project type until an admin shares it, renames it or picks another type.
+- **The chosen type doesn't exist.** Pick another one under **Admin → Block Builder → Settings**.
 
-Before v1.32.0 an absent or `null` `projectNodeType` meant *all node types*, so blocks could attach to any node. Only the project type serves a registry and shows the builder tabs now, so init logs which other node types still have blocks attached. If that list isn't empty, pick the right **Project Node Type** under *Admin → Block Builder → Settings*.
+### 2. Switch on the builder's parts (once)
 
-### 3. Assign missing registry slugs
+On the type the builder created, init switches on any of the parts above that nobody has switched on or off yet. It also takes off the lock that older versions put on the project's structure address. It happens once, so an admin who switches one off later isn't overruled.
 
-`structure` never *generates* a slug, so the builder assigns one: every new project gets a kebab-case slug derived from its name (made unique per user, `-2`, `-3`, … across all of the user's nodes) through a `structure.node.beforeCreate` filter. Bulk creates skip that filter, so they're covered by a `structure.node.created` listener (structure's default bulk path fires one per row) and a `structure.nodes.bulkCreated` listener (with `skipHooks`). Init backfills any project still missing a slug. The slug is written directly — structure's `updateNode` would drop it under the lock — and the node's `updatedAt` is preserved.
+### 3. Give every project its registry settings
 
-### 4. Retire pre-v1.32 registry tokens
+Each project has a row in `builder_project_registry` with its published name and visibility. The builder makes it when the project is created, and this step covers projects made while the builder was disabled. In an app updated from v1.33.1 or older, the settings those versions kept on the project's structure entry are taken over first. A registry that could be read then keeps its address and stays public, and every other project becomes private. See [Private Registries](/modules/builder/private-registries/).
 
-Every boot, init clears the **retired pre-v1.32 token keys** (`data.registryToken` / `data.registrytoken`) from project nodes. Tokens minted before v1.32.0 were never usable — the public registry wasn't reachable until then — so they are retired rather than migrated: `/api/v1/r` never reads those keys, and owners mint a new token on the Registry tab (consumers re-copy their `components.json` for the new URL anyway). The step needs no key and decrypts nothing, so it can't fail on a key-provider problem. Only project nodes are touched — another node type's own fields with those names are left alone.
+### 4. Finish merges it missed
 
-### 5. Check the registry token key (v1.33.0)
+When two projects are merged, or a merge is undone, while the builder is disabled, their blocks are moved here, oldest merge first. It runs before the next step, which would otherwise delete what is still kept under a merged project. Merges made before v1.33.2 first ran are left as the older version left them.
 
-Registry tokens are sealed with the host's field-encryption key at **every** security tier. If `getKeyProviderStatus()` reports that no key is ready, init logs a warning that private registry tokens can't be minted until `SECURITY_ENCRYPTION_KEY` (base64, 32 bytes) is configured. Minting then answers `503` (`encryption_key_missing`). Nothing is changed.
+### 5. Clean up after projects that no longer exist
 
-### 6. Migrate legacy registry handles (once — `builder:handles-backfilled`)
+This removes the blocks, categories, collections, component sources and registry settings of projects that were permanently deleted while the builder was disabled. It has three safeguards:
 
-Every user whose `preferences.handle` predates the `registry_handle` table gets a mapping row (a handle another user already holds, or one that is invalid or reserved, is skipped — the table is authoritative). Until the flag is set, an unknown handle on the public resolver falls back to scanning `user.preferences`; the resolver reads the flag from the database, so once the migration has run that unindexed scan never runs again, however far a given boot got.
+- it skips anyone who has a record hold
+- it keeps system blocks, and only detaches them from the project
+- it does nothing at all, and logs a warning, when more than half of the projects it knows are missing, because that looks like a half-restored database
 
-### 7. Backfill stored block counts (once — `builder:blockcount-backfilled`)
+### 6. Check the registry token key
 
-Writes `metadata.builder.blockCount` onto every project that has blocks, without touching `updatedAt` or firing structure hooks. The flag is set only when every write succeeded, so a failure is retried next boot. After that the count is maintained on every block write.
+If the app has no usable field-encryption key, init logs a warning that registry tokens can't be generated until `SECURITY_ENCRYPTION_KEY` is set. Nothing is changed.
 
-### 8. Sweep orphaned component snapshots (once — `builder:orphan-snapshots-swept`, v1.33.0)
+### 7. Seed the starter components
 
-Account deletions before v1.32.0 didn't erase component snapshots, so an upgraded install can hold `builder_component_set` rows whose project node no longer exists. This step deletes those rows, never the app-wide `__global__` set, and logs `{ audit: true, removed }` when it removed any. Only snapshots are swept, because they are vendored shadcn sources, not user content. Blocks, folders and collections are never swept at boot. The flag is set only after a clean run, so a failure is retried next boot.
+If the component list is empty, the builder adds a small palette so the canvas is usable out of the box. See [Seeding Components](#seeding-components).
 
-### 9. Seed the Starter Native Components
+### 8. Rename component fields with a reserved key
 
-If the `native_component` table is empty, the builder imports a starter palette so the canvas is usable out of the box — `div`, the card family (`card`, `card-header`, `card-title`, `card-description`, `card-content`, `card-footer`), `button`, `input`, `label`, `badge`, and `separator`. It only seeds when the table has no rows, so your own component edits are never overwritten. (See [Seeding Components](#seeding-components) below.)
+Older versions allowed a component field called `id`, `type` or `children`, and shipped one in the starter palette's Input. Filling it in replaced the component itself. Init gives such a field a working key, in the components and the field templates: `type` on an Input becomes `inputType` with the `codeAlias` `type`. It writes the same attribute as before. An `id` or a text that an older import stored in a block under such a key moves with it, without counting as an edit.
 
-### 10. Sync Pristine Shadcn Components
+### 9. Sync pristine shadcn components (development only)
 
-On first run (no `shadcn:builder-synced` flag), the builder fetches shadcn component source files from the official registry and writes them to `features/builder/ui/pristine/`. These pristine files power the iframe preview — they render blocks exactly as shadcn intends, regardless of any app-level customisation.
+In development, the builder downloads shadcn's own component sources at the first start and writes them to `features/builder/ui/pristine/` in the frontend. It tries any that didn't come again at each start, until all are there. The preview draws blocks with them, so blocks look the way shadcn intends whatever the app has changed in its own copies.
 
-The boot sync is **add-only**: a component whose pristine file already exists is skipped, so a checkout with committed or promoted pristine sources (say, a fresh database next to an existing repo) isn't silently rewritten. When every file is already present, the flag is set without fetching anything.
+- It only **adds** files. A component that already has a file is skipped, so committed or updated sources are never rewritten at start-up.
+- A file the app can't build with is [left out](#component-files-the-app-cant-build-with).
+- Imports between components are rewritten to the pristine folder, and shadcn's icon placeholders become real icons.
+- In production it is skipped. A production server runs a prebuilt bundle, so its previews use the component sources kept in the database.
 
-**Development only (v1.33.0).** Pristine sources are written into the frontend *source tree*, so when `NODE_ENV` is `production` this step is skipped (with a debug log). A production server runs a prebuilt bundle, and its previews use the database-backed component snapshots and global set. The admin sync and promote routes follow the same rule (see [Component Sources Tab](#component-sources-tab)).
-
-The sync:
-
-- Fetches the shadcn component index from `https://ui.shadcn.com`
-- Downloads source for each missing preview component (accordion, alert, badge, button, card, etc.)
-- Rewrites cross-component imports to use relative paths within the pristine folder
-- Resolves `IconPlaceholder` references to the configured icon library (Lucide by default)
-- Stores sync status in `builder_config` so it only runs once
-
-<Aside type="tip">
-In development you can trigger a re-sync at any time with `POST /api/v1/builder/shadcn/sync-builder` (admin only, with step-up at the `hardened` and `strict` tiers). This is useful after changing the shadcn style or icon library. In production the route answers `409`.
-</Aside>
+To download them again, use the [Component Sources tab](#component-sources-tab).
 
 ---
 
 ## Builder Config Table
 
-The `builder_config` table stores key-value JSON pairs. These are the keys used by the module. Since v1.33.0 their names are exported from the backend barrel as `CONFIG_KEYS` (`import { CONFIG_KEYS } from '../builder/index.js'`), for use with `builderService.getConfig(key)`.
+The `builder_config` table stores key-value JSON pairs. The key names are exported from the backend barrel as `CONFIG_KEYS` (`import { CONFIG_KEYS } from '../builder/index.js'`), for use with `builderService.getConfig(key)`.
 
-| Key | Description | Set By |
+| Key | Description | Set by |
 |-----|-------------|--------|
-| `sharedFields` | Reusable field template definitions | Admin UI / API |
-| `projectNodeType` | Structure node type slug the builder treats as "projects" (seeded to `projects`; an unset value also means `projects`). The single source for the `/r` registry resolver, slug assignment, block counts, the project picker and which node types show the Blocks/Registry tabs. There is no "all node types" option — the registry can only serve one type | init / Admin UI / API |
-| `builder:blockcount-backfilled` | Set once the boot-time backfill of stored project block counts has run (only when every write succeeded) | init |
-| `builder:other-type-blocks-checked` | Set once init has checked for blocks attached to non-project node types | init |
-| `builder:handles-backfilled` | Set once legacy `preferences.handle` values have been migrated into `registry_handle` (switches off the per-request preferences scan) | init |
-| `builder:orphan-snapshots-swept` | Set once init has deleted the component snapshots of projects that no longer exist (only after a clean run) | init |
-| `pristineSourceUpdates` | Result of the last **Check for source updates** run — `{ checkedAt, slugs }`, the pristine components whose registry source has changed. Since v1.33.0 the admin Native Components table reads it back on load, so its "source update available" marks survive a reload | Sync process (update check) |
-| `shadcn:index` | Cached shadcn component index | Sync process |
-| `shadcn:component:{style}:{name}` | Cached individual component source | Sync process |
-| `shadcn:builder-style` | Current shadcn style (e.g. `radix-vega`) | API (no admin UI yet) |
-| `shadcn:builder-synced` | Sync completion status | Sync process |
-| `shadcn:icon-library` | Current icon library (e.g. `lucide`) | API (no admin UI yet) |
+| `projectNodeType` | The slug of the project type (`projects` by default). Only one type can be the project type | Admin page |
+| `registryStartsAs` | Whether a new project's registry starts `private` (the default) or `public` | Admin page |
+| `publicRegistriesAllowed` | Whether anybody's registry can be public. `true` by default | Admin page |
+| `sharedFields` | The [field templates](#field-templates) | Admin page |
+| `shadcn:builder-style` | The app-wide [shadcn style](#shadcn-style) | API |
+| `shadcn:icon-library` | The [icon library](#icon-library) of downloaded sources | API |
+| `pristineSourceUpdates` | The result of the last **Check for source updates**: `{ checkedAt, slugs }` | Server |
+| `shadcn:index` | shadcn's list of components, kept for 24 hours | Server |
+| `shadcn:component:{style}:{name}` | One component's source, kept for 7 days | Server |
+| `shadcn:builder-synced` | That the pristine sources have been downloaded | Server |
+| `builder:project-parts-switched-on` | That init step 2 has run | Server |
 
-Only two keys are reachable through the generic config routes. `GET /config/:key` serves `projectNodeType` and `pristineSourceUpdates`, and `PUT /config/:key` sets only `projectNodeType` (admin only, with step-up). Shared fields, the builder style and the icon library have their own routes, and the `shadcn:*` caches and `builder:*` flags are managed by the server only.
+`GET /api/v1/builder/config/:key` serves `projectNodeType`, `registryStartsAs`, `publicRegistriesAllowed` and `pristineSourceUpdates`. `PUT` sets the first three (admin only, with step-up) and answers `400` for a value that isn't allowed. Field templates, the style and the icon library have their own routes, and nothing outside the server reads or writes the rest.
 
 ### Shadcn Style
 
-The builder supports 16 shadcn style combinations — a **base** (Radix or Base UI) paired with one of eight **styles** (Vega, Nova, Maia, Lyra, Mira, Luma, Sera, Rhea), the same set the [Style module](/modules/style/) offers. Since v1.33.0 one exported allowlist, `SHADCN_STYLES`, is checked on every route that takes a style, and anything else answers `400`:
+The builder supports 16 shadcn styles — a **variant** (Radix or Base UI) paired with one of eight looks, the same set the [Style module](/modules/style/) offers. Every route that takes a style answers `400` for anything else.
 
-| Style Key | Base | Style |
-|-----------|------|-------|
+| Style key | Variant | Look |
+|-----------|---------|------|
 | `radix-vega` / `base-vega` | Radix UI / Base UI | Vega |
 | `radix-nova` / `base-nova` | Radix UI / Base UI | Nova |
 | `radix-maia` / `base-maia` | Radix UI / Base UI | Maia |
@@ -168,48 +161,51 @@ The builder supports 16 shadcn style combinations — a **base** (Radix or Base 
 | `radix-sera` / `base-sera` | Radix UI / Base UI | Sera |
 | `radix-rhea` / `base-rhea` | Radix UI / Base UI | Rhea |
 
-If the stored builder style isn't a supported one, the builder falls back to `radix-vega`. Changing the style only persists the new style key. To regenerate the pristine components for the selected variant, run a re-sync from the admin **Component Sources** tab or `POST /api/v1/builder/shadcn/sync-builder` — setting the style does not sync automatically.
+The app-wide style is `radix-vega` until an admin sets another with `PUT /api/v1/builder/shadcn/builder-style`; there is no screen for it. Setting it downloads nothing. Fetch the preview components again afterwards, from the [Settings tab](#settings-tab) or, for the pristine files, the [Component Sources tab](#component-sources-tab).
+
+A project that has its own component sources uses their style instead. See [Per-project component snapshots](/modules/builder/integration/#per-project-component-snapshots).
 
 ### Icon Library
 
-The builder supports five icon libraries for generated code and preview rendering:
+shadcn's sources leave the icons open, and the builder fills them in as it downloads. The choice is `lucide` (the default), `tabler`, `phosphor`, `remixicon` or `hugeicons`, set with `PUT /api/v1/builder/shadcn/icon-library` (admin only, no screen).
 
-| Library | Package | Usage |
-|---------|---------|-------|
-| `lucide` (default) | `lucide-react` | Rendered through the starter's `IconRenderer` (`@/components/icon-picker`) |
-| `tabler` | `@tabler/icons-react` | Direct component import |
-| `phosphor` | `@phosphor-icons/react` | Direct component import |
-| `remixicon` | `@remixicon/react` | Direct component import |
-| `hugeicons` | `@hugeicons/core-free-icons` | Wrapper component (`HugeiconsIcon`) |
+<Aside type="caution" title="Keep it on lucide">
+Lucide is the only icon library the preview has. A downloaded component that uses icons from another one fails to load there. The code the builder generates for your blocks always imports its icons from `lucide-react`, whatever this is set to.
+</Aside>
 
-When the icon library is changed, the `IconPlaceholder` references in synced pristine components are resolved to the corresponding library's import pattern. For **lucide** (the default) this is a single `import { IconRenderer } from "@/components/icon-picker"` with `<IconRenderer icon="ChevronDown" … />`, so the snapshot type-checks in the host rather than relying on a global `IconPlaceholder`; the other libraries use per-icon (or wrapper) imports. Existing snapshots keep their old form until re-synced (see [v1.30.0](/modules/builder/changelog/)).
+### Field Templates
 
-### Shared Fields
-
-Shared fields are reusable property template definitions stored under the `sharedFields` config key. They allow you to define a property once and add it to multiple components via the admin UI, ensuring consistency across your component library.
+A field template is a property definition you can copy into several components, so the same field is set up the same way each time. Templates are stored under the `sharedFields` key and managed on the [Field Templates tab](#field-templates-tab).
 
 ---
 
 ## Native Component Registry
 
-The `native_component` model (the `builder_native_component` table since v1.33.0) is the palette of available components. It is **public** (no `userId` column) — all users share the same component definitions. Key fields:
+The `native_component` model (table `builder_native_component`) is the list of components people build blocks from. It is shared by everyone in the app, so only an admin can change it. Key fields:
 
 | Field | Description |
 |-------|-------------|
-| `type` | Unique identifier (e.g. `button`, `card-header`) |
-| `library` | Source library: `shadcn`, `primitive`, `plate`, `custom` |
-| `category` | Behaviour category. Valid values: `container`, `element`, `child`, `primitive`, `layout`. The palette surfaces Containers, Elements, Layouts and Primitives as groups (child components appear nested). (`composite` was removed in v1.31.0 — a component-made-of-blocks is now a **Collection**; see the [roadmap](/modules/builder/roadmap/)) |
-| `jsxTag` | React component name (e.g. `Button`, `CardHeader`) or dynamic tag pattern (`$icon`, `$htmlTag`) |
-| `importPath` | Where the component is imported from (e.g. `@/components/ui/card`) |
-| `parentType` | If this is a child component, which parent it belongs to |
-| `isContainer` | Whether this component accepts children |
-| `acceptsAny` | Whether it accepts any child type (vs. `allowedChildren` list) |
-| `properties` | JSON array of `NativeComponentProperty` definitions |
-| `allowedChildren` | Array of allowed child component types |
-| `defaultChildren` | Default child nodes added when this component is dropped onto the canvas |
+| `type` | Unique key (e.g. `button`, `card-header`). Blocks store it, so it can't be changed later |
+| `library` | Where the component comes from: `shadcn`, `primitive`, `plate`, `custom` |
+| `category` | `container`, `element`, `layout`, `primitive` or `child`. The first four are the palette's sections. A `child` component (**Part** on the admin page) isn't in the palette: people add it from the property panel of the component it goes inside |
+| `jsxTag` | React component name (e.g. `Button`, `CardHeader`), HTML tag, or dynamic tag (`$icon`, `$htmlTag`) |
+| `importPath` | Where generated code imports it from (e.g. `@/components/ui/card`) |
+| `parentType` | The component this one goes inside, such as `card` for `card-header` |
+| `isContainer` | Whether other components can be dropped inside it. A component in the `container` category always takes them, unless it is marked self-closing |
+| `properties` | JSON array of the fields people can set (see below) |
+| `allowedChildren` | The components suggested inside this one. It is a suggestion only: others can still be dropped in |
+| `defaultChildren` | What is already inside a new copy of the component |
 | `codeStructure` | Code generation hints: a `conditionalWrapper` (`{ tag, conditionProp, classNameProp? }`) |
 
-Since v1.33.0 the catalogue fields that are written into generated code are **validated** on save and import. `jsxTag` must be a `$prop` dynamic tag, a component or member expression (`Card`, `Foo.Bar`) or an HTML or custom-element tag. Property keys and `codeAlias` must be attribute names (`^[A-Za-z_][A-Za-z0-9_-]*$`). `conditionalWrapper.tag` must be a component or HTML tag, and `importPath` may contain only module-path characters. `type`, `jsxTag`, `category` and `label` are required strings of at most 100 characters. Rows stored before v1.33.0 are served as they are. So the frontend code generator applies the same shapes and skips an unsafe tag, prop name or import path rather than emitting it. See [JSON Import & Export → Import behaviour](/modules/builder/json-reference/#import-behaviour).
+What is written into generated code is **checked** whenever a component is saved or imported:
+
+- `type`, `jsxTag`, `category` and `label` are required, with at most 100 characters each.
+- `jsxTag` is a component or one of its members (`Card`, `Foo.Bar`), an HTML or custom-element tag, or a `$prop` dynamic tag. `conditionalWrapper.tag` is a component or HTML tag.
+- `jsxTag` has one dot at most, so `A.B.C` is refused, and the part before the dot is a component.
+- Property keys and `codeAlias` look like attribute names (`^[A-Za-z_][A-Za-z0-9_-]*$`). A key can't be `id`, `type` or `children`, which every element already has: use a key such as `htmlId` with the `codeAlias` `id`. A key can be used twice only for a Radix and a Base version of one field.
+- `importPath` has only module-path characters, and at most 200 of them.
+
+The code generator applies the same rules again and leaves out a tag, attribute or import that breaks them.
 
 ### Property Definition Fields
 
@@ -217,26 +213,24 @@ Each property in the `properties` JSON array supports these fields:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `key` | `string` | Property key stored on the node (e.g. `variant`, `label`) |
+| `key` | `string` | Property key stored in the block (e.g. `variant`, `label`) |
 | `label` | `string` | Display label in the property panel |
 | `type` | `string` | Field type: `string`, `number`, `boolean`, `select`, `icon`, `textarea`, `id`, `className` |
-| `defaultValue` | `string?` | Default value for the property |
+| `defaultValue` | `string \| number \| boolean?` | The value the component itself uses when it isn't given one. For a `number` or `boolean` field, see [Default values](/modules/builder/json-reference/#default-values) |
 | `placeholder` | `string?` | Placeholder text for the input |
-| `description` | `string?` | Help text shown under the field in the Properties panel (v1.33.0). An unlabelled boolean uses it as its label instead |
+| `description` | `string?` | Help text shown with the field in the property panel. A `boolean` with no label uses it as its label |
 | `codePlacement` | `string?` | How this field appears in generated code (see below) |
 | `codeAlias` | `string?` | JSX attribute name override (see below) |
 | `codeFormat` | `string?` | Value format in JSX output (see below) |
-| `isRequired` | `boolean?` | Shows a required marker on the field in the Properties panel (v1.33.0). A hint only: blocks still save without a value |
-| `isUnique` | `boolean?` | Auto-generates a unique value per instance |
-| `invertValue` | `boolean?` | Boolean is flipped — checked = false in code |
+| `isRequired` | `boolean?` | Shows a required marker, and writes the attribute into the code even when it has its default value. Blocks still save without a value |
+| `isUnique` | `boolean?` | Gives each new copy of the component a value of its own, such as an accordion item's `value` |
+| `invertValue` | `boolean?` | For a `boolean`: ticking it writes the attribute as `false` |
 | `variant` | `'radix' \| 'base'?` | Which shadcn variant this field belongs to (see below); omit = both |
 | `options` | `array?` | Array of `{ label, value }` for select fields |
 
-(`richText` and `classNameKey` were never implemented and were removed in v1.33.0. Stored JSON that still has them is ignored.)
-
 ### Code Generation Fields
 
-These fields control how a property appears in the generated React code. They make the code generation engine fully config-driven — no hardcoded property key or component type checks.
+These fields control how a property appears in the generated React code, so a new component needs configuration and no code.
 
 #### `codePlacement`
 
@@ -249,7 +243,7 @@ Controls **where** the property value appears in the generated JSX:
 | `'hidden'` | Not included in generated code | _(no output)_ |
 
 <Aside type="tip">
-When `codePlacement` is `'inner'`, the code generator also falls back to the property's `defaultValue` if the user hasn't explicitly set a value. So a Button with `label` defaulting to "Button" and `codePlacement: 'inner'` will generate `<Button>Button</Button>` automatically.
+Defaults work differently in the two places. An **attribute** that still has its default value is left out of the code, except `className` and a required field. **Inner** text falls back to its default, so a Button whose `label` defaults to "Button" generates `<Button>Button</Button>` before anyone types a label.
 </Aside>
 
 #### `codeAlias`
@@ -260,7 +254,6 @@ Overrides the JSX attribute name. Use this when the property key in the builder 
 |-------------|------------|--------|
 | `htmlId` | `id` | `<div id="hero">` |
 | `accordionType` | `type` | `<Accordion type="single">` |
-| `htmlFor` | `htmlFor` | `<Label htmlFor="email">` |
 
 If not set, the property key is used as the JSX attribute name.
 
@@ -275,41 +268,31 @@ Controls how the **value** is formatted in JSX:
 
 #### `variant`
 
-Only for components whose **Library** is `shadcn`. shadcn publishes each component wrapping either **Radix** or **Base UI**, and the wrapper passes props straight through — so the two accept different props. Of shadcn's 61 components, **43 wrap a different primitive**; only 17 are identical.
+Only for components whose **Library** is `shadcn`. shadcn publishes each component wrapping either **Radix** or **Base UI**, and the wrapper passes props straight through — so the two often accept different props.
 
 | Value | Meaning |
 |-------|---------|
-| _(omitted)_ | Applies to **both** — `className`, every `primitive` component, and the 17 identical ones |
+| _(omitted)_ | Applies to **both** — `className`, every `primitive` component, and components that are the same in both |
 | `'radix'` | Radix only — e.g. `asChild`, Accordion's `type` / `collapsible` |
 | `'base'` | Base only — e.g. `render`, Accordion's `multiple` |
 
-Code generation, the live preview, the property panel and the JSX importer all drop properties belonging to the other variant. The active variant resolves from the project's component set (what the preview actually compiles), falling back to the app-wide global set and then the `shadcn:builder-style` config.
-
-In the admin, a shadcn component's **Fields** tab splits into **Radix | Base** — each tab shows what a project of that variant really gets: its own fields plus the shared ones. A shared field appears under both, marked `both`.
+Code generation, the live preview, the property panel and the JSX importer all drop properties belonging to the other variant. The active variant comes from the project's own component sources, then the app-wide set, then the `shadcn:builder-style` config.
 
 <Aside type="tip">
-**Same prop, different shape?** Give each variant its own key and alias both to the shared attribute. Radix's Accordion takes `defaultValue` as a string; Base's takes an array — so that pair is `defaultValue` (radix) and `defaultValueBase` (base, `codeFormat: 'array'`), both with `codeAlias: 'defaultValue'`. This mirrors the existing `accordionType` → `type` convention, and keeps the two shapes stored separately. The field editor warns if two fields share a key.
+**Same prop, different shape?** Give each variant its own key and alias both to the shared attribute. Radix's Accordion takes `defaultValue` as a string; Base's takes an array — so that pair is `defaultValue` (radix) and `defaultValueBase` (base, `codeFormat: 'array'`), both with `codeAlias: 'defaultValue'`. This keeps the two shapes stored separately.
 </Aside>
 
 ### Seeding Components
 
-On first backend boot the init function seeds a small starter palette (`div`, the card family, `button`, `input`, `label`, `badge`, `separator`) — but **only if the `native_component` table is empty**, so it never overwrites an existing catalogue. To load a fuller set, use the **Import** tab on the admin page (recommended) or the API:
+When the component list is empty, init adds a starter palette: `div`, `button`, `input`, `label`, `badge`, `separator`, and the card family (`card`, `card-header`, `card-title`, `card-description`, `card-content`, `card-footer`). It never changes a list that has something in it. To load a fuller set:
 
 <Tabs>
-  <TabItem label="Admin UI">
-    Go to **Admin > Block Builder > Import**. Paste a JSON payload or upload a file — the builder export shape (`{ components, sharedFields }`) and the shadcn-components.json shape (`{ imports, components }`) are detected automatically. Import runs server-side in bulk and reports how many components were imported plus any per-row errors, so one malformed entry does not abort the batch. See [Admin Page](#admin-page).
+  <TabItem label="Import a file">
+    Go to **Admin → Block Builder** and choose **Import**. The dialog shows what the file would add and change before anything is saved. See [Export and Import](#export-and-import).
   </TabItem>
-  <TabItem label="JSON Import (API)">
+  <TabItem label="One at a time (API)">
     ```bash
-    # Import from shadcn-components.json format
-    curl -X POST /api/v1/builder/components/import-json \
-      -H "Content-Type: application/json" \
-      -d @shadcn-components.json
-    ```
-  </TabItem>
-  <TabItem label="Individual (API)">
-    ```bash
-    # Create or update a single component
+    # Create or update a single component (admin only)
     curl -X POST /api/v1/builder/components \
       -H "Content-Type: application/json" \
       -d '{
@@ -338,72 +321,99 @@ On first backend boot the init function seeds a small starter palette (`div`, th
   </TabItem>
 </Tabs>
 
+After adding a shadcn component by hand or through the API, fetch its source for the preview with **Fetch** on the [Settings tab](#settings-tab). An import does that by itself.
+
 ---
 
 ## Other Tables
 
-Two further Prisma models back the registry and preview features. (The block trees themselves live in `block`, `block_category`, and `block_collection` — see the [JSON Import & Export reference](/modules/builder/json-reference/).)
+The blocks themselves live in `block`, `block_category` and `block_collection`. These models back the registry and the preview:
 
 | Model (table) | Purpose |
 |-------|---------|
-| `registry_handle` (`builder_registry_handle`) | Maps a registry `handle` (lowercase `[a-z0-9-]`, 3–30 chars) to a `userId`. It's the indexed lookup that resolves the `{handle}` URL segment on the public `/api/v1/r` endpoint, and the DB-level uniqueness authority for handles. Handles saved before the table existed are copied in by the one-time boot migration ([init step 6](#6-migrate-legacy-registry-handles-once--builderhandles-backfilled)). See [Private Registries](/modules/builder/private-registries/) for the full resolver flow. |
-| `builder_component_set` | Per-project snapshot of the vendored shadcn component sources for the project's library + style, with a reserved `__global__` row for the app-wide fallback set. The preview compiles these at runtime so a project's blocks render in its exact style; a derived `baseClasses` manifest (keyed by data-slot) is rebuilt on every sync. |
+| `builder_project_registry` | One row for each project: its published name, visibility, whether global blocks are included, and the encrypted token |
+| `registry_handle` (`builder_registry_handle`) | Who holds which [registry handle](/modules/builder/private-registries/#the-handle). One for each user |
+| `builder_project_merge` | What moved when two projects were merged, so undoing the merge can put it back. The row goes when the merge is undone |
+| `builder_component_set` | The shadcn component sources a project uses, in its own style, with a reserved `__global__` row for the app-wide set. The preview compiles them, so a project's blocks look the way they will in its app |
 
-### Table names (v1.33.0)
+`builder_project_registry` and `builder_project_merge` have database row security, so a query for them runs inside `withTenantContext`.
 
-Every builder table now carries the module prefix. The Prisma **model** names are unchanged, so `prisma.block` and the other callers don't change, but five models now `@@map` onto prefixed tables:
+### Table names
 
-| Model | Table (v1.33.0+) | Table before v1.33.0 |
-|-------|------------------|----------------------|
-| `native_component` | `builder_native_component` | `native_component` |
-| `block` | `builder_block` | `block` |
-| `block_category` | `builder_block_category` | `block_category` |
-| `block_collection` | `builder_block_collection` | `block_collection` |
-| `registry_handle` | `builder_registry_handle` | `registry_handle` |
-| `builder_config`, `builder_component_set` | unchanged | unchanged |
+Every builder table starts with `builder_`. Five Prisma **models** have shorter names than their tables, so code uses `prisma.block` while the table is `builder_block`:
 
-On an existing host, `npx builder update` renames the tables **in place**, so no data is lost. Its `onPrepareDatabase` hook writes a migration `<timestamp>_builder_prefix_tables` before the scaffold snapshots the schema. The migration renames each table and its Prisma-named indexes and constraints. It is idempotent, and it renames only a table that has a builder-only column, so another module's table with the same name is never touched. The same hook then adds the `@@map` lines to your existing models, so the scaffold's own diff is empty. Commit the migration with your app so production applies it with `prisma migrate deploy`, and don't skip the schema step (`--skip-schema`) for this update. Run the builder's update **before** any other module's: every module's update runs this hook, and the host's pre-1.33 generated raw SQL names the old tables until the builder update regenerates it. A fresh install creates the `builder_*` tables directly. See the [developer workflow](/modules/builder/developer-workflow/#lifecycle-hook-onpreparedatabase) for how the hook works.
+| Model | Table |
+|-------|-------|
+| `native_component` | `builder_native_component` |
+| `block` | `builder_block` |
+| `block_category` | `builder_block_category` |
+| `block_collection` | `builder_block_collection` |
+| `registry_handle` | `builder_registry_handle` |
+
+An app that still has these tables under the model's name gets them renamed in place, with their data, by `npx --no builder update`. Read the [changelog's upgrade notes](/modules/builder/changelog/#v1330--october-2026) before that update.
 
 ---
 
 ## Admin Page
 
-The Block Builder admin page is at **Admin > Block Builder** (`/admin/block-builder`), accessible to admin users only. It has five tabs: **Native Components**, **Field Templates**, **Import**, **Component Sources**, and **Settings**.
+The Block Builder admin page is at **Admin → Block Builder** (`/admin/block-builder`), for admins only. It has the tabs **Components**, **Field Templates** and **Settings**, a **Component Sources** tab in development, and **Export** and **Import** buttons beside them.
 
-### Native Components Tab
+### Components Tab
 
-Lists all component definitions with an inline category filter (All, Containers, Elements, Layouts, Primitives). A **Check for source updates** button diffs each synced component's pristine source against the latest shadcn registry version and flags the ones that changed (with a count badge). Since v1.33.0 those marks are restored from the last stored check when the page loads. A per-row source action then opens a side-by-side **diff** (current vs latest; a failed request shows the server's error) and lets you **Promote**, which overwrites the pristine file with the latest source. Promote is development-only (`409` in production) and asks for step-up at the `hardened` and `strict` tiers. Each component is edited in a side sheet that starts fresh on every open, with three sub-tabs:
+Lists every component, with search and a category filter. A component that goes inside another is listed under it. From here you add, edit and delete components. Deleting one takes it, and anything inside it, out of everyone's blocks, so the page asks first.
 
-- **General** — Component key, label, library, category, JSX tag, import path, icon, description, parent type, and behaviour flags (accepts children, any child type, self-closing, dynamic HTML tag)
-- **Children** — Allowed children types and default template configuration
-- **Fields** — Property definitions with drag reordering. Each field shows its key, type, options count, required status, and code placement/alias at a glance. The **Required** toggle shows a marker in the Properties panel. It is a hint and doesn't block saving.
+A component is edited in a side sheet with three tabs:
 
-Saving runs the catalogue validation described [above](#native-component-registry). A component whose `jsxTag`, property keys, `codeAlias`, wrapper tag or `importPath` fails it can't be saved until the field is fixed, and the editor shows the reason.
+- **General** — key, label, library, category, JSX tag, icon, import path, description, what it **goes inside**, whether it **takes other components**, whether its tag is self-closing, and whether people can pick the HTML tag.
+- **Inside** — the components **suggested inside** it, and what a new copy **starts with**.
+- **Fields** — the properties people can set, in order. **Add field** starts a blank one or copies a field template, and a field can be saved as a template. A shadcn component's fields are split into **Radix** and **Base**, each showing what a project of that variant gets.
 
-An **Export** button downloads the current catalogue (plus field templates) as JSON, and the **Import** button opens the Import tab (below).
+Saving runs the checks described [above](#native-component-registry), and the sheet says what to fix.
+
+In development, **Check for source updates** compares every downloaded source with the latest from shadcn and marks the ones that changed. Opening a marked component's source shows both versions side by side, with a button to replace the file with the latest one.
 
 ### Field Templates Tab
 
-Manage reusable field templates (shared fields). Create a template once, then add it to multiple components to ensure consistent property definitions.
-
-### Import Tab
-
-Bulk-import components by pasting a JSON payload or uploading a file. The panel detects the payload shape automatically:
-
-- **Builder export** — `{ components: [...], sharedFields: {...} }` (or a bare `components` array), as produced by the **Export** button. Round-trips your own catalogue between environments.
-- **shadcn-components.json** — `{ imports: {...}, components: {...} }`, the `importGroup`-based format.
-
-Before importing, the panel shows a summary of the detected format and counts, and flags malformed JSON or an unrecognised shape inline. Import runs server-side in bulk (`POST /components/import` and `/components/import-json`), so a single bad row does not abort the batch, and a results report lists how many components imported plus any per-row errors. Rows that fail catalogue validation are skipped and reported. Since v1.33.0 the report also lists failures of the global preview-set sync (prefixed "Global preview set:") and counts them in the "Imported with N issues" toast.
-
-See the [JSON Import & Export reference](/modules/builder/json-reference/) for the full schema and copy-paste examples of both formats.
+Create, edit and delete [field templates](#field-templates). Adding a template to a component **copies** it, so a later change to the template doesn't change the components that already have it.
 
 ### Component Sources Tab
 
-Syncs the pristine shadcn components used by the preview from the official registry in the configured style, and shows the current sync status. See [Sync Pristine Shadcn Components](#10-sync-pristine-shadcn-components) above. Pristine files are written into the frontend source tree, so the sync is **development-only** since v1.33.0: in production `POST /shadcn/sync-builder` answers `409`. It is admin-only, takes at most 200 component names, and asks for step-up at the `hardened` and `strict` tiers.
+Shows shadcn's list of components and downloads the ones you pick into `features/builder/ui/pristine/`, replacing the files that are there. These files are part of the frontend's source code, so the tab is there in development only, and `POST /api/v1/builder/shadcn/sync-builder` answers `409` in production. Downloading is admin only, takes at most 200 components at a time, and asks for step-up.
+
+#### Component files the app can't build with
+
+The preview and the app's build load every file in that folder, so one with an import they can't find would stop both. Wherever a download starts, a component that needs an npm package the app's frontend doesn't have is left out, along with any component that needs it. The page says which package it is, for example `message-scroller: needs the npm package @shadcn/react`. Install it in the app's `frontend/` folder, then download the component again. A file that is already there stays as it is.
 
 ### Settings Tab
 
-Module-level configuration stored in the `builder_config` table. Today that is the **Project Node Type**, the structure node type the builder treats as projects. Since v1.33.0, choosing a different type opens a confirmation first. It explains that the new type's node slugs become permanent registry namespaces, and that the current type's registries stop being served (those nodes also lose their Blocks and Registry tabs) until you switch back. The setting is saved only from the confirmation. Saving it asks for step-up at the `hardened` and `strict` tiers, and is audited as `builder.projectNodeType.changed`. (The shadcn style and icon library have API routes but no admin UI yet; see the [roadmap](/modules/builder/roadmap/).)
+| Setting | What it does |
+|---------|--------------|
+| **Project type** | The structure type whose entries are the builder's projects. Changing it switches the Blocks and Registry tabs on for the new type. Entries of the old type keep their blocks, but lose both tabs and can't be installed from until you switch back |
+| **Allow public registries** | Whether anybody can make a registry public. See [Visibility](/modules/builder/private-registries/#visibility-public-vs-private) |
+| **New projects start as** | Private or public |
+| **Preview components** | **Fetch** downloads the shadcn components in the list again, so the preview can draw them, and names any it couldn't add. Use it after adding a component by hand |
+
+The page warns you when the project type no longer exists, or when its Registry tab is switched off in App Structure.
+
+Saving any of the first three is a [step-up](/starter-template/security-feature/#step-up-re-verification-sensitive-actions) action: at the `hardened` and `strict` security levels it asks for an emailed code.
+
+### Export and Import
+
+**Export** downloads the builder's configuration as one JSON file, and **Import** applies such a file to this app or another. They use the starter's shared [settings import and export](/starter-template/config-transfer/), so an import is reviewed first, either all of it is saved or none of it, and it is recorded in the audit trail. Importing asks for step-up.
+
+The file has three parts:
+
+| Part | What it holds |
+|------|---------------|
+| `components` | The component list |
+| `fields` | The field templates |
+| `settings` | The project type and the two registry settings |
+
+- Blocks, projects, handles and tokens belong to people, so they are never in the file.
+- A project type this app doesn't have is left out, with a note in the review. The rest of the file still applies.
+- After an import that changes components, the preview's sources are fetched in the background.
+
+See the [JSON reference](/modules/builder/json-reference/) for the shape of a component and its fields.
 
 ---
 
@@ -414,30 +424,29 @@ The module installs these npm packages automatically:
 | Package | Purpose |
 |---------|---------|
 | `@dnd-kit/core` | Core drag-and-drop engine |
-| `@dnd-kit/sortable` | Sortable list support for reordering children |
+| `@dnd-kit/sortable` | Sortable list support for reordering inside a component |
 | `@dnd-kit/utilities` | DnD utility functions |
-| `react-resizable-panels@^4.6.5` | Resizable panel layout (v4 API — `orientation` prop, string sizes; matches the starter's shadcn wrapper) |
+| `react-resizable-panels@^4.6.5` | Resizable panel layout (v4 API, matching the starter's shadcn wrapper) |
 | `sucrase` | Runtime JSX compilation for the iframe preview |
-| `@tailwindcss/browser@4.3.3` | The preview's Tailwind runtime (v1.33.0). Installed at 4.3.3: npm saves `^4.3.3`, the same range as the starter's `tailwindcss`, and the lockfile pins the exact version. Bundled through Vite's `?url` import as a same-origin hashed asset, so no CDN is involved. If its install is declined during `npx builder update`, the frontend build fails on `@tailwindcss/browser?url`. Run `npm install @tailwindcss/browser@4.3.3` in `frontend/` to fix it |
-| `embla-carousel-react` | Carousel support for pristine components |
-| `recharts` | Chart support for pristine components |
-| `@base-ui/react` | Base UI primitives for Base UI shadcn styles |
-| `radix-ui` | Unified Radix UI primitives (`import { X } from 'radix-ui'`) for Radix shadcn styles |
-| `cmdk` | Command-palette primitive (the `command` component) |
-| `vaul` | Drawer primitive (the `drawer` component) |
-| `react-day-picker` | Date picker (the `calendar` component) |
-| `input-otp` | One-time-passcode input (the `input-otp` component) |
-| `class-variance-authority` | `cva`, handed to snapshot components by the preview's runtime compiler (declared rather than relying on a transitive install) |
-| `@babel/parser` | JSX/TSX → AST parsing for the block importer (lazy-loaded by the import dialog only) |
+| `@tailwindcss/browser@4.3.3` | The preview's Tailwind runtime, bundled with the app so no CDN is involved. If its install is declined during `npx --no builder update`, the frontend build fails on `@tailwindcss/browser?url`. Run `npm install @tailwindcss/browser@4.3.3` in `frontend/` to fix it |
+| `@babel/parser` | Reads pasted JSX for the block importer (loaded by the import dialog only) |
+| `embla-carousel-react` | The `carousel` component |
+| `recharts` | The `chart` component |
+| `sonner` | The `sonner` component. The starter already has it |
+| `@base-ui/react` | Base UI, for the `base-*` styles |
+| `radix-ui` | Radix UI, for the `radix-*` styles |
+| `cmdk` | The `command` component |
+| `vaul` | The `drawer` component |
+| `react-day-picker` | The `calendar` component |
+| `input-otp` | The `input-otp` component |
+| `class-variance-authority` | `cva`, which shadcn's sources use for their variants |
 
 ### shadcn Components
 
-`npx builder init` runs `shadcn add` only for the components the builder's **own UI** imports from `@/components/ui/`: its panels, toolbar, admin page and structure tabs. Every entry is imported by a template:
+`npx --no builder init` runs `shadcn add` only for the components the builder's **own screens** use:
 
-`alert`, `alert-dialog`, `badge`, `button`, `card`, `checkbox`, `collapsible`, `dialog`, `dropdown-menu`, `empty`, `input`, `label`, `radio-group`, `resizable`, `scroll-area`, `select`, `separator`, `sidebar`, `skeleton`, `spinner`, `switch`, `table`, `tabs`, `textarea`, `toggle`, `toggle-group`, `tooltip`
+`alert`, `badge`, `button`, `card`, `checkbox`, `collapsible`, `dialog`, `dropdown-menu`, `empty`, `field`, `input`, `item`, `label`, `radio-group`, `resizable`, `scroll-area`, `select`, `separator`, `sidebar`, `skeleton`, `spinner`, `switch`, `table`, `tabs`, `textarea`, `toggle`, `toggle-group`, `tooltip`
 
-These are the app's own, possibly customised, copies. v1.33.0 stopped declaring `accordion`, `avatar`, `hover-card`, `popover`, `progress`, `sheet` and `slider`, which only a dead barrel used. Nothing is removed from a host that already has them.
-
-<Aside type="caution">
-The **preview** never renders through these app copies. It uses pristine copies synced from the official registry into `features/builder/ui/pristine/` (globbed by `ui/component-map.ts`), overlaid by the global component set and the project's own snapshot. So user blocks always preview with the original shadcn defaults, in the style you've configured. The old `ui/index.ts` "pristine barrel", which actually re-exported the app's copies, was removed in v1.33.0.
+<Aside type="note">
+These are the app's own copies, which it may have customised. The **preview** never uses them. It draws blocks with the pristine sources, then the app-wide set, then the project's own component sources, each replacing the one before. So blocks always preview with shadcn's own components in the chosen style.
 </Aside>
