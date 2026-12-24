@@ -1,11 +1,11 @@
 ---
 title: Database Migrations
-description: Per-module SQL and TypeScript database migrations, applied at CLI time by the migration runner
+description: A module's own data changes (SQL and TypeScript files), how they run on your computer and on a live server, and how to correct one you shipped
 ---
 
 import { Aside, Steps } from '@astrojs/starlight/components';
 
-The scaffold's **schema migrate** (an offline `prisma migrate diff` → migration file → `prisma migrate deploy`) handles the module's **schema** — the shape of its tables. It cannot express a **rename**, a **data backfill**, or any change that must run in a specific order relative to your code. That's what module migrations are for: ordered SQL and TypeScript steps the runner applies at CLI time, after the schema migrate and before your lifecycle hooks.
+The scaffold's **schema migrate** (an offline `prisma migrate diff` → migration file → `prisma migrate deploy`) handles the module's **schema** — the shape of its tables. It cannot express a **rename**, a **data backfill**, or any change that must run in a specific order relative to your code. That's what module migrations are for: ordered SQL and TypeScript steps that run after the schema migrate and before your lifecycle hooks. On your own computer, `init` and `update` run them. A [live server](#on-a-live-server) runs them with one command of its own.
 
 <Aside type="note" title="Scaffold v1.18.0+ (contract v1.2.0)">
 The runner ships in the scaffold; the host starter (v1.52.0+) reads the resulting `_module_migrations` table to show applied/pending status on its admin Modules page. Both agree on the table shape and file ordering through the synced contract, so they can never drift.
@@ -62,7 +62,14 @@ Migrations apply in **version order, then full-filename lexical order**. At an e
   }
   ```
 
-  TS migrations are transpiled and loaded **in-process** (via esbuild) — no temp files, no separate process — so the runner keeps the transaction in hand. Keep them self-contained; a migration is not the place to import your module's services.
+  Node reads the file by itself and leaves the types out (v1.32.10), because a live server has no compiler. So write it the way Node can read it:
+
+  - **Types are fine** (`interface`, `: string`, `as Row[]`). Anything that needs TypeScript to *make* code isn't: `enum`, `namespace`, and `constructor(private x)`. `init` and `update` name such a file, and a live server stops at it before it runs.
+  - **Import nothing.** Not your module's code, and no package. The file is copied into the app on its own.
+  - `sql` does two things: the tagged template, which fills in values, and `sql.unsafe(text, params)`. It has no helpers such as `sql.json()` or `sql(list)`: an object or a list is filled in like any other value (`${value}`, `= ANY(${ids})`), and goes into a JSON field as JSON. It behaves the same everywhere, because your computer now connects with the app's own `pg` package too.
+  - **Write `await` before every query.** The runner also waits for one that you started and didn't wait for. But it can't wait for other work, such as a hash of each row in a loop that nobody waits for. When such a query comes while the runner is still finishing the file, the file fails and nothing of it stays. When it comes later than that, the file is already written down as done, with only a part of its changes. The command says so and ends with exit code 1, and your module has to bring the rest in a new file. When the file has failed, nothing more of it is sent, because it would be made outside the transaction and stay.
+  - **What comes back as text:** `DECIMAL`, `BIGINT`, an interval and a point. A list of any of those, or of a choice (an enum), is a list of texts.
+  - **Dates are in UTC.** The runner sets the clock to UTC for the file, on every computer. So a date it reads and writes back stays the same moment.
 
 ## When it runs
 
@@ -71,11 +78,13 @@ The runner is wired into `init` and `update`, **after** the Prisma schema migrat
 <Steps>
 1. **Before the schema migrate**, the scaffold runs `onPrepareDatabase` for every enabled installed module (whole-schema DB prep — e.g. declaring a Postgres extension). See [Lifecycle Hooks → onPrepareDatabase](/module-starter/lifecycle-hooks/).
 2. The scaffold's schema migrate (`prisma migrate diff` → migration file → `prisma migrate deploy`) applies the schema (the tables exist).
-3. **The runner materialises any newly-shipped migration files** to `backend/prisma/module-migrations/<module-id>/`, then applies the pending ones.
+3. **The runner writes your module's files** to `backend/prisma/module-migrations/<module-id>/`, new ones and [ones you corrected](#correcting-a-file-you-shipped), and then runs what is waiting. It also keeps `run.mjs` (for a live server) and `shipped.json` (which text of each file is yours) there. **Commit the whole folder with the app.**
 4. `onInstall` / `onUpdate` run — against the fully-migrated database.
 </Steps>
 
-A migration failure **stops the run** before the hooks, so a hook never executes against a half-migrated database.
+A migration failure **stops the run** before the hooks, so a hook never executes against a half-migrated database, and the command ends with exit code 1. An app that has no database address yet gets the files, and a warning that nothing ran.
+
+When the files have to wait (no address yet, or tables that were skipped), `onUpdate` waits with them. The next `update` runs both, and the hook gets the version it was owed from. Without an address `onInstall`, `onActivate` and `onReconfigure` wait in the same way (v1.32.10).
 
 You can also run migrations on their own:
 
@@ -85,6 +94,82 @@ npx <module> migrate-db --dry-run  # list pending, apply nothing
 ```
 
 Use `migrate-db` to **resume** after a failure (fix the migration, re-run) or to preview what an update would apply.
+
+**The tables come first.** A file often looks whether a field is there before it fills it. Run too early, it would find nothing, do nothing and be recorded as done. So `migrate-db` and `run.mjs` run nothing while the app's own Prisma migrations wait, and `update --skip-schema` leaves the files for later when the module's tables changed too. The new ones aren't written into the app then either: a live server would run them without the tables.
+
+<Aside type="caution" title="After a new version of the module: update, not migrate-db">
+`migrate-db` doesn't know about a change to the tables that `update` hasn't made yet. After `--skip-schema`, use it only when the files don't need the new tables: they are recorded as done, and don't run again.
+</Aside>
+
+## On a live server
+
+<Aside type="note" title="Scaffold v1.32.10+">
+A live server has the app and no module repositories. `npx <module>` there would fetch a public npm package of the same name, made by somebody else. Never run it on a server.
+</Aside>
+
+`init` and `update` write one script into the app, for all its modules together. On the server, in the app's folder:
+
+```bash
+node backend/prisma/module-migrations/run.mjs            # run what is waiting
+node backend/prisma/module-migrations/run.mjs --dry-run  # only look
+```
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Done, or nothing was waiting |
+| `1` | Something didn't run. It says what and why. Put that right and run it again: it goes on where it stopped |
+
+Run it **after** the app's Prisma step: the files expect the tables to be there. When some of the app's own migrations haven't run on that database and a module's file waits too, it names them, runs nothing and ends with exit code 1. With `--dry-run` that is a 0.
+
+| Flag | Meaning |
+|------|---------|
+| `--dry-run` | Say what is waiting, and change nothing |
+| `--first` | Run the files before the app's own migrations. Only when one of those stopped because it needs a module's data change first, such as a new required field that a file fills |
+| `--help` | Say how it is used |
+
+Any other flag is refused.
+
+- **It needs** Node 22.18 or newer (the starter asks for a newer one already), the app's own `pg` package, and the `prisma/module-migrations` folder. No module repository, compiler or development package.
+- **Which modules:** those in `.module-manifests.json`, and those whose code is in `backend/src/features` or `backend/dist/features`. A folder left behind by a module you removed is named and passed over.
+- **In which order:** what a module needs (`depends`) comes first. When a module stops at a failure, the modules that need it aren't run, and the others are.
+- **Which database:** `DIRECT_DATABASE_URL`, then `DATABASE_URL_UNPOOLED`, then `DATABASE_URL`: from the server's environment first, then from `backend/.env`. It names the database and never shows the login.
+- **What it records** is the same as on your computer: one row for each file in `_module_migrations`, in the file's own transaction. Two servers that start it at the same moment take turns.
+
+<Aside type="caution" title="Go live one release at a time when a release removes a field">
+The Prisma step runs everything it has before any module file runs. Say release A copies an old field into a new one with a module file, and release B removes the old field. A server that goes from before A straight to B removes the field first, and the copy finds nothing. `npm run db:live` (starter v2.21.24 or later) stops there and says that saved data would be deleted. Don't agree to it: put release A live first, then B. A plain `prisma migrate deploy` doesn't ask. It deletes the field.
+</Aside>
+
+### What a file can and can't do there
+
+- **It sees every row.** The starter protects each user's rows with row security, also from the login that owns the tables, so a plain `UPDATE` would change nothing and say nothing. The runner opens the tables your file names for that one transaction, and closes them again before it ends. When the login may not do that, the file fails and isn't recorded.
+- **It has no `COMMIT`, `BEGIN` or `ROLLBACK` of its own.** Each file already runs in a transaction. An `.sql` file that has one is stopped before any of it runs. (`BEGIN … END` inside a `DO` block or a function is fine.)
+- **What it sets stays with it.** A `SET`, a `SET ROLE` or a temporary table in one file is gone before the next.
+- **What it says is shown.** If a file catches its own error and only does `RAISE NOTICE`, it counts as done, and the notice is the only sign. The runner prints it as a warning.
+
+## Correcting a file you shipped
+
+A file that turns out to be wrong for a **new** database can be corrected in place, in your module (v1.32.10). Say a later release removed a column that an old seed file still fills.
+
+1. Change the text in the module, and release a new version of it.
+2. Run the module's `update` in the app, and commit `backend/prisma/module-migrations`.
+
+| This database | What happens |
+|---------------|--------------|
+| Never ran the file | The corrected text runs |
+| Ran the old text | It carries on, and says so. What ran stays, and the file doesn't run again |
+
+This holds on your computer and on a live server, in whichever order the databases come.
+
+<Aside type="caution" title="A correction reaches only the databases that haven't run the file">
+To change data that is already there, add a **new** migration. Correct a file only when it can't run on a new database, or would do the wrong thing there.
+</Aside>
+
+**An edit by hand in the app still stops the run**, before anything changes, with the file's name and the command that puts it back. `shipped.json` is how the two are told apart: it holds the checksum of every text your module has shipped. Commit it and don't edit it.
+
+- **Every computer needs the module's new version** before its `update` is run again. A copy built with an older scaffold doesn't know `shipped.json`. It says "has changed on disk" and advises restoring the file: don't, pull and build the module instead.
+- **A file from before v1.32.10** has no entry in `shipped.json` yet. If this database ran another text of it than the app's folder has, nobody can tell a correction from an edit, and it stops. Delete the file in the app if you know that nobody edited it, and run the command again: the module then writes its own text.
+- **The first `update` on v1.32.10** can find an edit by hand only after the tables changed, because there is no `shipped.json` yet. Put the file back and run `update` again: it goes on from there.
+- When a text is replaced that nothing vouches for and that git doesn't have, a copy stays beside it as `<name>.replaced`.
 
 ## How applied state is tracked
 
@@ -103,10 +188,12 @@ _module_migrations (
 
 - **Pending** = files on disk not in the table. **Applied** = files with a row.
 - Each file applies in **its own transaction together with its bookkeeping row** — a crash can never leave a migration applied-but-unrecorded (which would re-run it) or recorded-but-unapplied.
-- The runner connects on `DIRECT_DATABASE_URL` (the non-pooled URL, preferred for DDL) from the host's `backend/.env`, falling back to `DATABASE_URL`.
+- The runner connects as the app does: `DIRECT_DATABASE_URL` (the non-pooled URL, preferred for DDL), then `DATABASE_URL_UNPOOLED`, then `DATABASE_URL`, from the environment or the host's `backend/.env`.
+- [`rename`](/module-starter/cli-reference/#rename) moves the module's folder to the new id and notes the old one in `shipped.json`, so what ran under the old id counts, on every database (v1.32.10).
+- `uninstall` removes the module's folder. The rows stay until you delete them, and the command prints how: with them still there, a later reinstall would not run the files again.
 
-<Aside type="caution" title="Migrations are append-only">
-An applied migration's file is **checksummed**. If you edit a file that has already run, the next run **fails loudly** — history diverged. Never edit an applied migration; add a new one. Materialisation is append-only too: the runner writes a migration file to the host once and never overwrites it.
+<Aside type="caution" title="Applied migrations stay as they ran">
+Each file is **checksummed**. The runner never runs a file twice, and never undoes one. An edit in the app's folder stops the run; a correction comes from the module (see [above](#correcting-a-file-you-shipped)).
 
 Checksums are **EOL-normalised** (CRLF→LF, scaffold v1.18.2+), so a Windows clone under `core.autocrlf=true` rewriting the committed files to CRLF does **not** read as an edit. The runner also pins `* text eol=lf` via a one-time `.gitattributes` in `module-migrations/`, keeping the working tree byte-stable across platforms.
 </Aside>
