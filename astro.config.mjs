@@ -61,6 +61,10 @@ export default defineConfig({
               slug: "getting-started/hosting-operations",
             },
             {
+              label: "Deployment Guide",
+              slug: "getting-started/deployment",
+            },
+            {
               label: "HTTPS",
               slug: "getting-started/https",
             },

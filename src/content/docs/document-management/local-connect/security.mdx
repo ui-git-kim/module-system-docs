@@ -1,13 +1,13 @@
 ---
 title: Security
-description: The Local Connect trust model — origin authentication on every request, the tunnel as encrypted transport, path confinement, OS-backed secret storage, deep-link safety, token rotation and what is logged
+description: The Local Connect trust model — origin authentication on every request, the tunnel as encrypted transport, path confinement, OS-backed secret storage, deep-link safety, token rotation, what is logged, who can open your files and what the web app keeps
 sidebar:
   order: 9.3
 ---
 
 import { Aside, Steps } from '@astrojs/starlight/components';
 
-This page describes what protects your folders once they are reachable through a public hostname, who is responsible for each control, and what to do when a credential leaks. It is written to be checked against, not to reassure: where a layer is missing, it says so.
+If you only want to know what happens to your files, start with [Who can open your files](#who-can-open-your-files) and [What the web app keeps](#what-the-web-app-keeps). This page describes what protects your folders once they are reachable through a public hostname, who is responsible for each control, and what to do when a credential leaks. It is written to be checked against, not to reassure: where a layer is missing, it says so.
 
 ## The trust model at a glance
 
@@ -37,7 +37,7 @@ Three facts follow from that picture:
 
 ## Origin authentication on every request
 
-When the companion registers a folder it mints a random **256-bit** token with the prefix `ulc_`, stores it in the OS secure store, and sends it to Document Management as the row's `config.token`. The module encrypts it at rest (AES-256-GCM) and never returns it in any response. On every request the module sends `Authorization: Bearer ulc_…`; the companion compares it against fixed-length digests with a timing-safe comparison **before reading a byte of the body**, and answers `401` with `WWW-Authenticate: Bearer` — destroying the socket without draining the body — when it does not match. HTTP Basic is not offered.
+The companion mints one random **256-bit** token for this computer, with the prefix `ulc_`, and stores it in the OS secure store. When it registers a folder it sends that token to Document Management as the row's `config.token`. The module encrypts it at rest (AES-256-GCM) and never returns it in any response. On every request the module sends `Authorization: Bearer ulc_…`; the companion compares it against fixed-length digests with a timing-safe comparison **before reading a byte of the body**, and answers `401` with `WWW-Authenticate: Bearer` — destroying the socket without draining the body — when it does not match. HTTP Basic is not offered.
 
 **Why authenticate at the origin rather than with Cloudflare Access?** Document Management's WebDAV adapter can send exactly one of two things: HTTP Basic credentials, or a single `Authorization: Bearer` header. It has no field for arbitrary headers, so it cannot send the `CF-Access-Client-Id` / `CF-Access-Client-Secret` pair a Cloudflare Access **service token** requires. Putting Access in front of the hostname would block the module's own requests. The earlier description on the module's security page — Cloudflare as the gatekeeper, the local server needing no authentication of its own — has been corrected accordingly; see [Security → Cloudflare and local machines](/document-management/security/#cloudflare-zero-trust-access-for-local-machines).
 
@@ -64,9 +64,11 @@ Guessing a 256-bit token is hopeless, so these limits are about load and noise:
 
 ## The tunnel as encrypted transport
 
-`cloudflared` makes an outbound HTTPS connection from your computer to Cloudflare; nothing listens on your network. The web app talks to `https://<your-hostname>/…`, Cloudflare terminates TLS at the edge and carries the request down the tunnel, and `cloudflared` hands it to `http://127.0.0.1:47831` on the same machine — plain HTTP, but never off the loopback interface.
+`cloudflared` makes an outbound HTTPS connection from your computer to Cloudflare; nothing listens on your network. The web app talks to `https://<your-hostname>/…`, Cloudflare carries the request down the tunnel, and `cloudflared` hands it to `http://127.0.0.1:47831` on the same machine — plain HTTP, but never off the loopback interface.
 
-The companion stops the tunnel deliberately when the computer sleeps or the screen locks, kills any orphaned `cloudflared` from a previous run on startup, and keeps short header and idle timeouts on the server, so a machine that is *gone* looks gone (Cloudflare 530 / error 1033) instead of leaving the web app's connection test hanging.
+**Cloudflare could read what passes.** Both halves of the way are encrypted, but the encryption ends at Cloudflare and starts again there. Every folder listing and every file the web app opens or adds therefore goes through the servers of an outside company that could read it on the way. So does the origin token, which is sent with every request and opens every shared folder until a new one is made. It is not asked to keep any of it. If you have to say which companies handle a client's files, Cloudflare belongs on that list, beside whoever runs the web app.
+
+The companion runs the tunnel only while the computer is neither asleep nor locked. It stops the tunnel deliberately otherwise, kills any orphaned `cloudflared` from a previous run on startup, and keeps short header and idle timeouts on the server, so a machine that is *gone* looks gone (Cloudflare 530 / error 1033) instead of leaving the web app's connection test hanging.
 
 ### Who provisions it, and what that trusts
 
@@ -93,7 +95,7 @@ Document Management resolves upload folders, node-type templates and stored path
 - a **realpath check** so a symlink or junction inside a shared folder cannot lead outside it. It fails closed: if the computer cannot say where a path really leads, the request is refused;
 - in-progress uploads written to a temp file beside the target and given their final name in one step that fails if the name is taken, so an existing file is never replaced and a failed upload leaves nothing behind.
 
-There is one gap in that last point. Some drives, such as most USB sticks and some network drives, cannot give a file a second name, so there the final step is a copy. If the power goes or the drive is unplugged during the copy, an incomplete new file can be left under the final name. Quitting the companion waits up to 15 seconds for a save to finish, and the activity list points out such a file at the next start. The web app was never told the upload had been saved.
+There is one gap in that last point. Some drives, such as most USB sticks and some network drives, cannot give a file a second name, so there the final step is a copy. If the power goes or the drive is unplugged during the copy, an incomplete new file can be left under the final name. Quitting the companion waits up to 15 seconds for a save to finish, and the activity list usually points out such a file at the next start. The web app was never told the upload had been saved.
 
 Refusals come in two kinds, both raised before any filesystem call. A path that tries to **leave** the shared folder — a `.` or `..` segment, a backslash, a drive letter or UNC prefix, a double-encoded escape, or a symlink or junction whose real path lands outside — is a `403`. A path that is simply **not addressable** — malformed percent-encoding, a `NUL` byte or control character, `< > : " | ? *`, a trailing dot or space, a segment over 255 characters, or a Windows reserved name — is a `400`. A path the computer cannot resolve is a `403` when permission is the reason and a `503` otherwise. Error bodies never contain filesystem paths.
 
@@ -119,37 +121,41 @@ The tunnel token is handed to `cloudflared` only through the `TUNNEL_TOKEN` envi
 A `unique-local-connect://enrol?token=…` link can be crafted by anyone. A link that named an attacker's server and was acted on silently would bind your folders to their account. So:
 
 - **Only open links from your own signed-in web app.** Never open a Local Connect link received by email, chat or from a web page you did not sign in to.
-- **The link does not name a web app, so you do.** What the web app mints carries the code and nothing else — there is no `api` parameter — so the companion shows *A web app wants to link this computer*, asks for the **Web app address**, and only spends the code when you press Link. The address is the only field worth trusting; the email and user id in the enrolment response are display-only, because a hostile server could return any values.
+- **The link does not name a web app, so you do.** What the web app mints carries the code and nothing else — there is no `api` parameter — so the companion shows *A web app wants to link this computer*, asks for the **Web app address**, and only spends the code when you press Link. The address is the only field worth trusting; the account id in the answer is only shown, because a hostile server could return any value.
 - **An address alone can never link a computer.** A code is only ever minted from a signed-in web session, so knowing where your web app lives is not enough — and the code is single-use and short-lived.
 - **The address is validated and pinned.** It must be `https`, carry no credentials, and is reduced to its origin. That includes a web app on this same computer. After enrolment the server must report the same origin or the tokens are discarded. A link that *does* carry an `api` parameter is still accepted, but it is held to the same rules and still confirmed by you.
-- **It refuses links for a different server while linked.** Changing web apps always requires an explicit Unlink first.
-- **Registration is separate.** Linking never registers folders; you do that deliberately.
+- **It refuses links for a different server while linked**, also after that web app has ended this computer's access. Changing web apps always requires an explicit Unlink first.
+- **Registration is separate.** Linking never registers folders; you do that deliberately. That holds when you move to another web app too: the storage connections of the old one are not used there, and the new one is told nothing about your folders and gets no access token until you press **Register**.
 
 ## Device tokens and revocation
 
-The device token is a non-admin credential (`role: 'user'`) issued by the starter template's device-token feature. The companion refreshes it before it expires and treats only an explicit rejection from the refresh endpoint — a `401` or `403` on refresh, or a `401` on a token it has just refreshed — as revocation; a network error or a server outage keeps you linked, leaves the **Linked** badge in place and is retried, surfacing as *Your computer is online; the web app cannot be reached right now* rather than as a sign-in failure. You revoke a device instantly from the web app's device page — the companion then shows *Access was revoked — link again*.
+The device token is a non-admin credential (`role: 'user'`) issued by the starter template's device-token feature. The companion refreshes it before it expires and treats only an explicit rejection from the refresh endpoint — a `401` or `403` on refresh, or a `401` on a token it has just refreshed — as revocation; a network error or a server outage keeps you linked, leaves the **Linked** badge in place and is retried, surfacing as *Your computer is online; the web app cannot be reached right now* rather than as a sign-in failure.
 
-**Unlinking and revoking are two different things.** Unlink, in the companion, stops this computer using its link to the web app. In this order, so that each step still has the credential the next one destroys:
+**A lost answer ends the link too, but is not called a revocation.** When the answer to a renewal gets lost on the way, for example because the computer goes to sleep, the web app may refuse the next one. The companion then stops sharing and says *The sign-in of this computer could not be renewed, because an answer from the web app was lost on the way. Link this computer again to continue.*
+
+**Removing a computer in the web app**, under **Linked devices** in its settings (newer web apps call that page **Devices and keys**), makes the web app refuse its sign-in at once. The computer itself notices at its next check-in, usually within 10 minutes. With check-ins switched off it notices the next time it connects. It then stops sharing, says that its access was revoked, and makes a new access token, so that the one the web app holds opens nothing any more. Until it has noticed, your account in the web app can still open its folders, so for a computer you no longer have, remove its storage connections there as well.
+
+**Unlinking and revoking are two different things.** Unlink, on the companion's **Connection** page, stops this computer using its link to the web app. It always ends sharing, also when the companion was still starting up. In this order, so that each step still has the credential the next one destroys:
 
 <Steps>
 
 1. Serving stops, taking your folders off the tunnel.
 
-2. A **new origin token** is minted and pushed to every registered storage connection, so the token Document Management held until that moment is dead — and the new one goes nowhere, because nothing on this computer will serve it.
+2. A **new access token** is made on this computer and sent to nobody. The one Document Management still holds opens nothing from that moment.
 
-3. The **managed tunnel is deleted** at the web app's end — the DNS record and the tunnel itself — so the hostname stops resolving to this computer instead of merely going quiet. A tunnel the app owner pinned by hand is left alone; it is theirs, not the pairing's.
+3. The **managed tunnel is deleted** at the web app's end — the DNS record and the tunnel itself — so the hostname stops resolving to this computer instead of merely going quiet. If the web app cannot be reached, unlinking goes on without this step and tells you so. A tunnel the app owner pinned by hand is left alone; it is theirs, not the pairing's.
 
 4. The device and refresh tokens are removed from the secure store, and the pairing record is cleared.
 
 </Steps>
 
-What unlink **cannot** do is revoke the device on the server: listing or revoking devices needs an interactive web session, which is deliberate — it means a stolen device token can never disturb your other computers. The device row therefore stays until you remove it yourself under **Linked devices** in the web app, and the companion says so when you unlink.
+What unlink **cannot** do is take this computer off the web app's list: that needs you, signed in to the web app, which is deliberate — it means a stolen device token can never disturb your other computers. So the companion tells you to remove the computer yourself under **Linked devices** in the web app. Unlink here first when you can. A computer you removed there first can still be unlinked here, but it can no longer sign in to have its address deleted.
 
-Your storage connections are kept on purpose, so that linking again can reuse them along with any uploads still waiting for this computer. Linking again issues a **new** tunnel and hostname, and re-registering rewrites each row's address.
+Your storage connections are kept on purpose, so that linking the same web app again can reuse them along with any uploads still waiting for this computer. [What stays afterwards](#what-stays-afterwards) has the rest. Linking again issues a **new** tunnel and hostname. When the companion starts sharing it sends each of those storage connections the new address and the new access token by itself, so you do not have to register again.
 
 ## Token rotation and compromise recovery
 
-**Rotate access token**, under **Settings → Advanced**, mints a new origin token and pushes it to every registered storage connection in one step (it asks you to confirm first). Unlink does the same rotation on its way out. Registering, or registering again, does not rotate anything — it publishes the token this computer currently holds.
+**Rotate access token**, under **Settings → Advanced**, mints a new origin token and pushes it to every registered storage connection in one step (it asks you to confirm first). A new token is also made when you unlink, when the web app ends this computer's access, and when you link it to a different web app. That one is sent to nobody until you link this computer again: the same web app gets it when sharing starts, a different one only when you register. Registering, or registering again, does not rotate anything: it publishes the token this computer currently holds.
 
 <Aside type="danger" title="Tunnel-token compromise means origin-token compromise">
 Anyone holding the tunnel token can run another `cloudflared` connector for the same tunnel. Cloudflare treats every connector as a replica and gives no guarantee which one a request reaches, so the rogue replica receives some of Document Management's requests — and because the module sends the origin token pre-emptively on every request, the first forwarded request hands it over. Rotating the origin token first is pointless while the replica is still connected: it would simply harvest the new one. Kill the tunnel first, then rotate.
@@ -159,9 +165,9 @@ The run token is issued by the web app and never shown, so the recovery is to ma
 
 <Steps>
 
-1. **Unlink this computer** on the dashboard's **Linked account** card. That deletes the tunnel at Cloudflare, which disconnects every connector, including the rogue one, and mints a fresh origin token on the way.
+1. Press **Unlink** on the **Connection** page. That deletes the tunnel at Cloudflare, which disconnects every connector, including the rogue one, and makes a fresh origin token that nobody else has. Do this while the web app can be reached: otherwise the tunnel stays.
 
-2. **Link this computer again** with a new code, and register again — choosing **Reuse** for each folder. The web app issues a brand-new tunnel with a **new hostname**, and each storage connection is re-pointed at it with the current access token.
+2. **Link this computer again** with a new code, and press **Start**. The web app issues a brand-new tunnel with a **new hostname**, and the companion points each storage connection at it, with the new access token. There is nothing to register again.
 
 3. **Rotate the access token** under **Settings → Advanced** if you want one more change of credential after everything is back up. Every storage connection in the web app then carries a token the attacker never saw.
 
@@ -183,20 +189,20 @@ Each shared folder has one of two permissions, set only in the companion: **Read
 | `DELETE`, `MOVE`, `COPY` | `403` | `403` |
 
 - **Checking the name and creating the file are one step.** A finished upload gets its name through an operation the filesystem refuses when the name exists, so of two uploads racing for one name exactly one wins, and a file you save while an upload is arriving is never overwritten.
-- **There is no code in the companion to delete, move or replace your files.** The only file it removes is its own unfinished upload, recognised by the exact name it gave it, and never from a read only folder.
+- **There is no code in the companion to delete, move or replace your files.** The only files it removes are its own: an unfinished upload, recognised by the exact name it gave it, and the empty file it makes to see whether it can write to a folder.
 - **The permission belongs to the real folder, not to how it is spelt.** A read only folder inside one that can have files added stays read only, even when it is reached through a Windows short name (`PRIVAT~1`) or a link.
-- **One switch closes them all.** **Keep every folder read only**, under **Settings → Advanced**, makes every folder read only at once, and none can be opened while it is on. Turning it off opens nothing by itself.
+- **One switch closes them all.** **Keep every folder read only**, under **Settings → Advanced**, makes every folder read only in one go, and none can be opened while it is on. Turning it off opens nothing by itself.
 
 ## What is logged
 
 The companion writes structured JSON-lines logs (one file, rotated at 5 MB, three rotations kept) that you can open from **About → Open log folder**. Logs stay on your computer; nothing is sent anywhere.
 
-**Never in the log:**
+**Kept out of the log:**
 
-- **What you keep on your computer:** file names, folder names, paths, the names of your shares, the computer's name and your email address. Call sites leave them out, and everything written is searched for them again. An error the web app sent back is logged by its status and code, not its wording, because that could name a document.
+- **What you keep on your computer:** file names, folder names, paths, the names of your shares, the computer's name and your email address. The companion leaves them out, and searches everything it writes for them once more.
 - **Tokens of any kind**, by field name, by shape (`ulc_…`, `dvc_…`, `eyJ…`) and by the `Bearer …` pattern in free text. The raw deep-link URL and process environments are not logged either.
 
-**In the log:** the app's version, when it connected and disconnected, the web app's address, this computer's public tunnel address, the account and device ids, share ids (random, such as `3f9c…`), and error codes. A copy run from source also writes one line per request, with the method, share id, status, size and duration. Which file a request was for is shown only in the **Recent activity** panel, which is kept in memory and is gone when the app closes.
+**In the log:** the app's version, when it connected and disconnected, the web app's address, this computer's public tunnel address, the account and device ids, share ids (random, such as `3f9c…`), error codes, and the reason given for a fault. When the tunnel program stops by itself, its last error lines are there too, without addresses, names or tokens. A copy run from source also writes one line per request, with the method, share id, status, size and duration. Which file a request was for is shown only on the **Activity** page, which is kept in memory and is gone when the app closes.
 
 Versions up to 0.4.0 did write file and folder names and paths to the log. The first start of a newer version deletes those old log files.
 
@@ -222,12 +228,42 @@ The app takes a new version only from the **Unique Local Connect Updates** folde
 
 - **Only a sealed version counts.** Beside the installer lies a small notice with its version, size and SHA-512, signed with an Ed25519 key. The public half is built into the app. The private half is encrypted for the Windows account that releases the app, and is never in the project.
 - **Only a newer version counts**, so an old one with a known fault cannot be put back.
-- **The installer is checked twice:** while it is copied to the app's own folder, and again right before it is run.
+- **The installer is checked twice:** once it has been copied to the app's own folder, and again before the app closes to run it.
 - **The app closes completely first.** Uploads being saved are finished, and the installer starts as the very last thing.
-- **A version that does not go in is not tried again by itself**, so a broken one cannot stop the app from opening.
+- **A version that does not go in is not tried again by itself.** The About page offers it once more.
 
 Nothing is fetched from the internet. The same seal will still protect updates if they ever come from a web page.
 
-## The residency promise
+## Who can open your files
 
-Your files never leave your computer as a copy. The web app reads a file's bytes only when a signed-in user opens, previews, downloads, hashes or ingests it, and only while you are connected; the module keeps references and *derived* artefacts, never raw content, and never caches thumbnails from an ephemeral source. The one inbound flow is delivery of uploads the web app accepted while you were away, into the folder you chose for that purpose. There is no backup, replication or restore mode, and none will be added without a separate, deliberate decision that revisits this promise.
+Only while this computer is connected, and only in the folders you share, files are opened by:
+
+- **you**, signed in to the web app;
+- **anyone you give a share link** in the web app. A share link works without signing in, for whoever has it. It can also let people send files into a folder set to **Can add new files**. The web app decides which links are allowed, and you can end a link there;
+- **the web app itself**, when it takes in a file for search or AI. If it is set up to take in new files by itself, that happens without you pressing anything.
+
+The **Activity** page shows all of them as the web app, because every request comes through it. Hidden files are shared like any other file.
+
+## What the web app keeps
+
+Your files stay on this computer and the web app opens them live. If you use a file for search or AI, the web app may keep the text it read from it. This is what it may keep, also while this computer is off:
+
+| What | How long |
+|---|---|
+| **The text it read from a file** for search or an AI assistant, as text and as search data. The text may also have gone to the AI service the web app uses. | Until you delete it in the web app |
+| **Details about your files**: name, place in the folder, size, a fingerprint (a SHA-256 code that shows whether a file has changed), and your own notes, keywords and links | Until you delete them in the web app |
+| **Uploads waiting for this computer.** A file you upload while it is off is kept whole on the web app's own storage. | Until it has been delivered here. The web app then removes its copy |
+| **Small previews of photos** | Only in the web app's memory, never stored. They go when newer ones need the room, when the storage connection is removed, or when the web app restarts |
+
+**To remove what it keeps about one file**, delete the document in the web app and then delete it from the trash there. The details go, and so does the text Document Management kept. Other parts of the web app, such as an AI assistant or a knowledge base, may have a copy of their own to delete. The file on this computer is not touched.
+
+### What stays afterwards
+
+| When you | The web app keeps | On this computer |
+|---|---|---|
+| **stop sharing a folder** | The text and the details. The storage connection, its share links and its previews go. The companion keeps the folder shared while uploads are still waiting for it | Your files |
+| **unlink** | The text, the details, waiting uploads and the storage connections, so that you can use them again. This computer's address is deleted if the web app can be reached. | Your files, your folder list and the web app's address. The sign-in is removed |
+| **uninstall the companion** | Everything, because it is told nothing. Unlink first if you are finished: otherwise this computer also stays on its list, with its address | Your files and the settings file (see [Setup](/document-management/local-connect/setup/#1-install)) |
+| **delete your account on the web app** | Document Management removes the text, the details, waiting uploads, storage connections, share links and this computer's address | Your files, also the ones the web app saved here, and the companion's settings |
+
+Files come into this computer only as uploads, into a folder where you allowed new files. There is no backup, replication or restore mode, and none will be added without a separate, deliberate decision that revisits this page.

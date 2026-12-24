@@ -920,7 +920,7 @@ The admin's choices are kept on the type in `integrations.fields[<field id>]` (a
 
 HTTP: `GET /api/v1/structure/nodes/:id/history?limit=&before=`, `GET …/history/:seq`, `POST …/history/:seq/restore`, `GET …/integrity`.
 
-**Who a version names:** a request names the user; a module writing in process (`asSource`, or `updateNodeMetadata` with its module id) names that module; Structure's own rules (write-backs, linked-record rules, one per primary scope, references taken out, merges re-pointing links), `isSystem` writes and formula recomputes are `{ id: <the user whose save caused it>, kind: 'system' }`. Your module's writes are versioned automatically: nothing to call.
+**Who a version names:** a request names the user; a module writing in process (`asSource`, or `updateNodeMetadata` with its module id) names that module; Structure's own rules (write-backs, linked-record rules, one per primary scope, references taken out, merges re-pointing links), `isSystem` writes and formula recomputes are `{ id: <the user whose save caused it>, kind: 'system' }`. What AI filled in is `{ id: <the user>, kind: 'module', module: 'ai:<module id>' }` (`ai:structure` for Structure's own fill), since v1.129.171; the page says "AI" or "AI (My Module)". Your module's writes are versioned automatically: nothing to call.
 
 **Which entries still exist (v1.89.35).** `structureService.existingNodeIds(ids, userId)` returns which of 1 to 500 ids are still entries: the caller's own rows and the global types' rows, in any status (an entry in Deleted still exists), whatever primary scope is open. Ids only, never names or data; a purged or never-existing id, or another user's row, is left out. In process only. Use it to tidy your module's links after `structure.node.purged`, whose `ids` lists at most 500 of the `count` purged, or on a periodic sweep.
 
@@ -1291,7 +1291,8 @@ import type { NodeFieldTypeRegistration } from '@/features/structure';
 | `order` | `number` | — | Position in field type picker (default 50) |
 | `inPicker` | `boolean` | — | `false`: registered (its fields still render and are checked) but not offered in the admin's type picker |
 | `component` | `ComponentType<FieldTypeRenderProps>` | ✅ | Form field component for editing |
-| `displayComponent` | `ComponentType<FieldTypeDisplayProps>` | — | Read-only display for cards/columns |
+| `displayComponent` | `ComponentType<FieldTypeDisplayProps>` | — | Read-only display: the entry's page and, since v1.129.171, cards and tables too |
+| `toText` | `(value, field) => string` | — | v1.129.171. The value in words, where only words fit: a table's text and sort, a list of values, a version's changes. Without it (or when it gives nothing) Structure uses the value's own `name`, `title` or `label` |
 | `validate` | `(value, fieldConfig) => string \| null` | — | Custom validation (return error string or null) |
 | `transformBeforeSave` | `(value) => unknown` | — | Transform value before saving to database |
 | `getDefaultValue` | `() => unknown` | — | Factory for default field value |
@@ -1301,7 +1302,7 @@ import type { NodeFieldTypeRegistration } from '@/features/structure';
 - Edit: `{ field: NodeTypeField, value: unknown, onChange: (value) => void, error?: string, disabled?: boolean, host?: FieldTypeHost }`
 - Display: `{ field: NodeTypeField, value: unknown, host?: FieldTypeHost }`
 
-`host` is the entry the field is on: `{ allData?, formulaContext?, sectionHostId?, newSection?, outsideSections?, isAdmin?, canEdit? }` (its values, the entry itself, the node whose primary scope its reads keep to, and whether the viewer may edit it).
+`host` is the entry the field is on: `{ allData?, nodeId?, formulaContext?, sectionHostId?, newSection?, outsideSections?, isAdmin?, canEdit? }` (its values, its id (v1.129.171), the entry itself, the node whose primary scope its reads keep to, and whether the viewer may edit it).
 
 ### NodeTypeRegistry (Database-Synced)
 
@@ -1640,6 +1641,57 @@ const lists = await structure.readTogether(() =>
 - **Announcements:** `structure.node.updated` fires for each entry in the order given. What a rule changes in a linked entry, and what formulas work out, comes after them.
 - **Check the method is there** (`typeof structure.bulkUpdateNodes === 'function'`) if your module also runs with an older Structure.
 
+### What AI worked out keeps Last changed (v1.129.171+)
+
+When your module's AI fills an entry's fields, the entry shouldn't read as changed today. Give `updateNode` or `bulkUpdateNodes` your module's id as `asAi`:
+
+```typescript
+await structure.updateNode(
+  nodeId,
+  userId,
+  { data: { due: '2026-03-01', kind: 'letter' } },
+  { isSystem: true, asAi: 'my-module' }
+);
+```
+
+- **Last changed stays as it was,** also when formulas in the same entry read the new value.
+- **History names the AI:** "Changed by AI (My Module)". The change is a version like any other, and can be restored.
+- **`structure.node.updated` fires** with `source: 'ai-fill'`. Go by it, not by `updatedAt`, if you keep a copy of an entry or embed its text: its values can now change while its date doesn't.
+- **Other entries still get a new date:** one whose formula reads the value, or one a link field writes back to.
+- **Fields only.** `input` may hold `data` and nothing else, on an entry, not a connection; anything else is a `400`. In process only: a request with `asAi` is refused.
+- **For a field filled by AI** use [`aiFill.save`](#fields-filled-by-ai-a-module-that-fills-some-entries-itself-v112986), which does this by itself.
+- **`fillListFromText`** takes `asAi` too, for a list of wording. A list that makes entries changes nothing on the entry it is on.
+
+### Fill a list from text (v1.129.170+)
+
+`fillListFromText` puts written text into an entry's empty Assembled list, for a module that finds the list in a document. Structure reads the text as [Paste text](/modules/structure/fields/#paste-text-v1129150) does and saves it as the list's own editor does. It is for other modules' server code, with no HTTP route.
+
+```typescript
+const structure = serviceRegistry.get('structure');
+
+const { items, leftOut, problem } = await structure.fillListFromText(
+  nodeId,
+  fieldId, // the Assembled list field
+  userId,
+  '1. Welcome\n2. Apologies\n(a) from the team',
+  { isSystem: true }
+);
+// items: [{ id: 'cm3…', number: '1.', text: 'Welcome' }, { id: 'cm4…', number: '2.', text: 'Apologies' }]
+```
+
+| Answer | What it holds |
+|--------|---------------|
+| `items` | Each entry made, in the list's order: its `id`, its `number` as the list shows it (`1.`, `(a)`, `Part I`), and its words. In a list of wording, each top item, with `id: null`. Headings and sub-items are in the list but not here |
+| `leftOut` | How many lines didn't go in: longer than an item can be (5,000 characters), past the 400 lines one call takes, or with no level to go in |
+| `problem` | Set only when the save stopped part way. `items` then holds what was made |
+
+- **Give one line for each item.** Take out page numbers and join wrapped lines first. The text's own numbers and letters say what goes under what. A level with typed numbers keeps the text's own.
+- **Only an empty list is filled.** One with an entry, item, heading or note in it is refused, and so is a frozen one. It is checked again as the save starts, in case someone added something meanwhile.
+- **Refusals throw,** with nothing written: those two, text with nothing the list can take, and entries with a required field that no value rule fills in (the message names the field; a default value is the create form's and doesn't count).
+- **Each new entry is like any other:** its name, history, hooks and formulas, and Structure asks [who fills its fields filled by AI](#fields-filled-by-ai-a-module-that-fills-some-entries-itself-v112986).
+- **`options`** are `{ isAdmin, isSystem }`, with `valueSectionId` for a list kept apart in each primary scope.
+- **Check the method is there** (`typeof structure.fillListFromText === 'function'`) if your module also runs with an older Structure.
+
 ### Who is asking (v1.129.122)
 
 What the service registry gives you as `structure` is the service with one step in front of each read that hands over entries. Say in the read's options what it is for:
@@ -1673,8 +1725,8 @@ v1.129.118. An admin can switch **Keep out of AI** on a field, or on a type for 
 | Read | With `purpose: 'ai'` |
 |------|----------------------|
 | `getNode`, `getNodeBySlug` | 404 for an entry of a kept-out type; otherwise the entry without its kept-out fields (a field group's own too) and without its secrets |
-| `listNodes` (options) | No kept-out type's entries (the total counts without them); each row without its kept-out fields. `search` is refused (it would match a kept-out value), and so is a `dataFilters` entry or `dataSortField` on a kept-out field |
-| `resolveTemplate`, `evaluateFormula`, `matchesCondition`, `evaluateRules` (`RecordReadOptions`) | A kept-out field reads as blank, on the entry and through every `{ref->field}`; a kept-out type's entries are not read. A condition that names a kept-out field is refused |
+| `listNodes` (options) | No kept-out type's entries (the total counts without them); each row without its kept-out fields. `search` is refused (it would match a kept-out value), and so is a `dataFilters` entry, `dataSortField` or `where` on a kept-out field, or a `where` with a `{token}` that reads one (v1.129.171) |
+| `resolveTemplate`, `evaluateFormula`, `matchesCondition`, `evaluateRules` (`RecordReadOptions`) | A kept-out field reads as blank, on the entry and through every `{ref->field}`; a kept-out type's entries are not read. `resolveTemplate` and `evaluateFormula` name the tokens held back, in `keptOut` (v1.129.171). A condition that names a kept-out field is refused, and since v1.129.171 one whose value reads one through a `{token}` |
 | `searchEntries`, `getEntryText` | No kept-out type's entries, a `where` on a kept-out field refused, no hit that stands only on a kept-out value, the text without kept-out fields; a linked entry of a kept-out type is named "an entry kept out of AI" |
 | `getNodeContext` | The entry for AI, and no connection to an entry of a kept-out type |
 | `getNodeNames`, `getConnectionsForNodes`, `searchNodes` (v1.129.122) | No entry of a kept-out type, and no connection that has one at either end; a found entry without its kept-out fields |
@@ -1686,6 +1738,7 @@ const { text } = await structure.resolveTemplate(nodeId, template, userId, { pur
 const hits = await structure.searchEntries(userId, words, { purpose: 'ai', withText: true });
 ```
 
+- **What `keptOut` holds (v1.129.171).** Each token as you wrote it that reads a kept-out field, a secret, or an entry of a kept-out type, whether the field has a value or not. It is absent when there is none. Tell the model the value was held back, or it may take a blank for an answer. In a formula, a function an admin wrote isn't looked into, and `nodes('type')` over a kept-out type gives none without being named.
 - **The embeddings service applies it without being asked.** It is for AI. For an entry of a kept-out type, every search, `getNodeChunks`, `nodeSimilarity` and `listChunksNeedingEmbedding` leave it out, and `setNodeEmbedding`, `replaceNodeChunks`, `setChunkEmbedding` and `setChunkEmbeddings` store nothing new (the last two since v1.129.165). `listNodesNeedingEmbedding` lists no kept-out type and hands each entry without its kept-out fields.
 - **A switch deletes nothing (v1.129.120).** What was embedded or chunked before stays stored, unread while the type is kept out, and is found again when it is switched back on. (v1.129.118 and v1.129.119 cleared it. An engine that makes it only while it processes a document would never have made it again.) If you embed text built from an entry's fields, build it from a read for AI: Structure can't see a field's value inside the text it is given.
 - **Reading another way?** `getKeptOutOfAi(userId)` returns `{ types, fields }`: the types kept out whole (a type based on one included) and each other type's kept-out field ids (a field group's own as `group.field`).
@@ -2256,7 +2309,7 @@ const { values: members, more } = await structureService.getFieldValues('team', 
 
 - **Reading a value.** Every read returns a link as stored: `getNode`, `listNodes`, the record reads, hook payloads and the public REST API. Use `recordLinkId` to tell a link from a typed value or text, and `getNodeNames` (with `badges: true` for a person's view) to show names. In a merge template `{field}` gives the name and `{field->x}` reads through the pick; in a formula a bare `{field}` stays the link, so `nodes({field})` reads the entries (see [A select's picks of records](/modules/structure/merge-fields/#a-selects-picks-of-records-v1550)).
 - **Writing a value.** An in-process write is checked as a form's is: a link must name an entry the writer can read, of a source's types, matching its filter and scope, inside the primary scope wall, or (v1.58.0) be linked in a "Values already entered" entry's reference field on a readable entry in its scope. Only the values a write changes are checked. A system write (`isSystem: true`) skips those checks but is still held to what the field's sources can give at all, and to 100 picks a field.
-- **`getFieldValues(slug, userId, { field, q?, scope?, store?, entryId?, sectionHostId?, newSection? }, { isAdmin?, valueSectionId? })`** returns `{ values: Array<{ value: string; count: number; label?: string }>; more?: boolean }`, at most 200, the most used first, read under the caller's rights, the primary scope wall, the current primary scope and the scope. The host is the entry (`entryId`; `parentId` went in v1.129.110), else a new entry of the primary scope node type (`newSection`), else a new entry in `sectionHostId`'s primary scope. Since v1.58.0 `field` may be a top-level `node-reference` field, with `store: 'link' | 'text'` (required for one): the entries it links to, the most linked first, then A to Z, each `{ value: 'node:<id>', label, count }` or, for `'text'`, `{ value: name, count }`, with `more` when there are others (the bounds are under [Values already entered](/modules/structure/configuration/#values-already-entered-v1550)). `400` for a field that is neither a top-level text field nor a reference field of the type (a secret never is), a `store` on a text field, or none on a reference field; `404` for a type or host the caller can't read. HTTP: `GET /types/:slug/field-values`.
+- **`getFieldValues(slug, userId, { field, q?, scope?, store?, entryId?, sectionHostId?, newSection? }, { isAdmin?, valueSectionId? })`** returns `{ values: Array<{ value: string; count: number; label?: string }>; more?: boolean }`, at most 200, the most used first, read under the caller's rights, the primary scope wall, the current primary scope and the scope. The host is the entry (`entryId`; `parentId` went in v1.129.110), else a new entry of the primary scope node type (`newSection`), else a new entry in `sectionHostId`'s primary scope. Since v1.58.0 `field` may be a top-level `node-reference` field, with `store: 'link' | 'text'` (required for one): the entries it links to, the most linked first, then A to Z, each `{ value: 'node:<id>', label, count }` or, for `'text'`, `{ value: name, count }`, with `more` when there are others (the bounds are under [Values already entered](/modules/structure/configuration/#values-already-entered-v1550)). Since v1.129.169 `field` may also be a select or multiselect that [offers what's typed](/modules/structure/fields/#add-whats-typed-to-the-options-v1129169): the caller's own typed answers, without the ones that are options. `400` for a field that is neither a top-level text field nor a reference field of the type (a secret never is), a `store` on a text field, or none on a reference field; `404` for a type or host the caller can't read. HTTP: `GET /types/:slug/field-values`.
 - **`getConnectionFieldValues(slug, userId, { field, q?, scope?, store?, sectionHostId? })`** (v1.129.49) reads **Connections of this type** for a connection type's own select: the distinct values of one of the type's own fields on the caller's own connections of the type, in the same answer shape. `scope` is `'section'` or `'any'`; `store` is for a link field. A connection with an end of a type the caller may not read is left out, unless the caller is an admin. HTTP: `GET /connection-types/:slug/field-values`.
 - **Deleting, moving and copying.** A link is a reference to the delete-and-keep and assign strips, the move wall, the duplicate's remap and the formula recompute, so a module needs nothing of its own for them. With **Also connect the chosen entries**, the connections come from the same machinery as a reference field's: see [Reference Field Connections](#reference-field-connections-v1460).
 - **The shared rules.** `structure.option-sources.ts` on the server and `utils/option-sources.ts` in the browser are one source: `recordLinkValue`, `recordLinkId`, `recordLinkIdsIn`, `isRecordLinkValue`, `withoutRecordLinks`, `remapRecordLinks`, `selectValueItems`, `optionSourcesOf`, `hasOptionSources`, `holdsRecordLinks`, `recordLinkTypes`, `connectsRecordLinks`, `optionListEntries`, `splitOptionList`, `optionSourcesProblem`, `suggestFromProblem`, `optionSourceFieldsProblem`, `optionScopeLabel` and `optionSourceSummary`, and since v1.58.0 `usedValuesStore`, `usedValuesReadsRecords`, `usedValueSourcesOf`, `usedValueLinkSourcesOf`, `optionSourceStoresLink`, `optionSourceStoresText`, `optionSourceConnects`, `valuesFieldKind` and `usedValuesTargetProblem` (from the file itself, not the utils barrel), with `RECORD_LINK_PREFIX` (`'node:'`), `MAX_OPTION_SOURCES`, `USED_VALUES_LIMIT`, `RECORD_SOURCE_PAGE` and `SUGGESTION_FIELD_TYPES`. The browser's `@/features/structure/utils` re-exports the most used of them. On the server they are Structure's own file, not on the service: importing it from another module crosses the boundary the [import rule](#accessing-structure-data-via-service-registry) guards. A link is plain text (`'node:'` and the id), so a module can also read and write it without the helpers.
@@ -2423,8 +2476,8 @@ A module can work out Structure's merge templates, formulas and conditions on th
 
 | Method | What it does |
 |--------|--------------|
-| `resolveTemplate(nodeId, template, userId, options?)` | A merge template for one entry, as `{ text, empty }`: the text, and the tokens that came out blank |
-| `evaluateFormula(nodeId, expression, userId, options?)` | A formula for one entry, as `{ value, text }` |
+| `resolveTemplate(nodeId, template, userId, options?)` | A merge template for one entry, as `{ text, empty }`: the text, and the tokens that came out blank. In a read for AI, `keptOut` too (v1.129.171) |
+| `evaluateFormula(nodeId, expression, userId, options?)` | A formula for one entry, as `{ value, text }`. In a read for AI, `keptOut` too (v1.129.171) |
 | `matchesCondition(nodeId, condition, userId, options?)` | Whether a condition in the `visibleWhen` grammar holds for one entry. A value in it may hold `{tokens}` read from the entry, so one field can be compared with another |
 | `listNodes(userId, { types, where }, options?)` | The entries of some types whose data matches a condition, a page at a time with how many match. With `withinSectionOf`, the results keep to what that entry may reference, and `{tokens}` in `where` read it. See [One read for every list](#one-read-for-every-list-v1129155) |
 | `getMergeFieldSchema(nodeType, userId, options?)` | A type's merge-field tokens, for an editor's **Insert field**, with every secret left out |
@@ -2661,7 +2714,7 @@ structure?.aiFill.registerProvider({
 });
 ```
 
-`trigger` is `create`, `change:<field id>` or `refresh`. Run the type's own operation (`aiFields.fill.operation`) so the result doesn't depend on which modules are installed, and keep the type's **When a person changes a filled field**. `structureService.aiFill.run({ nodeId, trigger, actorId, ownerId })` runs Structure's own fill in process; `unregisterProvider(id)` takes yours off.
+`trigger` is `create`, `change` (anything in the entry, v1.129.167), `change:<field id>` or `refresh`. Run the operation of the fill in effect on the type (`resolved.aiFill.operation`: its own set-up's or, since v1.129.167, its field template's) so the result doesn't depend on which modules are installed, and keep the type's **When a person changes a filled field**. `structureService.aiFill.run({ nodeId, trigger, actorId, ownerId })` runs Structure's own fill in process; `unregisterProvider(id)` takes yours off.
 
 **Saving what your AI made (v1.129.129).** `updateNode` refuses a change to a field filled by AI, whoever asks. A registered provider saves its values with `aiFill.save`:
 
@@ -2686,7 +2739,7 @@ const { filled, skipped, refused, reason } = await structure.aiFill.save({
 - Give each value as AI gave it. Structure fits it to its field: text cut to the longest allowed, a Select's option by its label or value, a list or a comma-separated text for several, tags cleaned.
 - Use it for every field filled by AI, one people can change included. Through `updateNode` such a value counts as typed by a person, and no fill touches it again.
 - The type's **Fill them** switch is about Structure's own fill, and `save` doesn't need AI Core. Your module has its own switch.
-- It writes those fields alone, with a version of the entry, works out what reads them, and fires `structure.node.updated` with `source: 'ai-fill'`.
+- It writes those fields alone, with a version of the entry, works out what reads them, and fires `structure.node.updated` with `source: 'ai-fill'`. The entry's **Last changed** stays as it was, and its history names your module's AI (v1.129.171).
 - Don't claim `refresh`: that is a person pressing **Fill fields by AI**, Structure's own.
 
 ### Field Sources (v1.82.0+)
@@ -2979,7 +3032,7 @@ A node type can be based on other types (`superClasses`) and inherits their fiel
 | `isSubtypeOf(subSlug, superSlug, userId)` | `true` when `subSlug` *is* `superSlug` or is based on it, directly or through another |
 | `expandTypeSlugs(slugs, userId)` | Expands a slug list to each slug plus the types based on it, deduped — the helper behind `listNodes`' `includeSubtypes` option |
 
-`getNodeType` / `listNodeTypes` responses now also carry the raw `superClasses` and a read-only `resolved` key (`{ fields, features, ancestors }`) with inherited fields and features merged in — see [Types Based on Other Types](/modules/structure/type-hierarchy/) for what inherits, how connection allowlists count a type as its base types, and `includeSubtypes`.
+`getNodeType` / `listNodeTypes` responses now also carry the raw `superClasses` and a read-only `resolved` key (`{ fields, features, ancestors, aiFill? }`) with inherited fields and features merged in (`aiFill`, v1.129.167: how the type's fields filled by AI are filled, its own set-up or its field template's; `fieldTemplateId` names the template) — see [Types Based on Other Types](/modules/structure/type-hierarchy/) for what inherits, how connection allowlists count a type as its base types, and `includeSubtypes`.
 
 ### Registering Node Types from Your Module
 
@@ -3304,7 +3357,7 @@ Structure answers for entries in the app's [Security Statement](/starter-templat
 | `services` | The timestamp service, while a type asks for [independent timestamps](/modules/structure/usage/#independent-timestamps-v18936) | `RECORD_TSA_PROVIDER`; only a fingerprint is sent |
 | `shareLinks` | No | Structure has none |
 | `keepOutOfAi` | No | An admin keeps a field or type out of AI; the person can't choose it |
-| `keptAfterDeletion` | Changes to others' entries | The person's id stays where somebody else's entry says who changed it, as part of that entry's integrity check |
+| `keptAfterDeletion` | Changes to others' entries | The person's id stays where somebody else's entry says who changed it, as part of that entry's integrity check. Also answers typed into a list everyone picks from, while a field [offers what's typed to everyone](/modules/structure/fields/#add-whats-typed-to-the-options-v1129169) or has one on its list |
 
 ## Integration Checklist
 

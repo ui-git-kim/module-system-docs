@@ -1,18 +1,18 @@
 ---
 title: Security
-description: The provider-delegated security model — credential encryption, the outbound storage-endpoint guard, the caller trust model, Cloudflare Zero Trust, file proxying, content hashing, account erasure, and legal/evidence considerations
+description: The provider-delegated security model — credential encryption, the outbound storage-endpoint guard, the caller trust model, Cloudflare Zero Trust, file proxying, content hashing, account erasure, files the app must never change, and showing that a file hasn't changed
 sidebar:
   order: 7
 ---
 
 import { Aside, Tabs, TabItem, Card, CardGrid, Steps } from '@astrojs/starlight/components';
 
-Document Management is a **connector, not a storage system**. It connects to where your files already live (S3/R2, WebDAV, a Samba share, the local filesystem), browses and previews them, and keeps lightweight references in the database. Because file content never lives in the app's database, the security model is built around two ideas: **delegate each security layer to the provider that does it best**, and **encrypt the small amount of sensitive data the module does hold** (storage credentials) so it is useless even with full database access.
+Document Management is a **connector, not a storage system**. It connects to where your files already live (S3/R2, WebDAV, a Samba share, the local filesystem), browses and previews them, and keeps lightweight references in the database. Because your files never live in the app's database, the security model is built around two ideas: **delegate each security layer to the provider that does it best**, and **encrypt the storage credentials the module holds**, so they are useless even with full database access.
 
-This page explains the provider-delegated philosophy, walks through every security control the module implements, and covers the legal/evidence considerations that shaped the design.
+This page explains the provider-delegated philosophy, walks through every security control the module implements, and covers two things many apps need: files the app must never change, and a way to show later that a file hasn't changed.
 
 <Aside type="note" title="Where the sensitive data is — and isn't">
-The database stores **references, metadata, and your organisation** (favourites, keywords, notes, node links). It never stores your files; the one exception is the Word templates an admin adds for making documents (v1.19.0+). The only secret it holds is each provider's connection config, and that is encrypted with the app's key before it is written. Files stay on the storage provider; only encrypted metadata sits in the cloud database.
+The database stores **references, metadata, and your organisation** (favourites, keywords, notes, node links). It never stores your files; the exceptions are the Word templates an admin adds for making documents (v1.19.0+) and the logos on share pages (v1.29.0+). The secrets it holds are each provider's connection config, which is encrypted with the app's key before it is written, and the codes of share links, which are kept as they are (see [Data sovereignty](#data-sovereignty)). Files stay on the storage provider. The references and details in the database are not encrypted by this module.
 </Aside>
 
 ---
@@ -72,7 +72,7 @@ Self-managed auth, tunnels, and TLS are the parts of a system most likely to be 
 
 ## Credential Encryption
 
-Every storage provider you connect has a `config` object: access keys, WebDAV passwords, endpoints. It is the only secret the module keeps, and it is encrypted before it is written to the `doc_storage_provider.config` column (`@db.Text`).
+Every storage provider you connect has a `config` object: access keys, WebDAV passwords, endpoints. It is encrypted before it is written to the `doc_storage_provider.config` column (`@db.Text`).
 
 Since v1.33.3 it is encrypted with the starter's `encryptField` (AES-256-GCM) and the **app's own key**, which is in the backend's environment or in AWS KMS, never in the database. Before that the module had a cipher and a key of its own. Credentials saved then are converted when the app starts; see [Credential Encryption Model](/document-management/configuration/#credential-encryption-model). When the app moves to another key, they are [saved again with it](/document-management/configuration/#moving-the-app-to-another-key) (v1.35.2).
 
@@ -166,9 +166,9 @@ An earlier version of this section said Cloudflare Zero Trust Access was the gat
 
 How the built model works:
 
-- The companion mints a random **256-bit bearer token** and stores it in every provider row's `config.token` (rotating it on demand, on unlink and on re-registration); the module encrypts it at rest with AES-256-GCM (above) and never returns it. The adapter sends it on every request; the companion checks it with a timing-safe comparison **before** reading a body or touching the disk, and refuses with `401` otherwise.
-- **Cloudflare Tunnel** carries traffic encrypted from the edge to the user's machine, outbound-only, with no port forwarding and no inbound firewall holes. The WebDAV server binds loopback only; the tunnel is the sole way in.
-- **Read-only** is enforced twice — by the adapter's `assertWritable()` (below) and by the companion for every writing verb, including `MOVE` and `COPY`, which the module never issues itself.
+- The companion mints a random **256-bit bearer token** and stores it in every provider row's `config.token` (it makes a new one on demand, when the computer is unlinked, when the web app ends its access, and when it is linked to another web app); the module encrypts it at rest with AES-256-GCM (above) and never returns it. The adapter sends it on every request; the companion checks it with a timing-safe comparison **before** reading a body or touching the disk, and refuses with `401` otherwise.
+- **Cloudflare Tunnel** carries traffic encrypted from the edge to the user's machine, outbound-only, with no port forwarding and no inbound firewall holes. The encryption ends at Cloudflare and starts again there, so Cloudflare could read what passes: file names, each file while it is opened or uploaded, and the token, which opens every shared folder on that computer until a new one is made. The WebDAV server binds loopback only; the tunnel is the sole way in.
+- **Read-only** is enforced twice — by the adapter's `assertWritable()` (below) and by the companion, which refuses every upload to a read-only folder. In every folder it also refuses `DELETE`, `MOVE` and `COPY`, and an upload over a file that is there.
 - **Path confinement** for a Local Connect folder is the companion's responsibility: the module does not sanitise paths for a user's own storage providers, so the companion mirrors `safeResolve` (below) and adds the checks a public origin needs, before any filesystem call.
 - Each shared folder is its own provider row at `https://<hostname>/s/<share-id>/`, so the module's folder routing (`?folder=`, node-type templates, `uploadPath`) always lands inside that folder.
 
@@ -178,7 +178,7 @@ The companion registers the provider through the API itself — you do not add i
 
 ```text
 # One row per shared folder, registered by the companion
-https://kim-laptop.example.com/s/3f9a1c2b7d4e/
+https://lc9f2c4d.lc.example.com/s/3f9a1c2b7d4e/
 ```
 
 The tunnel hostname is also why Local Connect passes the [Storage Endpoint Guard](#storage-endpoint-guard-ssrf): it resolves to Cloudflare's public edge, not to the user's machine. A provider pointed straight at the companion's loopback port, with no tunnel, is a private-network endpoint. Only an admin can save one, or every user can once the app owner sets `DOC_ALLOW_PRIVATE_ENDPOINTS=true`, which is meant for development only.
@@ -279,8 +279,9 @@ The app storage is an ordinary provider row that belongs to the admin who provis
 |------------------------------------------------------------------|--------|
 | Browse, file info, upload to a named path, bulk download, manual references (`POST /documents`), update (`PUT /providers/:id`) and test | `403`: "The app storage can only be browsed or managed from a web session, not from a linked device." |
 | Live search | That provider is skipped; only database-reference results are returned |
-| Download, preview, ingest, include a folder | Resolved as for any other user: confined to the `u/<userId>/` folder of the user the device belongs to, plus their own references inside it or the global prefix |
+| Download, preview, ingest | Resolved as for any other user: confined to the `u/<userId>/` folder of the user the device belongs to, plus their own references inside it or the global prefix |
 | `POST /upload` (upload to default) | Treated as an upload to the app storage: stored in `u/<userId>/`, the file name reduced to a basename, and the user's own reference returned as `documentId` |
+| List or make a folder in their own part of the app's storage, to share by link (`GET /upload/folders?place=app`, `POST /upload/folders`, v1.37.0+) | `403`: a person does this in the web app |
 
 The admin's web session browses and manages the store, without other people's files (v1.32.2). On a store that was the app storage before, an upload to default from a device is also stored in `u/<userId>/`.
 
@@ -294,7 +295,9 @@ The admin's web session browses and manages the store, without other people's fi
 Each user's files on the app storage always live in their own folder, `u/<userId>/`, which no other user can reach. Nothing turns this off: a `PUT /settings` with `defaultIsolateUsers: false` is refused with a `400`.
 
 - **That includes the admin who connected it** (v1.32.2). Owning the connection gives nobody other people's files through the app, and a module acting for the admin gets no more than they do. `refuseOthersFile` refuses (`403`) anything in another person's folder and, outside the folders, a file somebody else keeps (uploads from before v1.25.0). Listings leave them out (`withoutOthersFiles`). A path is read as the storage could read it: `U/…`, `u./…`, `u /…` and `x/../u/…` are the same folder.
-- **A former app storage too**, for as long as it holds other people's files.
+- **A former app storage too**, for as long as it holds other people's documents. After that, a folder under `u` still doesn't open when its name could be a person's id in the app (v1.37.0+): one shaped like an id, the short name a Windows server gives such a folder, or the id of somebody who uses the app. That goes on after their account is deleted, and on a storage that was removed and connected again.
+- **The person's own folders named `u`**, or in one (`U/Umbrella`, `u/holidays`), open on a storage of theirs. While that storage is the app's, or anybody else still has a document on it, they don't, and the drive doesn't list them: everything under `u` but the person's own `u/<userId>/` counts as somebody else's.
+- **A path starts at the storage's folder** (v1.37.0+). On storage of the Local kind, the server's own whole path to a file was taken as it stood until then. Whoever had connected the app's storage could use one to reach another person's folder.
 - **Not covered: the storage itself.** Whoever can sign in to the bucket, NAS or server can open the files there without the app knowing.
 
 - **An upload stays in the uploader's folder.** An upload to the app storage, and any folder it names, is placed inside `u/<userId>/` and checked to stay there, so it can't reach another user's folder, the global prefix (admin global uploads only) or the derived-artefact area. It never replaces a file, another user's or their own (v1.35.1).
@@ -317,21 +320,33 @@ On Neon the app's default role bypasses row security, so there `owned()` is the 
 
 ## Share links (v1.29.0+)
 
-A share link is the one way into a person's files without signing in, so it is narrow by design. See [Usage → Sharing by link](/document-management/usage/#sharing-by-link).
+A share link is the one way into a person's files without signing in, so it is narrow by design. Whoever opens one is a **visitor** here. See [Usage → Sharing by link](/document-management/usage/#sharing-by-link).
 
-- **Only the shared folder.** Every path a client sends is made relative to the link: empty and `.` segments go, `..` is dropped (never followed), and the result is joined under the link's own folder. A file link reaches that file only. Hidden entries (names starting with `.`, `@`, `#` or `~`, such as a Synology's `@eaDir` thumbnails, and `Thumbs.db` / `desktop.ini`) are never listed, zipped or served.
-- **Only the owner's own storage.** A link is made only on a provider the person owns that is not shared infrastructure (the app storage, or a store holding other people's files). The one exception (v1.31.0) is a link to a single file inside the person's own folder on a shared store (`u/<their id>/`), checked on every request as they may read it there; a folder there is always refused. Every request reads the provider as the link's owner, and checks again that it is not shared infrastructure, so a deleted provider, or one that became the app storage, ends its links.
-- **Codes and names.** A random code is eight characters from 56 letters and digits that can't be mistaken for each other (about 10^14 codes); a chosen name is lower case. An unknown code, a removed link, a deleted provider and sharing switched off all answer the same "This link is not available", so none says which.
-- **Passwords.** Stored as scrypt hashes (N = 16384), compared in constant time. After 10 wrong tries from one address, or 100 on one link, within the hour, even the right password waits. A right one gives an access token: an HMAC (key derived from `DOC_ENCRYPTION_KEY`) of the link, its name and its password, with a 12-hour expiry. Changing the password or the name ends every token given before.
+- **Only the shared folder.** Every path a visitor sends is made relative to the link: empty and `.` segments go, `..` is dropped (never followed), and the result is joined under the link's own folder. A file link reaches that file only. Some names are never listed, zipped or served: dot files, Office's lock files (`~$…`), and the folders and files a NAS, Windows or a disk keeps for itself (`@eaDir`, `#recycle`, `$RECYCLE.BIN`, `Thumbs.db`, `desktop.ini` and a few more, by their whole name). Until v1.37.0 every name starting with `@`, `#` or `~` was hidden. A person's own `#launch.png` now shows on a link made since; a link made before keeps the rule it was made with, so nobody who already has one sees more than they did. The folders this module keeps for itself (previews, processed copies, uploads waiting for a computer) are kept back on every storage. A file or folder the link keeps back gets the same answer as one that isn't there, whether it is opened, listed, previewed or zipped.
+- **Only the owner's own files.** A link is made on a provider the person owns that is not shared infrastructure (the app storage, or a store holding other people's files). On a shared store it can only be to a file (v1.31.0) or a folder (v1.37.0) inside the person's own folder there: see [Folders on the app's storage](#folders-on-the-apps-storage-v1370). Every request reads the provider as the link's owner and checks all of this again. So a deleted provider ends its links, and one that became the app storage ends every link to something outside the person's own folder there. A person's own storage that was the app's once can still hold folders other people left there (`u/<their id>/`). Neither a link nor the file browser opens those (v1.37.0+), whether or not the account they belonged to still exists: a folder under `u` whose name looks like one of the app's user ids is somebody else's. Any other folder there, such as `U/Umbrella` or `u/holidays`, is the person's own.
+- **Codes and names.** A random code is eight characters from 56 letters and digits that can't be mistaken for each other (about 10^14 codes); a chosen name is lower case, with accented letters made plain (v1.37.0+), and a visitor may type it with capitals or accents. An unknown code, a removed link, a deleted provider and sharing switched off all answer the same "This link is not available", so none says which.
+- **Passwords.** Stored as scrypt hashes (N = 16384), compared in constant time. A new or changed one needs at least 4 characters, or as many as an admin asks for (up to 64, v1.37.0+); links made before keep the one they have. After 10 wrong tries from one address, or 100 on one link, within the hour, even the right password waits. A right one gives an access token: an HMAC (key derived from `DOC_ENCRYPTION_KEY`) of the link, its name and its password, with a 12-hour expiry. Changing the password or the name ends every token given before.
 - **No cookies.** The token travels in the `X-Share-Token` header, or as `?t=` in the address of a photo, a file or a zip, so the browser can load or save those itself. A forged request from another site has nothing to ride on, and the app's origin gate refuses a foreign `Origin`. The public routes are fixed paths with the code as `?c=`, because the starter's `allowNoOrigin` (needed for an image or a download, which a browser sends without an `Origin`) matches a public path literally. A token in an address can reach a server log; it lasts 12 hours and opens one link.
 - **Nothing runs.** A file is shown inline only when it is a photo, a PDF, a video or a sound, with `nosniff`; photos, video and sound also carry `Content-Security-Policy: sandbox` (a PDF can't be shown in a sandbox). Anything else is a download.
-- **See only means previews.** On a See only link a photo (any picture or camera raw file, whatever its size) is served only as its 2048-pixel preview, never the original, and there is no download or zip. A video or PDF shown in the page can still be saved by a determined client.
+- **See only means previews.** On a See only link a photo (any picture or camera raw file, whatever its size) is served only as its 2048-pixel preview, never the original, and there is no download or zip. A video or PDF shown in the page can still be saved by a determined visitor.
 - **"Every link needs a password"** closes any link without one, including links made before the switch, until each is given one.
-- **Uploads never replace.** A Send files in link writes a client's file under a cleaned name (no folders, no control characters), as "name (2)", "name (3)" … when the name is taken, never over a file. A name being written is held until its upload ends, so two uploads of the same name at once get different names, and a failed one removes only its own file (held per server process). The app's upload limit is enforced on the stream; a refused file leaves nothing behind.
-- **Limits.** Per address: 30 password tries, 60 zips, 500 uploads, 2,000 files, 3,000 thumbnails and 600 folder listings per 15 minutes, on top of the app's own limit. At most 2 zips at once per address, 3 per link and 10 across the server; a zip nobody reads from for 2 minutes is stopped, and stops walking the folders, freeing its place. A zip holds at most 20,000 files, 30 folders deep. Thumbnails are made 3 at a time across the server, with at most 300 waiting; past that a request is told to try again (`503`).
+- **Uploads never replace.** A Send files in link writes a visitor's file under a cleaned name (no folders, no control characters), as "name (2)", "name (3)" … when the name is taken, never over a file. A name being written is held until its upload ends, so two uploads of the same name at once get different names, and a failed one removes only its own file (held per server process). The visitor is told the name they sent, not the one it was stored under, so the answer doesn't say that the name was taken (v1.37.0+). The app's upload limit is enforced on the stream; a refused file leaves nothing behind.
+- **Limits.** Per address: 30 password tries, 60 zips, 500 uploads, 2,000 files, 3,000 thumbnails and 600 folder listings per 15 minutes, on top of the app's own limit. At most 2 zips at once per address, 3 per link and 10 across the server; a zip nobody reads from for 2 minutes is stopped, and stops walking the folders, freeing its place. A zip holds at most 20,000 files, 30 folders deep. Since v1.37.0 a zip that isn't whole says so in a text file of its own (`Not everything is here.txt`). A chosen file the link doesn't show is named there as one that couldn't be read, so the note gives nothing away. Thumbnails are made 3 at a time across the server, with at most 300 waiting; past that a request is told to try again (`503`).
 - **File names in headers.** A download's plain `filename` is ASCII only (anything else becomes `_`); `filename*` carries the real name.
 - **Not indexed, not cached.** Every public answer carries `X-Robots-Tag: noindex` and `Referrer-Policy: no-referrer`; data and files are `no-store`.
 - **Account deletion** removes the person's links and share page branding, and the thumbnails kept of their photos, which are in their own folder on the app storage.
+
+### Folders on the app's storage (v1.37.0)
+
+A person can share a folder of their own on the app's storage, to see and download, to see only, or to receive files. The app's storage holds everyone's files, so these links are held in more tightly:
+
+- **Strictly inside their own folder.** The link's folder must be under `u/<their id>/`: never that folder itself, another person's, or the files added for the whole app. That holds for the admin who connected the storage too. It is checked on every request, and again for every path under the link. A path with an encoded slash, backslash or dot in a name is refused.
+- **Only what the owner sees as a document.** A file in their Trash, one they deleted permanently and a copy made for the app can all still be in the storage. None is shown, opened, zipped or counted. There is one rule for everybody, the admin who connected the storage included.
+- **A link to one file goes by the same rule.** It stops while the file's document is in the Trash, and ends when that is deleted permanently. A link that has stopped says so before it asks for a password.
+- **A file sent in becomes a document of the link's owner**, in their search and under **See documents** on the link's row, and counted in what they store. It isn't put in their Recent list. Its type is read from its name, not from what the visitor says. It is never offered to AI by itself, and when a document the owner keeps out of AI has that name, the new one is kept out too. It never replaces a file.
+- **When the admin chooses another app storage**, a link to see a folder on the old one keeps working while the person still has a document in it, outside the Trash. A link that receives files ends, because nothing new is written there.
+
+On a person's own storage it is different: a link shows what is in the folder, document or not. Moving a document to the Trash there doesn't take its file off a link, so end the link instead. The one exception is a folder `u/<their id>/`, where the rule above holds on every storage. Only the app makes a folder of that name, and a storage that was the app's once may not say so any more (it was removed and connected again).
 
 ### Thumbnails
 
@@ -341,7 +356,7 @@ A thumbnail is a re-encoded copy of a photo (WebP, none of the original's metada
 
 ## Rules on using AI (v1.32.0+)
 
-Some apps hold documents that must never reach an AI tool: confidential material, health records, anything a contract, a court order, a privacy law or the organisation's own policy keeps private. Rules on using AI (a professional body's guidance, a client agreement, a court's practice direction, an internal policy) tend to ask the same few things. The duties are the people's, not the software's; this is how Document Management helps them. Document Management runs no AI itself: it keeps files, and hands them to the AI modules (AI Chat, AI Core, the Cognitive Pipeline) through the calls and events described in [Integration](/document-management/integration/).
+Some apps hold documents that must never reach an AI tool: confidential material, health records, anything a contract, a court order, a privacy law or the organisation's own policy keeps private. Rules on using AI (a professional body's guidance, a contract with a customer, an industry standard, an internal policy) tend to ask the same few things. The duties are the people's, not the software's; this is how Document Management helps them. Document Management runs no AI itself: it keeps files, and hands them to the AI modules (AI Chat, AI Core, the Cognitive Pipeline) through the calls and events described in [Integration](/document-management/integration/).
 
 | What a rule on AI may ask | In Document Management |
 |---------------------------|------------------------|
@@ -350,7 +365,7 @@ Some apps hold documents that must never reach an AI tool: confidential material
 | Show that a file is authentic and unchanged | Files are fingerprinted (SHA-256), versions are sealed and can be independently timestamped (only the fingerprint is sent), and the original is never changed: a split copies pages, previews are separate copies. See [Record history](#record-history-and-integrity) |
 | Refer back to the original source | Provenance links an AI answer's processed copy back to its original file |
 | Don't give away who a document is about | Share links can be limited: every link needs a password, no chosen (guessable) names, and links that end within a set number of days. Log lines carry ids, never file or folder names (a name can identify a person, and logs may go to an outside service) |
-| Respect confidentiality, privacy and privilege | Each person's documents are walled off (`owned()` and row security), storage passwords are encrypted, and a NAS (Samba, WebDAV) or a local folder keeps files on site |
+| Respect confidentiality and privacy | Each person's documents are walled off (`owned()` and row security), storage passwords are encrypted, and a NAS (Samba, WebDAV) or a local folder keeps files on site |
 
 ### Keeping a document out of AI
 
@@ -369,7 +384,7 @@ Some apps hold documents that must never reach an AI tool: confidential material
 - **PDF parts follow their original**: when it is kept out, its parts are marked too (and go to the Trash), so none is read by itself.
 - **The owner's switch.** Only the document's owner keeps it out or allows it again, from a web session (a linked computer's token can't). Another reader sees it refused to AI and cannot change that.
 - **Every form of a path.** A file is matched as `x` and `/x` (WebDAV lists with a leading slash), so keeping it out under one form keeps it out under the other. On the app storage, a file another person keeps out stays out even for the admin who owns the store.
-- **The audit trail still hears of it.** A kept-out upload fires `documents.document.uploadedHiddenFromAi` in place of the upload event.
+- **An audit module still hears of it.** A kept-out upload fires `documents.document.uploadedHiddenFromAi` in place of the upload event.
 - **Not in the sealed history.** The switch is outside a document's version snapshot. Each change is on the AI-use log instead.
 
 ### What the Security Statement says
@@ -384,17 +399,18 @@ The app's [Security Statement](/starter-template/help-feature/#the-security-stat
 | An admin page shows people's content | No |
 | Checks for a hold before deleting | Yes |
 | Encrypts | Storage passwords and keys |
-| Where files are kept | The app storage, named from its own address (the previews of photos are there too, encrypted), and any earlier one that still holds people's files; a person's own computer or storage, as one row that is theirs to look after; Cloudflare, for linked computers; the timestamp service, while timestamps are on |
-| Encrypted on the way there | Read from the storage's address (starter v2.21.3). A Samba share over the internet is only ever opened encrypted |
+| Where files are kept | The app storage, named from its own address (the previews of photos are there too, encrypted), and any earlier one that still holds people's files; a person's own computer or storage, as one row that is theirs to look after; the timestamp service, while timestamps are on |
+| What carries files to a linked computer | Cloudflare, while the app gives out addresses or a computer still uses one from it. For a computer linked at any other address: "Cloudflare or another link service" (v1.37.1), as the address alone doesn't tell which. Nothing for one on the app's own network, or for one that was unlinked and whose address the app has taken back. One linked at an address of its own counts until its connection is removed in the app |
+| Encrypted on the way there | Read from the storage's or the linked computer's address (starter v2.21.3). A Samba share over the internet is only ever opened encrypted |
 | Share links, Keep out of AI | As the admin has set them |
 | Stays after an account is deleted | Only what there is: files outside the person's own folder, files in read-only storage, Word templates an admin added, the note of AI reading somebody else's file |
 
-A statement is sealed, and a person may hand it to a court. So when what the module does changes, its answer changes in the same release. Each answer has a test against what the module really does (`tests/security-statement.test.ts`).
+A statement is sealed, and a person may hand it to someone who relies on it (a customer, an auditor, an insurer, a court). So when what the module does changes, its answer changes in the same release. Each answer has a test against what the module really does (`tests/security-statement.test.ts`).
 
 ### Things to know about where data goes
 
-- **Local Connect** traffic passes through Cloudflare's network, and its encryption ends at Cloudflare's edge. Processed copies of files on a person's computer are stored on the app storage, not the computer.
-- **Files are not encrypted by Document Management**: that is the storage's job (S3 or R2 server-side encryption, the NAS's own). Storage passwords and keys are, and so are photo previews (v1.33.3), with the app's key. **Files on a person's computer, or on storage they run, are never encrypted, moved or changed** by the app (an upload of the same name is stored beside the file there, never over it, v1.35.0, as on the app's storage since v1.35.1; a linked computer is only ever added to), and no copy of a file or of its pages is stored elsewhere (a long PDF is read in parts without storing them, v1.34.2). The small previews of photos on a person's own storage are, encrypted.
+- **Local Connect** traffic passes through Cloudflare's network, and its encryption ends at Cloudflare's edge. Processed copies of files on a person's computer are stored on the app's storage, never on the computer.
+- **Files are not encrypted by Document Management**: that is the storage's job (S3 or R2 server-side encryption, the NAS's own). Storage passwords and keys are, and so are photo previews (v1.33.3), with the app's key. **Files on a person's computer, or on storage they run, are never encrypted, moved or changed** by the app (an upload of the same name is stored beside the file there, never over it, v1.35.0, as on the app's storage since v1.35.1; a linked computer is only ever added to), and no copy of a file or of its pages is stored elsewhere (a long PDF is read in parts without storing them, v1.34.2). Two things made from it can be, in the person's own folder on the app's storage: the small previews of photos (encrypted; never for a linked computer), and the [processed copies](#where-processed-copies-are-kept-v1370) another module makes, such as the text taken from a file (not encrypted by Document Management).
 - **What leaves the server**: the storage you configure; Cloudflare (Local Connect only); the timestamp service, which gets only a fingerprint. Previews and the PDF viewer run inside the app.
 
 ---
@@ -490,9 +506,9 @@ The PDF.js worker used by `FilePreview` is bundled from the installed `pdfjs-dis
 
 ---
 
-## Read-Only Mode for Evidence and Legal
+## Read-Only Storage: Files the App Must Never Change
 
-Each provider carries an `isReadOnly` flag (`doc_storage_provider.isReadOnly`). When set, **all write operations are rejected at the adapter level** — before any request reaches the storage API. This is critical for evidence and legal files that must remain unaltered.
+Each provider carries an `isReadOnly` flag (`doc_storage_provider.isReadOnly`). When set, **all write operations are rejected at the adapter level** — before any request reaches the storage API. Use it for any storage whose files the app must never change: signed certificates, approved artwork, past years' records, evidence.
 
 Read-only is injected into the adapter at construction time via `createAdapter(type, config, { readOnly })`, and every write guard checks it:
 
@@ -516,18 +532,18 @@ export class ReadOnlyError extends DocumentManagementError {
 
 | Operation | Read-only provider behaviour |
 |-----------|------------------------------|
-| `upload`, `delete`, `move`, `copy`, `createFolder`, `deleteFolder` | Rejected with `ReadOnlyError` (HTTP 403) at the adapter |
+| `upload`, `delete`, `createFolder`, `deleteFolder` | Rejected with `ReadOnlyError` (HTTP 403) at the adapter |
 | `listFolder`, `getFileInfo`, `exists`, `download` | Permitted — read access is unaffected |
 
 <Aside type="caution" title="Enforced at the adapter, not just the UI">
-Read-only is enforced inside the adapter, not merely hidden in the UI. Even a direct API call to `POST /upload/:providerId` against a read-only provider is rejected before any bytes reach the storage backend. This guarantees evidence integrity regardless of how the write is attempted.
+Read-only is enforced inside the adapter, not merely hidden in the UI. Even a direct API call to `POST /upload/:providerId` against a read-only provider is rejected before any bytes reach the storage backend. So the app can't change those files, however the write is attempted.
 </Aside>
 
 ---
 
 ## Content Hashing for Integrity Verification
 
-Content hashing is **opt-in**. When a `doc_document` reference is created with `computeHash: true`, the service streams the file server-side, computes a **SHA-256 hash**, and stores it in `doc_document.contentHash`. Without the flag, `createDocument` leaves `contentHash: null` — most everyday references (favourite/keyword/note) skip the hash to avoid a full download, and evidence/legal callers pass `computeHash: true` to record one. A stored hash lets you later confirm a file has not been modified since it was referenced.
+Content hashing is **opt-in**. When a `doc_document` reference is created with `computeHash: true`, the service streams the file server-side, computes a **SHA-256 hash**, and stores it in `doc_document.contentHash`. Without the flag, `createDocument` leaves `contentHash: null` — most everyday references (favourite/keyword/note) skip the hash to avoid a full download, and a caller that must be able to show later that a file hasn't changed (a signed certificate, an approved poster) passes `computeHash: true` to record one. A stored hash lets you later confirm a file has not been modified since it was referenced.
 
 ```typescript
 // SHA-256 over a readable stream — no need to buffer the whole file in memory
@@ -581,27 +597,29 @@ const unchanged = stored != null && stored === current;
 ```
 
 <Aside type="tip" title="SHA-256 everywhere">
-The same `contentHash` (SHA-256) underpins integrity verification for legal/evidence use. Combined with read-only providers and the access audit trail, it lets you prove a referenced file is byte-for-byte the file you first recorded. Parsed artefacts get the same treatment: every `doc_parsed_artefact` row stores an `artefactHash` (SHA-256) of the stored bytes, and its `sourceContentHash` ties the artefact back to the exact source it was derived from.
+Every later check compares the file with the same `contentHash` (SHA-256), so you can show that a referenced file is byte-for-byte the file you first recorded. A read-only provider keeps the app from changing it in the meantime. Parsed artefacts get the same treatment: every `doc_parsed_artefact` row stores an `artefactHash` (SHA-256) of the stored bytes, and its `sourceContentHash` ties the artefact back to the exact source it was derived from.
 </Aside>
 
 ---
 
-## The Access Audit Trail
+## The Recent List and the Record of Reads
 
-The `doc_recent_access` table powers the "Recent" view and **doubles as a chain-of-custody audit trail**. Every meaningful interaction with a file is logged with the action type and a timestamp.
+The `doc_recent_access` table powers the "Recent" view. Every meaningful interaction with a file is logged with the action type and a timestamp. It is **a recent list, not an audit trail**: it keeps each person's newest 100 rows. What signed-in people read is also written to the backend log, in the lines described [below](#audit-tagged-log-lines), and sent out as the `documents.document.accessed` event, which names the file. That record lasts for as long as the app keeps them.
 
 ```prisma
 model doc_recent_access {
   id          String   @id @default(cuid())
   userId      String
+  tenantId    String?
   providerId  String
   remotePath  String
   fileName    String
   mimeType    String?
-  action      String   @default("view")   // view | download | upload | link | unlink
+  action      String   @default("view")   // view | download | upload | link | verify (unlink is not written)
   accessedAt  DateTime @default(now())
 
   @@index([userId, accessedAt])
+  @@index([tenantId])
   @@map("doc_recent_access")
 }
 ```
@@ -612,28 +630,33 @@ model doc_recent_access {
 | `download` | A file is downloaded (single or as part of a bulk zip) |
 | `upload` | A file is uploaded to a provider (or re-emitted via manual ingest) |
 | `link` | A document is linked to a Structure node |
+| `verify` | A file check reads the stored file again (**Check integrity**) |
 | `unlink` | A defined `AccessAction` value, but **not currently written** — unlinking fires the `documents.document.unlinked` hook without adding an access-log row |
 
-Because each row records **who** (`userId`), **what** (`providerId` + `remotePath` + `fileName`), **which action**, and **when** (`accessedAt`), the table provides the access history needed for chain-of-custody evidence.
+Each row records **who** (`userId`), **what** (`providerId` + `remotePath` + `fileName`), **which action**, and **when** (`accessedAt`).
 
 <Aside type="note" title="Capped retention">
-The recent-access log is capped per user (`RECENT_ACCESS_CAP`, default 100 rows) with older rows pruned. For long-term legal retention, export or replicate the audit rows to durable storage rather than relying solely on the in-app capped log.
+The Recent list is capped per user (`RECENT_ACCESS_CAP`, default 100 rows) with older rows pruned, so don't rely on it for a lasting record. Each time a signed-in person downloads, previews or checks a stored file, the app also writes a line tagged `audit: true` to the backend log and fires `documents.document.accessed`. The log line has ids only; the event also has the file's path and name. Keep the logs, or store the events, for as long as you need the record.
 </Aside>
 
 A single-file download is recorded **before** the file is opened, so one that then fails still appears as a `download` attempt. A bulk zip records each file once its entry has been written.
 
 ### Audit-tagged log lines
 
-`doc_recent_access` tracks file access. Security and policy changes go to the backend log instead, each line tagged `audit: true`, so filtering the log on that field gives the security trail. The lines carry ids, field names and counts. They never carry credentials, config values, Local Connect run tokens or file paths.
+Each time a signed-in person reads a stored file, and for each security or policy change below, the app writes a line to the backend log tagged `audit: true`, so filtering the log on that field gives the security trail. (More on reads: [Limits and read auditing](#limits-and-read-auditing-v1230).) The lines carry ids, field names and counts. They never carry credentials, config values, Local Connect run tokens or file paths.
 
 | Event | What the line records |
 |-------|-----------------------|
+| Stored file downloaded, previewed or checked | `userId`, `providerId` and the action |
 | Provider connected | `userId`, `providerId`, type, the default / read-only / ephemeral flags, and whether the admin policy bypass applied (never the config) |
 | Provider updated | `userId`, `providerId`, `changedFields` and `credentialsChanged`: field names only, never values |
 | Provider disconnected | `userId`, `providerId` |
 | Storage endpoint refused (save time) | `userId` and the refused host (see [Storage Endpoint Guard](#storage-endpoint-guard-ssrf)) |
 | Local Connect tunnel provisioned, re-issued or deleted | `userId`, `machineKey`, tunnel id and hostname. Re-issues include the branch where two requests race; the run token is never logged |
-| Admin policy change | `actorId` (the admin) plus the new values, for: allowed engines; the app storage (with `changedFields`); the app storage provider's rename; the user self-service policy; upload limits; artefact retention; node-type upload locations set or removed; and an artefact prune that deleted rows |
+| Documents deleted permanently | `userId`, how many, and whether the person or the app did it. When their files are deleted too (v1.37.0+), a second line has `providerId`, how many files went, and how many stayed because something still uses them |
+| Trash emptied by the app (v1.37.0+) | The number of days, and how many were deleted, left waiting, left because of a hold, or failed |
+| Folder made on the app's storage to share (v1.37.0+) | `userId`, `providerId` |
+| Admin policy change | `actorId` (the admin) plus the new values, for: allowed engines; the app storage (with `changedFields`); the app storage provider's rename; the user self-service policy; upload limits; document and storage settings, and what people see (v1.37.0+); share link settings; timestamps; artefact retention; node-type upload locations set or removed; and an artefact prune that deleted rows |
 | Account erasure | `userId`, the cascade `trigger`, row counts, `sharedProvidersRetained` and `sharedProviderIds`, the namespace-sweep results and the retained-file counts (see [Account Erasure](#account-erasure-and-data-categories)) |
 
 Refusals at connect time (a provider dialling a disallowed address) are logged as warnings without the audit tag.
@@ -725,40 +748,44 @@ Files of 2 GiB or more upload normally when the cap allows them, but the `Int` s
 
 ---
 
-## Legal and Evidence Considerations
+## Showing a File Hasn't Changed, and Where Files Stay
 
-Document Management was designed with legal and evidence workflows in mind. Three controls combine to support **chain of custody**, and the connector architecture supports **data sovereignty**.
+Many kinds of app have files that must stay as they are. A plumbing business may have to show that a signed certificate is still the file it was given; a campaign studio, that a poster is the one that was approved. Three controls help with that, and the connector architecture supports **data sovereignty**.
 
 <CardGrid>
-  <Card title="Chain of custody" icon="approve-check">
-    `doc_recent_access` records what a person opened or downloaded, and when (their newest 100). SHA-256 `contentHash` shows whether the file has changed. Read-only providers prevent alteration through the module.
+  <Card title="Unchanged files" icon="approve-check">
+    SHA-256 `contentHash` shows whether the file has changed. Read-only providers prevent alteration through the module. `doc_recent_access` records what a person opened or downloaded, and when (their newest 100).
   </Card>
   <Card title="Data sovereignty" icon="seti:lock">
-    Files stay on the machine or provider that holds them. The app's database holds references and their details, which this module doesn't encrypt (only storage credentials are), never file content.
+    Files stay on the machine or provider that holds them. This module's tables hold references and their details, which it doesn't encrypt (only storage credentials are), not the files. Text that other modules read from a file can be in the same database.
   </Card>
 </CardGrid>
 
-### Chain of custody
+### Showing that a file hasn't changed
 
-Three controls work together to establish and preserve chain of custody:
+Three controls work together:
 
-1. **Integrity** — `contentHash` (SHA-256) is computed server-side at reference creation **when the caller passes `computeHash: true`** (evidence/legal callers do), and **by default for ephemeral (Local Connect) sources** — the raw original may be offline by the time a citation is verified, so the anchor is captured while the machine is still reachable. A Verify Integrity re-hash then confirms the file is byte-for-byte the file you first recorded.
-2. **Immutability** — `isReadOnly` providers reject every write at the adapter level, so evidence cannot be modified, moved, or deleted through the module.
-3. **Access history** — `doc_recent_access` logs each `view`, `download`, `upload`, and `link` with `userId` and `accessedAt`. It keeps each person's newest 100 (all of them while their records are on hold), so it is a recent list, not a full audit trail.
+1. **Integrity** — `contentHash` (SHA-256) is computed server-side at reference creation **when the caller passes `computeHash: true`**, and **by default for ephemeral (Local Connect) sources** — the raw original may be offline by the time a citation is verified, so the anchor is captured while the machine is still reachable. A Verify Integrity re-hash then confirms the file is byte-for-byte the file you first recorded.
+2. **Immutability** — `isReadOnly` providers reject every write at the adapter level, so a file there cannot be modified, moved, or deleted through the module.
+3. **Recent use** — `doc_recent_access` logs each `view`, `download`, `upload`, `link` and `verify` with `userId` and `accessedAt`. It keeps each person's newest 100 (all of them while their records are on hold), so it is a recent list, not a full audit trail. Reads are also written to the [backend log](#audit-tagged-log-lines).
 
 ### Data sovereignty
 
-Because the module is a **connector, not storage**, file content never leaves the storage provider. For a user's local machine served over WebDAV through Cloudflare Tunnel, the files physically remain on that machine. The cloud database holds only:
+Because the module is a **connector, not storage**, a file stays on the storage it is on. What is made from it can be on the app's storage: the small previews of photos, and the [processed copies](#where-processed-copies-are-kept-v1370) another module makes. For a user's local machine served over WebDAV through Cloudflare Tunnel, the files physically remain on that machine. They do pass through Cloudflare and the app's server while they are opened. This module's tables hold no files, except the Word templates an admin added and the logos on share pages. They hold:
 
 - **References** — provider ID, remote path, file name, MIME type, size
 - **Integrity data** — the SHA-256 `contentHash`
 - **User organisation** — favourites, keywords, notes, node links
+- **History and logs** — each document's versions, what was opened lately, exports, and what AI modules read
+- **Share links** — the folder or file, the settings, and the code in the link. A password is kept only as a scrypt fingerprint, never as it was typed
+- **Linked computers** — the computer's name, and the address the app gave it
 - **Encrypted credentials** — the provider config, encrypted with the app's key
 
 ```prisma
 model doc_document {
   id             String   @id @default(cuid())
   userId         String
+  tenantId       String?                // always the user's id
   providerId     String                 // references doc_storage_provider
   remotePath     String                 // pointer into the provider — not content
   fileName       String
@@ -766,13 +793,15 @@ model doc_document {
   fileSize       Int?                   // bytes; null when unknown or 2 GiB or larger
   contentHash    String?                // SHA-256 for integrity verification
   isFavourite    Boolean  @default(false)
-  status         String   @default("active")   // active | archived
+  status         String   @default("active")   // active | archived | deleted (in the trash) | uploading (reserved)
+  deletedAt      DateTime?
   tags           String[]
   notes          String?  @db.Text
   thumbnailPath  String?
   metadata       Json?
   lastAccessedAt DateTime?
   lastSyncedAt   DateTime?
+  hiddenFromAi   Boolean  @default(false)   // kept out of AI by its owner
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
@@ -780,27 +809,41 @@ model doc_document {
   @@index([userId, createdAt])
   @@index([userId, isFavourite])
   @@index([userId, status])
+  @@index([tenantId])
+  @@index([providerId, userId])
+  @@index([providerId, remotePath])
   @@map("doc_documents")
 }
 ```
 
-<Aside type="caution" title="Encrypted metadata, not content, in the cloud">
-The cloud database stores references and encrypted credentials — not files. Even a full database compromise exposes no file content and no usable credentials (without the app's encryption key). The files, and the data sovereignty over them, remain with the storage provider.
+<Aside type="caution" title="The files aren't in the database. Text read from them can be">
+This module's tables store references and encrypted credentials, not people's files. Someone who got hold of the whole database could not use a storage password or key in it (without the app's encryption key), but could read every file name, folder, note and keyword. **The codes of share links are kept as they are**, so they could open a link that has no password, until it is ended or expires. Give a link a long password when that matters: a short one could be guessed from the copy. An admin can set the shortest one allowed (4 characters to begin with). If the app has modules that read files, for search or AI, **the text they took from the files is in the same database**, and could be read too. The files themselves stay with the storage provider. Word templates an admin added, and the logos on share pages, are kept in the database.
 </Aside>
+
+### Where processed copies are kept (v1.37.0)
+
+A processed copy is what another module made from a file and handed to Document Management to keep, such as the text it took from it. Since v1.37.0 it goes in the person's **own folder on the app's storage**, whatever storage the file is on. So nothing made for the app is left on a person's own bucket or NAS.
+
+- **When the app has no storage, or it is read-only**, the copy goes to the person's default storage, and only then to the storage the file is on. A read-only storage and a linked computer never get one. When there is nowhere to put it, `putParsedArtefact` fails and says so.
+- **A caller can name the place** with `target`, within the person's own rights.
+- **Copies made before stay where they are.** Each one's row says where it is, and it is read and deleted there, on an earlier app storage too.
+- **They go with the document.** A permanent delete, keeping the document out of AI, the admin's retention clean-up and account deletion all delete them. The first three don't while the person's records are on hold.
+- **One whose document is gone is given to nobody**, not even for a later file of the same name. It is marked first (`deleteTriedAt`), before the document's file is deleted and its name is free again. When its storage doesn't delete it, or the app stops half-way, its row stays and the app tries again every day, except while the person's records are on hold. One that is still being stored at that moment goes as soon as it is there, and `putParsedArtefact` fails with a `404`, or a `403` when the document is kept out of AI. A copy the person chose as a document of its own stays, as that document's file. Until it is gone it counts as waiting for clean-up on the account page.
+- **Not encrypted by Document Management**, as files aren't. A share link never shows the ones on the app's storage.
 
 ### Local Connect (ephemeral providers)
 
-The strongest form of data sovereignty is a source whose raw files **never leave the user's machine at all**. Mark such a provider **ephemeral** (`doc_storage_provider.isEphemeral`) — typically a [Local Connect companion-app](/document-management/roadmap/#local-connect-companion-app) WebDAV source reachable only while the user's machine is connected. The module then guarantees, for that source:
+The strongest form of data sovereignty is a source whose files **are kept on the user's machine and nowhere else**. The app reads them live, and what it reads can still be kept as text. Mark such a provider **ephemeral** (`doc_storage_provider.isEphemeral`) — typically a [Local Connect companion-app](/document-management/roadmap/#local-connect-companion-app) WebDAV source reachable only while the user's machine is connected. The module then guarantees, for that source:
 
-- **Raw bytes are never persisted server-side.** The module stores references and *derived* artefacts only — never raw content — for any source. A photo's preview from such a source is held in memory only, never written to disk (`utils/thumbnails.ts`).
-- **Derived data persists independently — and never on the machine.** A parsed artefact for an ephemeral source is written to a **persistent** writable store (the user's own default, else the app storage), never back onto the ephemeral provider (`resolveArtefactTarget`). So the searchable cognitive-pipeline KB (extracted text + embeddings) survives the machine going offline, while the original evidence stays local. If no persistent store is configured, `putParsedArtefact` **fails loudly** rather than persisting derived data on the ephemeral source.
-- **The integrity anchor is captured while reachable.** `createDocument` computes the `contentHash` by default for an ephemeral source (see [Chain of custody](#chain-of-custody) above), so a citation remains verifiable even after the raw original is offline.
+- **The file itself is never kept on the server.** The module stores references and what was *derived* from the file, not the file. It passes through Cloudflare and the app's server when somebody opens it or a module reads it. A photo's preview from such a source is held in memory only, never written to disk (`utils/thumbnails.ts`).
+- **Derived data persists independently — and never on the machine.** A parsed artefact for an ephemeral source is written to a **persistent** writable store (the app's storage first since v1.37.0, else the user's own default), never back onto the ephemeral provider (`resolveArtefactTarget`). So the searchable cognitive-pipeline KB (extracted text + embeddings) survives the machine going offline, while the original file stays on the machine. If no persistent store is configured, `putParsedArtefact` **fails loudly** rather than persisting derived data on the ephemeral source.
+- **The integrity anchor is captured while reachable.** `createDocument` computes the `contentHash` by default for an ephemeral source (see [Showing that a file hasn't changed](#showing-that-a-file-hasnt-changed) above), so a citation remains verifiable even after the raw original is offline.
 - **Offline is not an error.** A failed storage connection test on an ephemeral provider sets status `unavailable` (not `error`); already-ingested and derived data stays usable.
 - **A local folder can be your default; the app storage stays durable.** A user may set their Local Connect folder as their **own** default (their primary browse/upload space). The **app storage** — every user's fallback and the offline-staging store — must stay durable, so `updateAppDefault` rejects an ephemeral one, `getSharedDefaultRow` refuses to hand one back, and the admin picker hides them.
 - **Offline uploads are staged durably, then organised into the folder — never onto a store that can vanish.** If you upload through the app while your Local Connect default is offline, the bytes are staged on the app storage (under `u/<userId>/<DOC_STAGING_PREFIX>/`, inside your own folder) and a `doc_pending_reconcile` row records the intent. On reconnect the bytes are written into your local folder and the reference **route is re-pointed** — the file is never duplicated, and a durable app upload never lands on the ephemeral store itself.
 
 <Aside type="note" title="The trade-off, made explicit">
-The raw original stays on the user's machine; only the **derived** knowledge base (extracted text + embeddings) lives in the app. That is a deliberate choice — the searchable index leaves the machine, the evidence does not — and it is what lets a legal source be both *ingestible* and *never uploaded*.
+The original stays on the user's machine; the **derived** knowledge base (extracted text + embeddings) lives in the app. That is a deliberate choice, and people should know it before they use a file for search or AI: **the text of that file is then in the app**, and stays there while the computer is off. [What the web app keeps](/document-management/local-connect/security/#what-the-web-app-keeps) lists all of it. So a folder whose files must stay where they are, for privacy, for their size or because a contract says so, can be both *ingestible* and *never stored in the app as files*.
 </Aside>
 
 <Aside type="caution" title="A user's own references and their folder">
@@ -826,7 +869,7 @@ Since v1.20.0, every write to a document saves a version in the same transaction
 The controls:
 
 - **Only the user the document belongs to reads its history**, like the document. There is no admin read path.
-- **Deleting is recoverable.** A delete moves the document to the trash with its history. Deleting permanently needs a web session (never a linked computer's token) and a recent sign-in.
+- **Deleting is recoverable.** A delete moves the document to the trash with its history. Deleting permanently needs a web session (never a linked computer's token) and a recent sign-in. An admin can also have the app empty the trash after a number of days (v1.37.0+): see [below](#permanent-deletes-and-the-trash-v1370).
 - **The seal key is shared with Structure** and rotatable (`RECORD_SEAL_KEY_PREVIOUS`). Without it, versions are kept but unsealed, and Check integrity says so.
 - **File checks are audited** (`verify` in the access history).
 - **Independent timestamps send only the fingerprint** (v1.20.1+). When an admin turns them on, the version's SHA-384 fingerprint goes to the app's timestamp authority, never the document, its name or its user. The app's one timestamp service asks (its provider is on the app's Security page), and since v1.36.0 this module sends nothing to an authority itself. Each answer is checked before it is kept: the fingerprint, the nonce, the signature and a timestamping certificate that chains to a trusted root. Check integrity also compares each stamp's stored time, serial, authority and nonce with its token. The admin screen and its routes (`requireAdmin`) show the setting only.
@@ -834,18 +877,54 @@ The controls:
 - **Record holds block permanent deletion** (v1.22.0+, everything since v1.32.2). With the starter's holds (v2.17.4+), nothing of a person's is deleted or replaced while their records are on hold: see [Record holds](/document-management/history/#record-holds).
 - **A save never depends on a timestamp authority.** Stamps are asked for after the commit; an authority that is down or slow can't block or fail a change.
 
+### Permanent deletes and the trash (v1.37.0)
+
+A permanent delete removes the document, its history, its AI-use log and the processed copies made from it. By default its **file stays in the storage**, and documents stay in the trash until their owner acts. An admin can change both, on **Admin → Document Storage → Storage**.
+
+**When a document is deleted permanently, delete its file too** is off to begin with. Switched on, it deletes a file only when all of these hold:
+
+- it is on the app's current storage, or on one that was the app's before, and that isn't read-only;
+- it is in the person's own folder there (`u/<their id>/`). A file on a person's own computer or storage is never touched, nor one added for the whole app;
+- no other document, anybody's, and no processed copy is still that file, also when one place is connected in two ways: by name and by address, on two ports, or as a share and over WebDAV. Where a document on another storage could be the same file, that storage is asked first. When it has no such file, or one of another size, this one goes. When it has one of the same size, or can't say, this one stays and is counted. An accented name written in two ways (as one character, or as a letter and its accent) is one name;
+- it isn't the held copy of an upload that waited for a computer.
+
+The uploads of the admin who connected the storage are kept outside such folders, so they stay.
+
+Its previews go with it, and so do the person's share links to that one file, so an old link never opens a later file of the same name.
+
+**Nobody is left thinking a file is gone when it isn't.** The app's storage has to answer first: while it doesn't, a person's delete is refused (`503`) and nothing goes, because once a document is gone nothing says its file is left. An earlier storage may never answer again, so it refuses nobody. A PDF that was split waits for the storage its parts are on as well, and its parts never stay behind once it is gone. A file counts as deleted only when the storage says so: one that is busy, locked or refuses to answer has not said so. A storage that stops answering part-way is waited for once, for 30 seconds, and asked nothing more in that run. One that is switched off refuses instead: the app then looks whether it is there at all, for five seconds at most, and asks nothing more when it isn't. A storage's "not found" is believed only while the storage itself is there, since one that is stopped can say it of everything. Every other one stays, the Trash page and the answer say how many (`filesKept`), and the log says why with ids only. The storage is noted, so deleting the account later clears the person's folder there. Switching it on doesn't reach back: files of documents already deleted permanently stay. Whatever the setting, the dialog says what will happen to the file before anyone agrees.
+
+**Empty the trash by itself after this many days** is empty to begin with, which means never. With a number (1 to 3,650), the app deletes permanently, once a day while it is in use, what has been in the trash for longer. That includes what was there before the number was set.
+
+- **Anyone whose records are on hold is left out.** When the holds can't be read, nothing is deleted at all, and it is tried again the next day.
+- **A file still waiting to move to its owner's computer** stays until it has moved.
+- **While files are deleted too**, a document whose file is on the app's storage stays when that doesn't answer, or stops answering during the run, and is tried again the next day. One on a storage the app used before goes on its date all the same: its file is left, and goes with the account. A document whose file may be the same one as on a storage of the person's that is off waits too, for 30 more days at most. After that it goes, and its file stays.
+- At most 10,000 documents go in a run; the rest go at the next one.
+- The log and the `documents.document.purged` event say the app did it, not a person. The trash page says how many days documents stay there, and a document's own page says when it goes.
+
 ## Limits and read auditing (v1.23.0)
 
-- **Every read of a stored file is reported.** A download, a preview, a file in a zip, a file check and a read of a document's extracted text each write an audit line (ids and the action only) and fire `documents.document.accessed` with the path, for an audit module to keep. The Recent list is capped at 100 rows a person, so it is only the Recent view, never the audit trail. Every event the module fires is declared for audit (`auditEvents`).
+- **Every read of a stored file by a signed-in person is reported.** A download, a preview, a file in a zip, a file check and a read of a document's extracted text each write an audit line (ids and the action only) and fire `documents.document.accessed` with the path, for an audit module to keep. A visitor's download through a share link fires `documents.share.downloaded` instead; what a visitor only looks at is not reported. The Recent list is capped at 100 rows a person, so it is only the Recent view, never the audit trail. Every event the module fires is declared for audit (`auditEvents`).
 - **Heavy work is limited per person** on each server: two Check integrity runs that read the file again, two zips of several files, two Word documents being made. More is refused with a `409` that says to wait, as an export is (one at a time).
 - **What a storage server sends back is bounded**: a WebDAV folder listing is read up to 32 MB (a longer one up to its last whole entry, shown as truncated), and a file's details up to 1 MB, **Test** included; bucket discovery keeps real bucket names only (at most 1,000) and looks up at most 100 regions, eight at a time; an S3 upload of unknown length goes up in 8 MB parts instead of being held in memory.
 - **Connections to storage servers are closed** after each use; a download keeps its connection only until its stream is done.
+- **A storage that stops answering keeps nobody waiting** (v1.37.0). The connection is cut and the request fails when nothing has moved on it for this long, while it is the storage's turn to say something:
+
+  | Storage | How long | Longer |
+  |---|---|---|
+  | S3, R2 and WebDAV | 2 minutes, or 10 for something that changes files | By the size of a piece that is still on its way there, counted at 50 KB a second |
+  | Samba | 1 minute, and 30 seconds in all to sign in | 5 minutes when the server says that it is working on it, or a piece is still on its way there |
+
+  Something slow isn't silent: whatever still moves counts, either way. A person who is slow to send or to take a file isn't cut off either. Asking whether a storage can be reached takes at most five seconds.
+- **A download from a Samba share is read as it is taken** (v1.37.0), at most 4 MB ahead, so a large file never fills the server's memory. A file that gets shorter while it is read ends with an error, never as a whole one.
+- **An upload to a Samba share counts as saved once the share has said so** (v1.37.0): some, with a full disk, only refuse a file when it is closed.
+- **An S3 request that was given up on isn't sent again** (v1.37.0), so a late delete never reaches a new file of the same name.
 - **Pruning parsed artefacts** (permanent) asks for a web sign-in and a recent sign-in check, as Delete permanently does.
 - **Request strings and lists have length limits** (ids, paths, names, notes, keywords, provider settings, accepted types, the ingest hint), so an oversized value fails with a `400`.
 - **Stored credentials are checked with the full-length GCM tag** (a shortened tag is refused). Binding each row with AAD and deriving the key with a KDF need a versioned envelope and re-encrypting stored rows, so they stay on the roadmap.
 - **Logs don't carry server paths or storage URLs**: the Local storage test says what is wrong without the path, and erasure clean-up logs keep only the error's type.
 
-The formats and how an expert verifies versions without the app: [Record History & Integrity](/document-management/history/).
+The formats, and how an independent expert can verify versions without the app: [Record History & Integrity](/document-management/history/).
 
 ## Exports
 
@@ -871,8 +950,9 @@ Since v1.19.0 the module makes Word documents from Structure nodes ([Usage](/doc
 
 - **Values come only from Structure, as the person.** Every merge token is read through Structure's `resolveTemplate` with the requesting user's id, so Structure's access rules apply and **secret fields always read as blank**. Structure's `getNode` returns the unsealed data of the user the node belongs to; generation uses only the node's id, type and name from it.
 - **Word templates are admin-only.** Adding, changing, downloading and deleting them need `requireAdmin`. Any signed-in user can make a document, but only from a node they can open and only with an enabled template for that node's type (or an any-type one).
+- **The automatic summary can be switched off** (v1.37.0+). The server then refuses to make one, for a person and for another module.
 - **Templates are checked as they are added.** The file must be a Word document of at most 5 MB that unpacks to at most 50 MB, and its merge tokens must parse. The zip-bomb guard inflates each part with a hard cap and refuses a part whose real size differs from the size the file declares, because those sizes are the uploader's word. Raw-XML merge tokens (`{@...}`), which would put a node's text into the document as XML, are refused.
-- **Bounded work.** Loops multiply, so the limits apply to the whole document: at most 500 nodes and 1,500 reads from Structure, with values read in batches under its 2,000-character limit and each node's children read once. A loop lists at most 200 nodes and loops nest at most 3 deep. At most 50 warnings are returned.
+- **Bounded work.** Loops multiply, so the limits apply to the whole document: at most 500 nodes and 1,500 reads from Structure, with values read in batches under its 2,000-character limit. A loop lists at most 200 nodes and loops nest at most 3 deep. At most 50 warnings are returned.
 - **No values in the logs.** docxtemplater's own error printing, which includes the node's values, is turned off; the module reports errors itself.
 - **The document is stored like any upload.** It goes to the person's default storage through the normal upload path, with the same rules (their own folder on the app storage, the size cap), and is linked to the node.
 
@@ -880,9 +960,9 @@ Since v1.19.0 the module makes Word documents from Structure nodes ([Usage](/doc
 
 An admin can keep an entry type, or one field, out of AI in App Structure. A document made from such an entry is a new file holding copies of its values, and a new file is offered to AI. So Document Management keeps the document out of AI when it read any of these (asked of Structure's `getKeptOutOfAi`, and only when the app keeps something out):
 
-- an entry of a type that is kept out: the one it was made from, or one that a link (`{client->name}`), a list, a connection or a picked option led to, its name alone included;
+- an entry of a type that is kept out: the one it was made from, or one that a link (`{customer->name}`), a list, a connection or a picked option led to, its name alone included;
 - a list that follows a link field that is kept out, whatever its rows read (v1.35.3);
-- a field that is kept out, on any of those entries, one field of a group too, in the document or in its file name.
+- a field that is kept out, on any of those entries, one field of a group too, in the document or in its file name, or as the field a list is put in order by (v1.37.0+).
 
 A field left blank adds nothing, so it doesn't count. The file is marked before the upload is announced, so it is never offered. Its AI-use log and the dialog say why: **It holds something this app keeps out of AI**. When that can't be worked out (Structure doesn't answer, say), the document is kept out and both say it couldn't be checked: the person can allow it, and nobody can take back what AI has seen.
 
@@ -894,13 +974,13 @@ The module declares a **security manifest** (`security.registration.ts`) so the 
 
 <Steps>
 
-1. **Classify the user's providers.** A provider that belongs to the user is **shared infrastructure** when it is the app storage, or when any other user's reference, offline-staged upload (any status) or parsed artefact points at it. A database failure here fails the handler before anything is erased, so the account-deletion cascade retries it.
+1. **Classify the user's providers.** A provider that belongs to the user is **shared infrastructure** when it is the app storage, or when any other user's reference, offline-staged upload (any status) or parsed artefact points at it, or when somebody else deleted a document on it permanently (v1.37.0+), because its file may still be there. A database failure here fails the handler before anything is erased, so the account-deletion cascade retries it.
 
 2. **Purge the bytes the user's rows point at:** parsed artefacts (`purgeUserArtefactBlobs`) and offline-staged uploads (`purgeUserStagedBytes`), by exact path, best effort.
 
-3. **Sweep the user's folder on the app's storage.** Everything under `u/<userId>/` is deleted, recursively, on every shared store the user has bytes on: the current app storage, stores that were the app storage before or hold the user's staged uploads (found from the user's own rows), and the user's own providers classified as shared infrastructure. That folder is reserved for that user. Local Connect (ephemeral) stores are never swept, because they are a user's own machine.
+3. **Sweep the user's folder on the app's storage.** Everything under `u/<userId>/` is deleted, recursively, on every store that is or was the app's: the current app storage, stores that were the app storage before, also when no document of the user's points at them any more (v1.37.0+), stores that hold the user's staged uploads, and the user's own providers classified as shared infrastructure. That folder is reserved for that user. Afterwards the storage is asked what is left in it (v1.37.0+): only an empty folder, or none, counts as cleared, whatever the storage answered to the delete. Local Connect (ephemeral) stores are never swept, because they are a user's own machine.
 
-4. **Purge the server-local folder** `DOC_LOCAL_BASE_PATH/u/<userId>`, where a user's Local provider keeps its files, and which is left behind even after the provider is removed. The purge is skipped when that folder is part of a shared store: the user's Local provider is shared infrastructure, or a Local provider that belongs to someone else (typically the organisation) is based on, above or inside it. If an overlap cannot be ruled out, the folder is kept and reported.
+4. **Purge the server-local folder** `DOC_LOCAL_BASE_PATH/u/<userId>`, where a user's Local provider keeps its files, and which is left behind even after the provider is removed. It is looked for even when Local isn't one of the kinds of storage switched on (v1.37.0+). The purge is skipped when that folder is part of a shared store: the user's Local provider is shared infrastructure, or a Local provider that belongs to someone else (typically the organisation) is based on, above or inside it. If an overlap cannot be ruled out, the folder is kept and reported.
 
 5. **Tear down Local Connect managed tunnels** at Cloudflare, and let go of the photo previews this server's memory holds for every store the user had files on (those kept in the app storage went with the person's folder; other people's are made again when next asked for).
 
@@ -931,7 +1011,7 @@ The category names below are exactly those declared in the manifest's `dataCateg
 | `node_links` | `owned` | `doc_node_link` rows |
 | `folder_bookmarks` | `owned` | `doc_folder_bookmark` rows |
 | `included_folders` | `owned` | `doc_included_folder` rows |
-| `recent_access_log` | `owned` | `doc_recent_access` audit rows |
+| `recent_access_log` | `owned` | `doc_recent_access` rows (the Recent list) |
 | `parsed_artefacts` | `owned` | `doc_parsed_artefact` rows **and** the artefact bytes |
 | `pending_reconcile` | `owned` | `doc_pending_reconcile` rows **and** the offline-staged upload bytes |
 | `local_connect_tunnels` | `owned` | `doc_local_connect_tunnel` rows, and the Cloudflare tunnel and DNS record |
@@ -997,10 +1077,12 @@ A consolidated lookup of every control described on this page.
 | Short-lived presigned URLs | Preview-only, provider-issued (S3/R2) | `preview` endpoint (`{ kind: 'url' }`) |
 | PDF preview worker | PDF.js worker bundled from the installed `pdfjs-dist` and served same-origin; no third-party CDN code runs in the app origin or sees previewed PDFs | `FilePreview.tsx` |
 | Read-only enforcement | `assertWritable()` → `ReadOnlyError` (403) at the adapter | Adapters |
-| Ephemeral (Local Connect) sovereignty | Raw bytes never persisted; derived artefacts redirected off the machine; `contentHash` by default; offline ⇒ `unavailable` | `isEphemeral`, `resolveArtefactTarget`, `createDocument` |
+| Ephemeral (Local Connect) sovereignty | Raw bytes never persisted; derived artefacts kept on the app's storage, never on the machine; `contentHash` by default; offline ⇒ `unavailable` | `isEphemeral`, `resolveArtefactTarget`, `createDocument` |
 | Content integrity | SHA-256 `contentHash` + Verify Integrity re-hash | `utils/encryption.ts`, `doc_document` |
-| Access audit trail | `doc_recent_access` (who / what / action / when) | Database |
-| Security audit log | Log lines tagged `audit: true` for provider, tunnel, admin-policy and erasure events, with the admin `actorId` on policy changes | Backend log |
+| Recent list | `doc_recent_access` (who / what / action / when), each person's newest 100 | Database |
+| Share links | Only the shared path, checked again on every request; on the app's storage only inside the owner's own folder, and only their documents | `document-management.sharing.ts` |
+| Permanent deletes | Refused while records are on hold; the file goes too only when an admin says so, from the owner's own folder on the app's storage, and only when nothing else uses it | `purgeDocuments`, `deletePurgedFiles`, `emptyOldTrash` |
+| Security audit log | Log lines tagged `audit: true` for reads of stored files, and for provider, tunnel, admin-policy, permanent-delete and erasure events, with the admin `actorId` on policy changes | Backend log |
 | Path-traversal prevention | `safeResolve()` → `PathTraversalError` (403) | `LocalAdapter` |
 | Upload size enforcement | Counting transform aborts at the effective cap (admin override, else `DOC_MAX_UPLOAD_SIZE`) | `runSizeLimitedUpload`, `createSizeLimiter` |
 | Parsed-artefact integrity | SHA-256 `artefactHash` per stored artefact + `sourceContentHash` link | `doc_parsed_artefact` |

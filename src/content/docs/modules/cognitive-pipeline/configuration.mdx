@@ -70,7 +70,7 @@ The engine has changed what two of its AI Core markers say: `cognitive-db/entiti
 
 ## Deploying the Docling Sidecar
 
-From v1.15.0, Office documents (DOCX/XLSX/PPTX) and audio/video **recordings** are acquired through an optional [Docling](https://github.com/docling-project/docling) sidecar — IBM's `docling-serve`. It is **inert until you set `DOCLING_SERVE_URL`**; without it the built-in processors handle PDFs (`pdf-parse`) and the `office` / `recording` content types are unavailable. When configured, PDFs route through Docling with the built-in extractor as a fallback.
+From v1.15.0, Office documents (DOCX/XLSX/PPTX) are read, and audio/video **recordings** can be, through an optional [Docling](https://github.com/docling-project/docling) sidecar — IBM's `docling-serve`. It is **inert until you set `DOCLING_SERVE_URL`**; without it the built-in processors handle PDFs (`unpdf`) and the `office` / `recording` content types are unavailable. When configured, PDFs route through Docling with the built-in extractor as a fallback.
 
 <Aside type="caution" title="Verify the API shape against the running service">
 The client talks to docling-serve's async API (`POST /v1/convert/source/async` → poll `/v1/status/poll/{task_id}` → `GET /v1/result/{task_id}`). The exact request/response field names should be confirmed against the live service's OpenAPI at `GET {DOCLING_SERVE_URL}/docs` — they are isolated in two adapter functions in the client, so they are cheap to adjust if your service differs.
@@ -86,6 +86,7 @@ Docling reads every document, including the ones [kept out of AI](/modules/cogni
 
 - Leave `DOCLING_SERVE_ENABLE_REMOTE_SERVICES` off (it is off unless someone turned it on). With it off, Docling cannot call a model anywhere else.
 - Leave the `DOCLING_SERVE_ALLOW_CUSTOM_...` settings off as well.
+- **Don't set `DOCLING_SERVE_ARTIFACTS_PATH`.** Each image brings the models that fit its version, and knows where they are. Pointed at a folder of your own, it downloads nothing, and after an update it looks for models that aren't there: every document then fails with "Internal processing error", while the server says it is healthy. If it is set, delete it (an empty value isn't the same) and deploy again. Coolify keeps two copies of each setting: the one that counts is under **Production Environment Variables**, and the one under **Preview Deployments** isn't used here.
 
 <Aside type="caution" title="Use https for a Docling server on the internet">
 Whole documents are sent to Docling. On this computer, or on the same private network as the backend, http is fine. Anywhere else, give it an https address and a key (`DOCLING_SERVE_API_KEY` on both sides): over http anyone on the way could read a document, and without a key anyone who finds the address can use the server. The source's pipeline shows a warning while the address is an http one on the internet.
@@ -99,8 +100,9 @@ Run docling-serve alongside your backend. The container listens on port **5001**
 # docker-compose.yml
 services:
   docling:
-    image: quay.io/docling-project/docling-serve
-    # or: ghcr.io/docling-project/docling-serve
+    # No graphics card needed. Name a version: "latest" is the newest unreleased build.
+    image: quay.io/docling-project/docling-serve-cpu:v1.43.0
+    # or: ghcr.io/docling-project/docling-serve-cpu:v1.43.0
     ports:
       - "3260:5001"
     restart: unless-stopped
@@ -113,8 +115,10 @@ Then point the backend at it:
 DOCLING_SERVE_URL=http://localhost:3260
 ```
 
-<Aside type="note" title="ASR (recordings) needs a larger image">
-The base image converts documents (Office, PDF). Audio/video transcription (`recording` → Whisper ASR) additionally needs `ffmpeg` and the Whisper models, which ship in the larger ASR-enabled / GPU variant of the image (e.g. a `-cu` / GPU tag). Use that image if you need `recording` support; the base image is enough for `office` and PDF.
+<Aside type="note" title="The ready-made images don't read recordings">
+They read documents. None of them has a speech reader inside, the ones for a graphics card included (checked for 1.43.0, on 23 December 2026), so a recording needs an image you build yourself with Docling's speech packages. One of its speech models (Granite Speech Plus) says who is speaking too; the pipeline doesn't read speakers from Docling yet. For recordings with speakers, use a transcription operation on the [Transcribe node](/modules/cognitive-pipeline/pipeline/#audio-and-video--the-transcribe-node). AI Core has none yet.
+
+They don't read `.rtf` files either: Docling needs LibreOffice for that, which isn't inside. Save the file as PDF or Word.
 </Aside>
 
 ### Deploying on Coolify
@@ -123,16 +127,17 @@ Deploy docling-serve as its own Docker service and give the backend its internal
 
 <Steps>
 
-1. In your Coolify project, add a new **Docker Image** resource using `quay.io/docling-project/docling-serve` (or the ASR / GPU variant if you need recordings).
+1. In your Coolify project, add a new **Docker Image** resource using `quay.io/docling-project/docling-serve-cpu`, or `docling-serve` with a graphics card. Give it a version as the tag, such as `v1.43.0`, not `latest`: that is the newest unreleased build, and what it means changes from one deploy to the next. To go back, put the old version in and deploy again.
 2. Set the container port to **5001** (optionally expose it on `3260` for external testing — internal service-to-service traffic does not need a public port).
 3. Deploy it on the same internal network as the backend.
 4. On the backend service, set `DOCLING_SERVE_URL` to the sidecar's **internal** URL — e.g. `http://docling:5001` (use the service name Coolify assigns, not a public hostname).
 5. Redeploy the backend so it picks up the variable, then confirm the OpenAPI is reachable at `{DOCLING_SERVE_URL}/docs`.
+6. With a key, set it as the environment variable `DOCLING_SERVE_API_KEY` on both sides. Leave Coolify's own **HTTP Basic Authentication** off: the pipeline doesn't send that kind, and every document would be refused.
 
 </Steps>
 
 <Aside type="note" title="Host sizing">
-The base image (Office / PDF / OCR) wants roughly **4 GB RAM free**, and OCR is CPU-bound so vCPUs drive conversion throughput. Practical guidance: **4 GB / 2 vCPU** is the floor for Coolify + Docling alone; **8 GB / 4 vCPU** is comfortable once the app backend + database share the host. A 1 GB–2 GB / 1 vCPU box will thrash. Audio/ASR (`recording`) is much heavier — more RAM and ideally a GPU; on CPU-only hosts, prefer routing transcription through AI Core to a hosted provider rather than self-hosting Docling ASR.
+The base image (Office / PDF / OCR) wants roughly **4 GB RAM free**, and OCR is CPU-bound so vCPUs drive conversion throughput. Practical guidance: **4 GB / 2 vCPU** is the floor for Coolify + Docling alone; **8 GB / 4 vCPU** is comfortable once the app backend + database share the host. A 1 GB–2 GB / 1 vCPU box will thrash. Audio/ASR (`recording`) is much heavier — more RAM and ideally a GPU; it is better done by a transcription operation.
 </Aside>
 
 ---
@@ -167,7 +172,7 @@ Each step that uses AI calls an operation in [AI Core](/modules/ai-core/) by its
 | `cognitive-db/extract-entities` | **Find what it mentions**, on a source: the people, places and things in the content, and how they are related |
 | `cognitive-db/extract-entities-with-proposals` | The same, on a source whose **Ontology Growth** is on: it also suggests a type for what fits none |
 | `cognitive-db/summarise` | The summary of a document. It is only used while **Summaries** is on |
-| `cognitive-pipeline/populate-fields` | **Populate fields**: filling an entry's fields from a document or a conversation, and **Process document** |
+| `cognitive-pipeline/populate-fields` | **Populate fields**: filling an entry's fields from a document or a conversation, and **Process document**. A second time for the fields of the entries it links to (v2.2.42) |
 | `cognitive-pipeline/split-conversation` | **Split by topic too**, on the Texts and emails pipeline node. It is only used while that is on |
 | `cognitive-pipeline/fill-rows` | **Fill rows** (v2.2.27). It is only used while that is on |
 | `cognitive-pipeline/fill-meaning` | **Meaning**, on the Engine tab (v2.2.28). It is only used while that is on |
@@ -654,6 +659,9 @@ The module creates 12 Prisma models — the cognitive-db engine's 4 process tabl
 | `cog_ingest_entry_embedding` | `cog_ingest_entry_embeddings` | Which of a person's entries in Structure are embedded, and which wait (v2.2.13). Never what they hold |
 | `cog_ingest_message_piece` | `cog_ingest_message_pieces` | Which of a person's texts and emails were read together, and the embedding of each piece (v2.2.18). Never a word of them. The embedding is a plain list of numbers, so the table is the same in an app whose Structure keeps no embeddings |
 | `cog_ingest_conversation` | `cog_ingest_conversations` | Which messages an entry was made from, or is to be (v2.2.20), and whether they were put in it (v2.2.25). Never a word of them |
+| `cog_ingest_entry_meaning` | `cog_ingest_entry_meanings` | Which of the entries people write were given their Meaning, and which wait (v2.2.46). Never what they hold |
+| `cog_ingest_entry_compare` | `cog_ingest_entry_compares` | Which of the entries people write were compared with the others, and which wait (v2.2.47). Never what they hold, or what they are like |
+| `cog_ingest_origin` | `cog_ingest_origins` | Which run filled a field of an entry, or made the entry, and how (v2.2.51). Never the value: a fingerprint of it, to tell whether it was changed since |
 | `cog_ingest_known_name` | `cog_ingest_known_names` | A name a person said is one of their entries (v2.2.36): a key made from it, and which entry. Never the name |
 
 <Aside type="caution">
