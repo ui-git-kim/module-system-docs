@@ -23,7 +23,11 @@ src/scaffold/
 ├── enable.ts            # Re-enable a disabled module
 ├── disable.ts           # Disable without removing
 ├── update-schema.ts     # Deprecated — schema updates now handled by update.ts
-├── migrations.ts        # Per-module SQL/TS DB migrations + migrate-db
+├── schema-step.ts       # The module's tables: the Prisma step of init and update
+├── migrations.ts        # The module's own data changes: writes the files into the app, migrate-db
+├── migration-core.ts    # Runs them: shared by the CLI and a live server
+├── migration-db.ts      # Its database connection (the app's own pg)
+├── run-module-migrations.ts  # Built into the app as prisma/module-migrations/run.mjs, for a live server
 ├── dependency-resolver.ts  # Dependency resolver contract + dry-run graph resolution
 ├── lifecycle-utils.ts   # Lifecycle hook infrastructure
 ├── module-contract.ts   # SYNCED COPY of the starter's foundation ModuleContract
@@ -58,23 +62,23 @@ When a user runs `npx my-module init`, the scaffold runs three preliminary check
 - **Interactive setup** — Asks the module's setup questions (from `module.ts`), detects frontend/backend paths, asks about auto-registration, shadcn components, and dependency installation.
 
 <Steps>
-1. **Copy database schema** — Detects Prisma structure (multi-file or single-file), processes template placeholders, appends models. For multi-file setups, creates `prisma/my-module.prisma`. For single-file, appends to `schema.prisma`
+1. **Copy database schema** — Runs `onPrepareDatabase` for the current module *and every other enabled installed module* (from `.module-manifests.json`), so a sibling can declare a Postgres extension a migration needs, and then the migrations that are already waiting. Next it detects the Prisma structure (multi-file or single-file), processes template placeholders and writes the models: `prisma/schema/my-module.prisma` for multi-file, appended to `schema.prisma` for single-file
 
-2. **Generate frontend files** — Creates directory structure, processes all frontend templates (replacing placeholders), adds version headers, writes files. Processes `templates`, `indexFiles`, and `registrations` from your module config
+2. **Set up database** — Brings the database up to date with exactly that change, and **never with `prisma migrate dev`**, which could reset a database that carries things made while the app runs. See [How the tables reach the database](/module-starter/database/#how-the-tables-reach-the-database). Steps 1 and 2 come first (v1.32.10): when the database refuses, or isn't there, the install stops with the schema put back and nothing else written
 
-3. **Generate backend files** — Same process for backend templates. Uses your `indexTemplate` if provided, otherwise generates one with side-effect registration imports
+3. **Generate frontend files** — Creates directory structure, processes all frontend templates (replacing placeholders), adds version headers, writes files. Processes `templates`, `indexFiles`, and `registrations` from your module config
 
-4. **Auto-register** — Wires the module into the app (see [Auto-Registration](#auto-registration) below)
+4. **Generate backend files** — Same process for backend templates. Uses your `indexTemplate` if provided, otherwise generates one with side-effect registration imports
 
-5. **Environment variables** — Collects values for env variables (supporting `secret` input and `when` conditionals), writes to frontend `.env` (with `VITE_` prefix) and backend `.env` separately. In `--no-interactive`/CI runs (v1.13.0+) it does not prompt — it uses each variable's declared default and warns about any required variable left unset
+5. **Auto-register** — Wires the module into the app (see [Auto-Registration](#auto-registration) below)
 
-6. **Install UI components** — Installs only the shadcn components missing from the app. Uses the host's `scripts/shadcn-baseline.mjs add --missing -- <names>` (starter v2.16.2+; keeps the app's existing ui/hooks/lib files, then runs `doctor --quiet`), otherwise `npx shadcn@latest add <names> -y` without `--overwrite`. It then checks the files exist and reports any that don't. Also handles third-party UI libraries (`uiLibraries` config) with their registries
+6. **Environment variables** — Collects values for env variables (supporting `secret` input and `when` conditionals), writes to frontend `.env` (with `VITE_` prefix) and backend `.env` separately. In `--no-interactive`/CI runs (v1.13.0+) it does not prompt — it uses each variable's declared default and warns about any required variable left unset
 
-7. **Install dependencies** — Runs `npm install` in frontend and backend directories. Handles provider-specific dependencies based on setup answers
+7. **Install UI components** — Installs only the shadcn components missing from the app. Uses the host's `scripts/shadcn-baseline.mjs add --missing -- <names>` (starter v2.16.2+; keeps the app's existing ui/hooks/lib files, then runs `doctor --quiet`), otherwise `npx shadcn@latest add <names> -y` without `--overwrite`. It then checks the files exist and reports any that don't. Also handles third-party UI libraries (`uiLibraries` config) with their registries
 
-8. **Set up database** — For schema-bearing modules, applies the schema the **drift-immune** way: `prisma generate`, then `prisma migrate diff` (offline delta) → a real migration under `prisma/migrations/` → `prisma migrate deploy` — **never `prisma migrate dev`**, so a shared DB carrying runtime-created objects is never reset (skipped when the module ships no schema). **Immediately before the migrate**, the scaffold runs `onPrepareDatabase` for the current module *and every other enabled installed module* (from `.module-manifests.json`) — so a sibling can declare a Postgres extension a pending migration needs. Best-effort; see [Database](/module-starter/database/) and [Lifecycle Hooks → onPrepareDatabase](/module-starter/lifecycle-hooks/)
+8. **Install dependencies** — Runs `npm install` in frontend and backend directories. Handles provider-specific dependencies based on setup answers
 
-9. **Run module database migrations** — Materialises then applies the module's shipped SQL/TS backfill migrations after the Prisma schema migrate; a failure **stops the install** (manifest and lifecycle hooks are skipped)
+9. **Run module database migrations** — Writes the module's SQL/TS data changes into the app and runs them; a failure **stops the install** (manifest and lifecycle hooks are skipped). Put it right and run `init` again
 
 10. **Save manifest** — Saves `.module-manifests.json` tracking all installed files and registrations, plus `.module-state.json` with the setup answers
 
@@ -244,9 +248,9 @@ For lifecycle hook details, see [Lifecycle Hooks](/module-starter/lifecycle-hook
 
 | Command | Purpose | Key Options |
 |---------|---------|-------------|
-| `init` | Install module into app | `--force` (overwrite), `--no-interactive` |
-| `update` | Update templates and schema to latest | `--dry-run`, `--force`, `--skip-schema` |
-| `reconfigure` | Change install-time answers / toggle gated features | `--set`, `--dry-run`, `--force`, `--skip-schema` |
+| `init` | Install module into app | `--force` (overwrite), `--no-interactive`, `--allow-data-loss` |
+| `update` | Update templates and schema to latest | `--dry-run`, `--force`, `--skip-schema`, `--allow-data-loss` |
+| `reconfigure` | Change install-time answers / toggle gated features | `--set`, `--dry-run`, `--force`, `--skip-schema`, `--allow-data-loss` |
 | `migrate` | Add version headers to old files | `--dry-run` |
 | `migrate-db` | Run the module's database migrations (SQL + TS backfills) | `--dry-run` |
 | `uninstall` | Remove module completely | `--force`, `--keep-data`, `--export <path>` |
@@ -257,7 +261,7 @@ For lifecycle hook details, see [Lifecycle Hooks](/module-starter/lifecycle-hook
 | `update-schema` | *(Deprecated)* — Use `update` instead | — |
 
 <Aside type="note">
-When the `update` command detects schema changes and you confirm the update, it automatically applies them — `prisma generate`, then an offline `prisma migrate diff` → migration file → `prisma migrate deploy` (never `prisma migrate dev`, so a drifted DB isn't reset) — no manual step needed. Schema comparison also normalises Windows line endings (CRLF → LF) so that line-ending differences on Windows don't trigger false positives.
+When the `update` command detects schema changes and you confirm the update, it writes them as a migration and runs it (never `prisma migrate dev`, so a drifted DB isn't reset), and stops before it deletes anything people saved. See [How the tables reach the database](/module-starter/database/#how-the-tables-reach-the-database). Schema comparison also normalises Windows line endings (CRLF → LF) so that line-ending differences on Windows don't trigger false positives.
 </Aside>
 
 For detailed documentation of each command including step-by-step behaviour, output examples, and common errors, see [CLI Reference](/module-starter/cli-reference/).
