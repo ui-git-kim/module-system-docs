@@ -1,7 +1,7 @@
 ---
 title: Integration
 description: How other modules gate features on the plan, register entitlements, and call the billing service
-lastUpdated: 2026-12-13
+lastUpdated: 2026-12-25
 sidebar:
   order: 3
 ---
@@ -70,7 +70,9 @@ Entitlements are numeric plan limits (e.g. "Pro allows 25 projects"). The effect
 | Payment failed | The plan's for the days the admin allows (7 to begin with), then the free ones |
 | Cancelled, paused, never paid, or none | The free ones |
 
-When Stripe can't be reached, the plan's last known limits are used, then the plan as it was published from the app, so an outage never takes away what somebody pays for.
+When Stripe can't be reached, the plan's last known limits are used, then the plan as it was published from the app, so an outage never takes away what somebody pays for. The same goes for a live subscription that the app's Stripe key can't reach.
+
+**A test subscription counts for nothing on a live key.** Somebody who tried a plan in test mode has the free limits once the app is live, and can subscribe for real.
 
 ### Step 1 — Register Your Entitlement (frontend)
 
@@ -167,7 +169,7 @@ Both registries are plain in-process registries populated by side-effect imports
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `register` | `(definition: EntitlementDefinition) => void` | Register a limit definition (with optional `getUsage`) |
+| `register` | `(definition: EntitlementDefinition) => boolean` | Register a limit definition (with optional `getUsage`) |
 | `get` | `(key: string) => EntitlementDefinition \| undefined` | Look up a definition |
 | `getDefaultLimit` | `(key: string) => number` | Default limit for a key (0 if unregistered) |
 | `getAll` | `() => EntitlementDefinition[]` | All registered definitions |
@@ -191,10 +193,10 @@ interface EntitlementDefinition {
 
 interface EntitlementCheck {
   key: string;
-  limit: number;        // effective limit for the current plan
+  limit: number;        // effective limit for the current plan, -1 is unlimited
   used: number;
-  remaining: number;
-  allowed: boolean;     // used < limit
+  remaining: number;    // -1 when unlimited
+  allowed: boolean;     // used < limit, or unlimited
   percentUsed: number;  // 0–100
 }
 
@@ -208,7 +210,7 @@ type EntitlementConfig = Record<string, EntitlementConfigEntry>;
 ```
 
 <Aside type="tip" title="Metadata naming">
-Only Stripe product metadata keys starting with `max_` or `limit_` are read (values parsed as integers). Pick one key per limit and use it identically in Stripe metadata, your registrations, and your checks.
+Only Stripe product metadata keys starting with `max_` or `limit_` are read. A value must be a whole number, such as `25` or `25,000`, and `-1` is unlimited. One that can't be read, such as `10k`, is ignored, and the admin page says so: people keep the limit last published from the app, if there is one. Pick one key per limit and use it identically in Stripe metadata, your registrations, and your checks.
 </Aside>
 
 ---
@@ -254,12 +256,12 @@ Methods about a person take their tenant ID (`req.user.tenantId ?? req.user.id`)
 | Method | Parameters | Returns | Description |
 |--------|-----------|---------|-------------|
 | `getSubscription(tenantId)` | `string` | `SubscriptionResponse` | Status + plan details (plan fetched from Stripe, 5-min cache) |
-| `getOrCreateStripeCustomer(tenantId, email)` | `string, string` | `string` | Their Stripe customer, made and saved the first time |
+| `getOrCreateStripeCustomer(tenantId, email)` | `string, string` | `string` | Their Stripe customer, made and saved the first time. Only the email address is sent |
 | `createCheckoutSession(tenantId, email, priceId)` | `string, string, string` | `string` (URL) | Refuses a price not on sale, a second subscription, and a checkout before a webhook is connected ([details](/modules/billing/usage/#what-checkout-refuses)) |
-| `createPortalSession(tenantId, priceId?)` | `string, string?` | `string` (URL) | Customer Portal, or its plan-change page. `NotFoundError` without a subscription |
+| `createPortalSession(tenantId, priceId?)` | `string, string?` | `string` (URL) | Customer Portal, or its plan-change page. `NotFoundError` for somebody who has never had a subscription |
 | `getPlanCards(tenantId)` | `string` | `PlanCardsResponse` | The plans on sale, as this person sees them |
 | `getPlanDetails(productId, priceId)` | `string, string` | `SubscriptionPlan` | Product + price from Stripe, cached 5 minutes |
-| `getPaymentMethod(tenantId)` | `string` | `PaymentMethodResponse \| null` | Default card on file |
+| `getPaymentMethod(tenantId)` | `string` | `PaymentMethodResponse \| null` | How they pay: a card, Link, a bank debit… Only a card has a brand and an expiry |
 | `getInvoices(tenantId, limit?)` | `string, number` | `InvoicesListResponse` | Invoice history with `hasMore` |
 
 **Entitlements:**
@@ -278,17 +280,28 @@ Methods about a person take their tenant ID (`req.user.tenantId ?? req.user.id`)
 | `getStripeConfig()` | — | `StripeConfig` | Trial and grace settings |
 | `setStripeConfig(actorId, config)` | `string, StripeConfig` | `StripeConfig` | Save them |
 | `resolveWebhookSecret()` | — | `string \| null` | The saved signing secret (decrypted), else the environment's |
-| `connectWebhook(actorId, publicUrl)` | `string, string` | `{ endpointId, connected }` | Make the Stripe endpoint and save its secret encrypted |
+| `canRecordPayments()` | — | `{ ok, problem, reason }` | Whether a checkout may open: is there a working webhook for the Stripe account in use? Throws a 503 when Stripe has to be asked and doesn't answer |
+| `connectWebhook(actorId, publicUrl)` | `string, string` | `{ endpointId, connected, warning }` | Check the address, make the Stripe endpoint and save its secret encrypted |
+| `rebuildWebhook(actorId)` | `string` | `{ endpointId, connected }` | Bring the same endpoint up to date and switch it on |
+| `checkWebhook()` | — | `void` | Ask Stripe whether the webhook still works. Once a day |
 | `getConnectionStatus()` | — | `{ webhookConnected, endpointId, source, suggestedUrl }` | Whether there is a secret and where it comes from, never the secret |
 
-**Webhook sync** (`syncSubscriptionFromWebhook`, `handleSubscriptionDeleted`, `handlePaymentFailed`, `handlePaymentSucceeded`, `handleTrialWillEnd`) is called by the webhook handler. Don't call it yourself: each needs the time Stripe sent the event, to ignore what arrives late.
+**How things stand at Stripe:**
+
+| Method | Parameters | Returns | Description |
+|--------|-----------|---------|-------------|
+| `syncPerson(tenantId, heard?)` | `string, { at?, about? }` | `{ row, atStripe } \| null` | Ask Stripe about this person's subscriptions and save how they stand. Safe to call at any time: it is what every message does |
+| `checkSubscription(tenantId)` | `string` | `SubscriptionResponse` | `getSubscription`, after asking Stripe. Answers with what is saved when Stripe doesn't answer |
+| `checkAllSubscriptions(signal?)` | `AbortSignal?` | `number` | The daily check: compares Stripe's list of subscriptions with the app's, and asks about each person who differs. Also runs after the webhook is set up or rebuilt |
+
+`syncCustomer`, `handleTrialWillEnd` and `recordWebhookDelivery` belong to the webhook handler.
 
 **Lifecycle (account deletion):**
 
 | Method | Parameters | Returns | Description |
 |--------|-----------|---------|-------------|
-| `cancelStripeSubscriptionForTenant(tenantId)` | `string` | `void` | Closes their open checkouts and cancels every subscription. Keeps the Stripe customer and invoices, unless they never had either. Safe to run again |
-| `deleteStripeCustomerForTenant(tenantId)` | `string` | `void` | **Complete deletion**: removes the Stripe customer and invoices. Nothing in the module calls it. A [hold](/getting-started/privacy-model/#holds-the-person-decides) on the person's records refuses it |
+| `cancelStripeSubscriptionForTenant(tenantId)` | `string` | `void` | Closes their open checkouts and cancels every subscription. Keeps the Stripe customer and invoices. The customer of somebody who never had a subscription or an invoice is deleted. Throws while a real subscription is in a Stripe account the key can't reach. Safe to run again |
+| `deleteStripeCustomerForTenant(tenantId)` | `string` | `void` | **Complete deletion**: deletes the Stripe customer, and Stripe cancels their subscriptions with it. It removes no invoices. Nothing in the module calls it. A [hold](/getting-started/privacy-model/#holds-the-person-decides) on the person's records refuses it |
 
 ---
 
@@ -318,13 +331,13 @@ All fire **after** the local `Subscription` row is committed, and **fire-and-for
 
 | Hook (`BILLING_HOOKS.*`) | Name | When | Context |
 |--------------------------|------|------|---------|
-| `subscriptionUpdated` | `billing.subscription.updated` | Every webhook sync (created/updated) | `{ tenantId, status, previousStatus, productId, priceId, cancelAtPeriodEnd, trialEndsAt, currentPeriodEnd }` |
-| `subscriptionCanceled` | `billing.subscription.canceled` | `customer.subscription.deleted` | `{ tenantId, stripeSubscriptionId }` |
-| `paymentFailed` | `billing.payment.failed` | Renewal failed → `past_due` | `{ tenantId }` |
-| `paymentRecovered` | `billing.payment.recovered` | `past_due` → `active` after payment | `{ tenantId }` |
-| `trialWillEnd` | `billing.trial.will_end` | `customer.subscription.trial_will_end` (~3 days out) | `{ tenantId, trialEndsAt }` |
+| `subscriptionUpdated` | `billing.subscription.updated` | Something changed: a new subscription, its status, plan, price or dates, or set to end | `{ tenantId, status, previousStatus, productId, priceId, cancelAtPeriodEnd, trialEndsAt, currentPeriodEnd }` |
+| `subscriptionCanceled` | `billing.subscription.canceled` | The subscription is over. Fired **instead of** `updated` | `{ tenantId, stripeSubscriptionId }` |
+| `paymentFailed` | `billing.payment.failed` | A payment failed → `past_due`. Beside `updated` | `{ tenantId }` |
+| `paymentRecovered` | `billing.payment.recovered` | `past_due` → `active` after payment. Beside `updated` | `{ tenantId }` |
+| `trialWillEnd` | `billing.trial.will_end` | About 3 days before a trial ends, unless they have cancelled or the trial is over. Can come twice | `{ tenantId, trialEndsAt }` |
 
-`status`/`previousStatus` are lowercased, matching `getSubscription`. `previousStatus` is `null` on the first sync.
+**Each change is told once**, however often Stripe sends its message. `status`/`previousStatus` are lowercased, matching `getSubscription`. `previousStatus` is `null` when they had no subscription before.
 
 ### Filter hook
 
@@ -341,7 +354,9 @@ import { BILLING_HOOKS } from '../billing/index.js';
 filterRegistry.registerAsync(
   BILLING_HOOKS.entitlements,
   'my-module',
-  (limits, ctx) => ({ ...limits, max_things: (limits.max_things ?? 0) + 5 }),
+  // -1 is unlimited, so leave that as it is
+  (limits) =>
+    limits.max_things === -1 ? limits : { ...limits, max_things: (limits.max_things ?? 0) + 5 },
 );
 ```
 
@@ -353,10 +368,10 @@ Billing registers **no dashboard widgets**. To surface billing state on the dash
 import { useSubscription } from '@/features/billing';
 
 export function PlanWidget() {
-  const { subscription, isTrial } = useSubscription();
+  const { subscription, hasSubscription, isTrial } = useSubscription();
   return (
     <div>
-      <p>{subscription?.plan?.name ?? 'No plan'}</p>
+      <p>{hasSubscription ? (subscription?.plan?.name ?? 'Your plan') : 'No plan'}</p>
       {isTrial && <p>{subscription?.daysRemaining} trial days left</p>}
     </div>
   );
@@ -395,8 +410,8 @@ With row security on, a query outside `withTenantContext` finds nothing. Use the
 
 | Handler | What it does |
 |---------|--------------|
-| Deletion `billing.subscription` (order `500`) | Closes open checkouts and cancels every subscription at Stripe, then deletes the person's row. A failure at Stripe stops the deletion, so it can be tried again. Stripe keeps the customer and invoices, for tax |
-| Export `billing.account` | The person's subscription. Invoices and cards are in the Stripe portal |
+| Deletion `billing.subscription` (order `500`) | Closes open checkouts, takes the person's id in this app off their Stripe customer (put there before v2.4.0) and cancels every subscription at Stripe, then deletes the person's row. If Stripe can't be reached, or a subscription that is still open belongs to a Stripe account the key can't reach, the deletion stops with the reason. It can be tried again: what the handlers before this one deleted stays deleted, and the account itself is still there |
+| Export `billing.account` | `{ subscription, planName, notIncluded }`. `notIncluded` says that invoices, payments and card details are kept by Stripe, and that the billing page opens them when it can |
 
 An admin who deletes their account leaves the plans, settings and webhook as they are.
 
@@ -406,9 +421,11 @@ Registered as **Payments** (starter v2.21.0+). The answers are worked out each t
 
 | On the statement | Follows |
 |--------|---------|
-| Stripe takes the payments, and keeps payment records after an account is deleted | Shown while the app has a Stripe key, and after that for as long as anybody in the app still has something at Stripe. Then it says the app no longer takes payments |
-| "Test mode: no real money is taken" | The key: `sk_test_` or `rk_test_` |
-| **You pay**, and the country | Your Stripe account: its **public business name** (Stripe → Settings → Business → Public details) and the country it is registered in. Asked once a day and saved with a mark of the key it goes with, so a changed key reads "Not confirmed" until Stripe has been asked again, which the next statement starts by itself |
+| Stripe takes the payments, and keeps payment records after an account is deleted | Shown while the app has a Stripe key, and after that for as long as anybody in the app still has something at Stripe |
+| "The app no longer takes payments" | Only without a Stripe key **and** when nobody has a real subscription that is still open. Without a key those people still pay at Stripe |
+| "Test mode: no real money is taken" | A test key (`sk_test_` or `rk_test_`), and nobody has a real subscription that is still open |
+| Deleting the account ends the subscription | Said only when that is certain: Stripe has said which account the key is for, and every real subscription that is still open is in it. Otherwise the sentence is left out |
+| **You pay**, and the country | Your Stripe account: its **public business name** (Stripe → Settings → Business → Public details) and the country it is registered in. Asked once a day and saved with a mark of the key it goes with, so a changed key reads "Not confirmed" until Stripe has been asked again, which the next statement starts by itself. Also "Not confirmed" while a real subscription isn't certain to be in this Stripe account, because then this may not be who everybody pays |
 | What Stripe keeps, the app keeps, and the business can see; the card is typed on Stripe's page; only signed messages count | Always, because that is how the code works |
 | Where Stripe handles it, its certification and links | The starter's list of services, with the day each page was read |
 | The webhook secret is encrypted | Shown while one is saved in the app |
@@ -425,7 +442,7 @@ Added in v2.3.7. After the app [moves to another encryption key](/starter-templa
 | ID | `billing.webhook-secret` |
 | Shown to the admin as | Payment webhook secret |
 | Column | `BillingSettings.stripeWebhookSecretEnc`, only rows that have one |
-| Opened with | `{ tenantId: row.tenantId }`, the same as `resolveWebhookSecret()` |
+| Opened with | `{ tenantId: row.tenantId }`, the same as everywhere the service reads it |
 | Writes | Only where the old value is still there, so it is safe to run twice and in several copies of the app at once |
 | Older starters | Not registered before v2.21.4, where a starter can't save values again |
 
@@ -446,7 +463,7 @@ The handler comes from a guarded import (`host-security.ts`). A static `import {
 
 ## Public Types
 
-Each barrel exports its billing types for other modules. The sets differ slightly: `WebhookConnectionStatus` is **frontend-only**; `CreateCheckoutInput` and `CheckEntitlementInput` are **backend-only**; and the frontend `EntitlementDefinition` has the extra optional `getUsage` field.
+Each barrel exports its billing types for other modules. The sets differ slightly: `WebhookConnectionStatus`, `CheckoutResponse` and `PortalResponse` are **frontend-only**, and the frontend `EntitlementDefinition` has the extra optional `getUsage` field.
 
 ```typescript
 // Frontend
@@ -465,7 +482,6 @@ import type {
   EntitlementConfig, EntitlementConfigEntry,
   PaymentMethodResponse, InvoiceResponse, InvoicesListResponse,
   StripeConfig,
-  CreateCheckoutInput, CheckEntitlementInput,   // backend-only inputs
 } from '../billing/index.js';
 ```
 
