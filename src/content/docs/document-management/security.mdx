@@ -1,6 +1,6 @@
 ---
 title: Security
-description: The provider-delegated security model — credential encryption, the outbound storage-endpoint guard, the caller trust model, Cloudflare Zero Trust, file proxying, content hashing, account erasure, files the app must never change, and showing that a file hasn't changed
+description: What the module protects and what it leaves to your host and storage — credential encryption, the outbound storage-endpoint guard, the caller trust model, file proxying, content hashing, account erasure, files the app must never change, and showing that a file hasn't changed
 sidebar:
   order: 7
 ---
@@ -9,7 +9,7 @@ import { Aside, Tabs, TabItem, Card, CardGrid, Steps } from '@astrojs/starlight/
 
 Document Management is a **connector, not a storage system**. It connects to where your files already live (S3/R2, WebDAV, a Samba share, the local filesystem), browses and previews them, and keeps lightweight references in the database. Because your files never live in the app's database, the security model is built around two ideas: **delegate each security layer to the provider that does it best**, and **encrypt the storage credentials the module holds**, so they are useless even with full database access.
 
-This page explains the provider-delegated philosophy, walks through every security control the module implements, and covers two things many apps need: files the app must never change, and a way to show later that a file hasn't changed.
+This page says who looks after which part, walks through every security control the module implements, and covers two things many apps need: files the app must never change, and a way to show later that a file hasn't changed.
 
 <Aside type="note" title="Where the sensitive data is — and isn't">
 The database stores **references, metadata, and your organisation** (favourites, keywords, notes, node links). It never stores your files; the exceptions are the Word templates an admin adds for making documents (v1.19.0+) and the logos on share pages (v1.29.0+). The secrets it holds are each provider's connection config, which is encrypted with the app's key before it is written, and the codes of share links, which are kept as they are (see [Data sovereignty](#data-sovereignty)). Files stay on the storage provider. The references and details in the database are not encrypted by this module.
@@ -19,54 +19,41 @@ The database stores **references, metadata, and your organisation** (favourites,
 
 ## Provider-Delegated Security
 
-The module does **not** implement its own authentication infrastructure, tunnel management, or TLS termination. Each layer of the security chain is handled by a dedicated provider that specialises in it. The app's direct responsibilities are the controls only it can apply: encrypting storage credentials at the application layer, and deciding which storage addresses the server may connect to (see [Storage Endpoint Guard](#storage-endpoint-guard-ssrf)).
+The module does **not** sign people in, manage certificates or run tunnels. The starter signs people in, and your host and your storage look after the rest. The module does what only it can: it encrypts the details of each storage connection, decides which storage addresses the server may connect to (see [Storage Endpoint Guard](#storage-endpoint-guard-ssrf)), and checks on every request whose file is asked for.
 
-<CardGrid>
-  <Card title="Cloudflare Zero Trust Access" icon="approve-check">
-    Authentication, MFA, device posture, and access policies before any request reaches an origin. Audit logs for every access attempt. Free for up to 50 users.
-  </Card>
-  <Card title="Cloudflare Tunnel" icon="rocket">
-    Encryption in transit with no port forwarding and no inbound firewall holes. The local machine reaches out; nothing reaches in.
-  </Card>
-  <Card title="Neon PostgreSQL" icon="setting">
-    Database encryption at rest and in transit, managed by Neon. The module never rolls its own database encryption.
-  </Card>
-  <Card title="App-layer AES-256-GCM" icon="seti:lock">
-    The one thing the module does itself — encrypt storage credentials and photo previews before they are written, with the app's own key.
-  </Card>
-</CardGrid>
+### What every app has
 
-### The Security Chain
-
-A request from the app flows down through five layers, each owned by a different provider. This is the canonical security chain for the module:
+| Layer | Who looks after it | What it does |
+|-------|--------------------|--------------|
+| Signing in | The starter's [security features](/starter-template/security-feature/) | Sign-in, second factors when they are on, sessions, admin rights |
+| On the way to the app | Your host | `https`. The starter's [guide](/getting-started/https/) shows how |
+| Database | Your database host | Encryption at rest and on the way, if the host has it. Neon, which the starter uses, does both |
+| Storage connections | This module | Encrypts each storage's credentials, and photo previews, with the app's key (the starter's `encryptField`, AES-256-GCM) |
+| Files | Your storage (S3, R2, WebDAV, Samba, a disk) | Its own encryption, access rules and backups. This module doesn't encrypt files |
 
 ```
-Request from app
+Request from the app
     ↓
-Cloudflare Zero Trust Access      ← Authentication & access policies
-    ↓                                (MFA, device posture, audit logs)
-Cloudflare Tunnel                 ← Encryption in transit, DDoS
-    ↓                                (no port forwarding, firewall-safe)
-Neon PostgreSQL                   ← Database encryption at rest & in transit
+The app's sign-in and checks      ← who is asking, and whose file it is
     ↓
-App-layer AES-256-GCM             ← Storage credential encryption
+Database                          ← references and details, never the files
+    ↓
+App-layer AES-256-GCM             ← storage credentials
     ↓                                (the app's key: env vars or AWS KMS)
-Storage Provider (S3/WebDAV/etc.) ← Provider-managed file security
+Your storage                      ← looks after the files themselves
 ```
 
-<Aside type="tip" title="Why delegate?">
-Self-managed auth, tunnels, and TLS are the parts of a system most likely to be misconfigured. By delegating each layer to a provider whose entire job is that layer, the module's attack surface shrinks to a single well-understood control — credential encryption — and that control is implemented with a standard authenticated cipher.
+### What you can add in front
+
+**None of this is there until you set it up,** and the module neither sets it up nor checks it. Don't tell customers or an auditor that your app has it unless it does.
+
+- **Cloudflare in front of the app** (the starter's [guide](/getting-started/cloudflare-edge/)): protection from floods of requests, a firewall for web requests, limits at the edge.
+- **A second login in front of the admin pages**, such as Cloudflare Zero Trust Access or another product of that kind: only on `/admin`, as the guide shows.
+- **A tunnel**, so the app's server needs no open port to the internet.
+
+<Aside type="caution" title="A login in front of the whole app closes share links">
+Clients open `/s/…` without an account, and the page gets its files from `/api/v1/document-management/public/share`. If something in front of your app asks everybody to sign in first, nobody outside can open a link. Put such a login on `/admin` only, or turn share links off in **Admin → Document Storage → Sharing**.
 </Aside>
-
-#### Layer responsibilities
-
-| Layer | Provider | Responsibility |
-|-------|----------|----------------|
-| Access | Cloudflare Zero Trust Access | Authentication, MFA enforcement, device posture, location/account policies, audit logging |
-| Transport | Cloudflare Tunnel | Encryption in transit, DDoS protection, no port forwarding (outbound-only) |
-| Database | Neon PostgreSQL | Encryption at rest and in transit for the reference/metadata database |
-| Application | Document Management module | Encryption of storage credentials and photo previews with the app's key (the starter's `encryptField`, AES-256-GCM) |
-| Storage | S3 / R2 / WebDAV / Local | Provider-managed file security, bucket policies, IAM, filesystem permissions |
 
 ---
 
@@ -88,7 +75,7 @@ It is the app-wide key, not the person's own: account deletion destroys a person
 
 3. **The service encrypts the config** with `encryptConfig()` before the database write. The plaintext never touches the database.
 
-4. **Neon stores the ciphertext** in `doc_storage_provider.config`, itself encrypted at rest by Neon.
+4. **The database keeps the ciphertext** in `doc_storage_provider.config`. A host that encrypts at rest, as Neon does, encrypts that once more.
 
 5. **On use, the service decrypts** with `decryptConfig()` in memory, only when it needs to instantiate an adapter for a browse/download/upload.
 
@@ -383,7 +370,7 @@ Some apps hold documents that must never reach an AI tool: confidential material
 - **A module that uses no AI** (v1.33.0) can be let in by an admin, for `getDownloadStream` and `getDownloadStreamByPath` alone. All of these must hold, checked on the server at each read: the module registered itself, an admin allowed it, the call says `withoutAi: true`, the person whose document it is kept it out (another person's choice is never overridden), and the read was recorded. Parts, processed copies and a Document field's file stay refused. It rests on the module's word: nothing can show what it does with the bytes afterwards.
 - **PDF parts follow their original**: when it is kept out, its parts are marked too (and go to the Trash), so none is read by itself.
 - **The owner's switch.** Only the document's owner keeps it out or allows it again, from a web session (a linked computer's token can't). Another reader sees it refused to AI and cannot change that.
-- **Every form of a path.** A file is matched as `x` and `/x` (WebDAV lists with a leading slash), so keeping it out under one form keeps it out under the other. On the app storage, a file another person keeps out stays out even for the admin who owns the store.
+- **Every form of a path.** A file is matched as `x` and `/x` (WebDAV lists with a leading slash), so keeping it out under one form keeps it out under the other. The same goes for a name with accents, which a storage may list written another way than it was sent (v1.37.5+). It counts for every document of such a name: when it can't be told that a file is another one, it stays out. On the app storage, a file another person keeps out stays out even for the admin who owns the store.
 - **An audit module still hears of it.** A kept-out upload fires `documents.document.uploadedHiddenFromAi` in place of the upload event.
 - **Not in the sealed history.** The switch is outside a document's version snapshot. Each change is on the AI-use log instead.
 
@@ -1070,9 +1057,10 @@ A consolidated lookup of every control described on this page.
 
 | Control | Mechanism | Where it lives |
 |---------|-----------|----------------|
-| Authentication / MFA / device posture | Cloudflare Zero Trust Access | In front of every origin (free ≤ 50 users) |
-| Encryption in transit | Cloudflare Tunnel (no port forwarding) + Neon TLS | Transport layer |
-| Database encryption at rest | Neon PostgreSQL | Managed database |
+| Signing in, second factors, sessions | The starter's security features | The starter |
+| Encryption on the way | `https` at your host, TLS to the database | Your host, your database host |
+| Database encryption at rest | Your database host (Neon does it) | Your database host |
+| Anything in front of the app | Only what you add: see [What you can add in front](#what-you-can-add-in-front) | Your set-up |
 | Credential encryption | The starter's `encryptField` (AES-256-GCM) with the app's key | `utils/encryption.ts` |
 | Credential storage | Encrypted ciphertext in `doc_storage_provider.config` (`@db.Text`) | Database |
 | Credential redaction | `toProviderResponse()` omits `config` | `document-management.service.ts` |
