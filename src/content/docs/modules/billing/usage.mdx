@@ -1,7 +1,7 @@
 ---
 title: Usage
 description: The Billing pages, components, hooks and API endpoints
-lastUpdated: 2026-12-25
+lastUpdated: 2026-12-26
 sidebar:
   order: 2
 ---
@@ -52,7 +52,7 @@ import {
 | Component | Purpose | Props |
 |-----------|---------|-------|
 | `PlanCards` | The plans on sale. Somebody without a subscription goes to Stripe Checkout; somebody with one goes to Stripe's plan-change page, also to switch between monthly and yearly. Somebody on an older price sees the price they pay on their own card | `defaultInterval` (`'month'`) |
-| `SubscriptionStatus` | Card with the plan, status, price and what happens next. After a failed payment, or while a plan is paused or not finished, it says what to do, with a button | `subscription` (required), `action` (something to show beside the plan, such as a button) |
+| `SubscriptionStatus` | Card with the plan, status, price, what happens next, and what the next payment is with any discount in it. After a failed payment, or while a plan is paused or not finished, it says what to do, with a button | `subscription` (required), `action` (something to show beside the plan, such as a button) |
 | `TrialCountdown` | Days left in the trial, marked urgent at 3 or fewer. Renders nothing otherwise, also when the person has cancelled | `subscription` (required) |
 | `TrialExpiringAlert` | Banner near the end of a trial. Dismissing it is for that person, until the tab closes. Not shown to somebody who has cancelled | `thresholdDays` (`3`), `dismissible` (`true`), `onReview` (opens `/settings/billing`) |
 | `DunningBanner` | Banner after a failed payment, saying until when the plan's limits last, with a button to fix it. Put it once in a layout: it renders nothing otherwise | `dismissible` (`true`) |
@@ -63,7 +63,9 @@ const { subscription } = useSubscription();
 {subscription && <SubscriptionStatus subscription={subscription} />}
 ```
 
-Promotion codes are typed on Stripe's own checkout page, so there is no component for them.
+Discount codes are typed on Stripe's own checkout page, so there is no component for that. Admins [make them](/modules/billing/configuration/#discount-codes) on `/admin/billing`.
+
+`PlanWidget` isn't exported: it is on everybody's [dashboard](/modules/billing/integration/#dashboard-widget) already.
 
 ---
 
@@ -87,6 +89,17 @@ const {
 <Aside type="tip" title="To decide what somebody can use, check the limit, not the status">
 `isActive` is for what a screen says. `useEntitlements()` and `checkEntitlement()` also know about the days allowed after a failed payment and the free limits.
 </Aside>
+
+### useNextPayment
+
+```typescript
+const {
+  nextPayment,    // NextPaymentResponse | null: nothing is coming, or it isn't known yet
+  isUnavailable,  // Stripe couldn't say
+} = useNextPayment();
+```
+
+A plan's own price says nothing about a discount, or about tax that is added on top. This is what Stripe will charge. Stripe is only asked while the plan is active or on trial.
 
 ### useEntitlements
 
@@ -122,6 +135,8 @@ All under `/api/v1/billing`. Whose request it is always comes from the session, 
 | POST | `/portal` | Signed in, web session | Open the Customer Portal, or with `priceId` its plan-change page |
 | GET | `/payment-method` | Signed in | How they pay: `type`, and for a card its brand, last four digits and expiry |
 | GET | `/invoices` | Signed in | Their invoices (`limit` up to 100) |
+| GET | `/next-payment` | Signed in | What they pay next, with discounts and tax. `null` when nothing is coming, and while a payment is owed or the plan is paused |
+| DELETE | `/stripe-customer` | Signed in, web session + confirm when live | Delete them at Stripe, once their plan has ended. Answers as `GET /subscription` does ([what it refuses](#being-deleted-at-stripe)) |
 | GET | `/entitlements` | Signed in | What they can use now |
 | POST | `/entitlements/check` | Signed in | Check one limit |
 | GET / PUT | `/admin/entitlements-config` | Admin | Free limits |
@@ -139,6 +154,8 @@ All under `/api/v1/billing`. Whose request it is always comes from the session, 
 | POST | `/admin/catalogue/import` | Admin + confirm when live | Put a product already in Stripe on sale here: `{ productId, takeOver? }`. `409` `managed_by_another_app` without `takeOver` |
 | POST | `/admin/catalogue/copy-to-live` | Admin + confirm | Publish the test plans under the live key. Answers `{ copied, skipped, failed }`, with reasons |
 | POST | `/admin/catalogue/portal-sync` | Admin + confirm when live | Try again to give the Customer Portal the list of plans. Answers `{ portalError }` |
+| GET / POST | `/admin/discount-codes` | Admin (making one: + confirm when live) | Every code in the Stripe account; make one: `{ code: { code, percentOff or amountOff and currency, duration, durationInMonths?, maxUses?, expiresAt?, firstTimeOnly? } }` |
+| PUT | `/admin/discount-codes/:codeId` | Admin + confirm when live | Switch one on or off: `{ isActive }` |
 | GET | `/admin/entitlement-keys` | Admin | The names of limits that other modules use. `defaultLimit` is `null` for one that is only offered |
 | POST | `/webhook` | Stripe | Signature-verified |
 
@@ -154,6 +171,17 @@ All under `/api/v1/billing`. Whose request it is always comes from the session, 
 | 409 | Their first payment is still being handled. They can try again in a few minutes |
 | 429 | More than 20 tries in 15 minutes. The portal has the same limit |
 | 503 | No working webhook for the Stripe account in use (changing plan is refused as well), or Stripe can't be reached. Stripe's own error goes to the log, never to the person |
+
+### Being Deleted at Stripe
+
+| Status | When |
+|--------|------|
+| 404 | They never had a plan here, so there is nothing to delete |
+| 409 | Their plan hasn't ended, or an invoice is unpaid. Stripe is asked, so this holds even if the app hadn't heard |
+| 409 | There is a hold on their records |
+| 503 | Stripe can't be reached, or they are in a Stripe account that the app's key can't reach |
+
+Asking twice does no harm.
 
 ### A Change People Would Feel
 
@@ -226,6 +254,20 @@ Without a subscription, `status` and `plan` are `null`. Amounts are in the curre
 ```
 
 Send the browser to `checkoutUrl`. Stripe returns to `/settings/billing?success=true` or `?canceled=true`. Opening a checkout closes any the person left open.
+
+</TabItem>
+<TabItem label="GET /next-payment">
+
+```json
+{
+  "amount": 2320,
+  "currency": "aud",
+  "discountAmount": 580,
+  "discount": { "percentOff": 20, "isOnce": false, "endsAt": "2027-06-23T00:00:00.000Z" }
+}
+```
+
+`amount` is what is charged: `0` when a discount covers all of it. `discount` is `null` without one, and also when there are several: `discountAmount` is then what they take off together. `percentOff` is `null` for one that takes off an amount.
 
 </TabItem>
 <TabItem label="POST /entitlements/check">

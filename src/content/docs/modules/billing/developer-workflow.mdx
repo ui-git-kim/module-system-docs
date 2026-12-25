@@ -1,7 +1,7 @@
 ---
 title: Developer Workflow
 description: How to develop, test, version, and maintain the Billing module
-lastUpdated: 2026-12-25
+lastUpdated: 2026-12-26
 sidebar:
   order: 4
 ---
@@ -28,7 +28,7 @@ npm install
 npm run build        # One-time build (tsup → dist/)
 npm run dev          # Watch mode
 npm run type-check   # TypeScript check without emitting
-npm test             # Run the generated backend against a real Postgres engine
+npm test             # Run the generated backend on a real Postgres engine, and the screens on top of it
 ```
 
 ### Link for Local Testing
@@ -45,7 +45,8 @@ npm link             # Makes the `billing` CLI available globally
 | `src/templates/frontend/index.ts` | **All** frontend templates in one file (almost 6,000 lines of template-string constants) | ✅ |
 | `src/templates/backend/index.ts` | **All** backend templates in one file | ✅ |
 | `src/templates/schema.ts` | Prisma schema (`BillingSubscription`, `BillingSettings`, `BillingPlan`, `BillingSubscriptionStatus`) | ✅ |
-| `tests/*.test.ts`, `tests/support/`, `tests/module-stubs/` | Billing's tests, a stand-in for Stripe, and stand-ins for the parts of the starter that Billing uses | ✅ |
+| `tests/*.test.ts`, `tests/support/`, `tests/module-stubs/` | Billing's tests, a stand-in for Stripe, and stand-ins for the parts of the starter that Billing uses (`tests/screen-stubs/` for the screens) | ✅ |
+| `tools/` | Billing's own scripts: [`ask-stripe.mjs`](#1-ask-stripe) | ✅ |
 | `src/scaffold/**`, `src/cli.ts`, `tests/harness/**` | Shared scaffold infrastructure | ❌ — updated via `scaffold:update`; report bugs upstream |
 | `docs/` | Git submodule → the shared documentation site | ✅ (own push flow) |
 
@@ -82,6 +83,8 @@ npm test
 
 The [test harness](/module-starter/building-modules/#running-the-generated-backend-npm-test) renders the backend and runs it on PGlite, with `tests/support/fake-stripe.ts` in place of Stripe. The starter's own row-security rules are on and the app connects as a role that must obey them, so a query that forgets whose space it is in fails here.
 
+The screens are tested as well: rendered in a made-up browser (`happy-dom`), with their questions answered by the generated backend itself. So a test there goes from a button to Stripe's stand-in and back. The starter's own components are simple stand-ins, so how a screen looks still needs a real browser.
+
 | File | What it checks |
 |------|----------------|
 | `subscriptions.test.ts` | Who can pay, one subscription and one trial each, the portal, forged messages |
@@ -95,8 +98,12 @@ The [test harness](/module-starter/building-modules/#running-the-generated-backe
 | `on-sale.test.ts`, `importing.test.ts`, `copy-to-live.test.ts` | What can be bought, taking on products from Stripe, going live |
 | `requests.test.ts`, `routes.test.ts` | What a request may contain, how often, and what an admin's browser is told |
 | `registration.test.ts`, `uninstall.test.ts` | What is registered with the app, and the warning when it is removed |
+| `discounts.test.ts` | What the next payment is, and discount codes from making one to paying with it |
+| `deleted-at-stripe.test.ts` | Being deleted at Stripe: when it is refused, and what the app still knows afterwards |
+| `screens.test.ts`, `admin-screens.test.ts` | The billing page, the dashboard box, the failed-payment banner and the admin page, button by button |
 | `both-sides.test.ts` | That the API's types and currency lists are the same on the server and the screens, word for word |
 | `stand-in.test.ts` | That the stand-in for Stripe keeps Stripe's own rules, so the other tests mean something |
+| `ask-stripe.test.ts` | That the stand-in gives the answers `tools/ask-stripe.mjs` expects of Stripe, and that the script refuses a live key |
 
 `.github/workflows/scaffold-ci.yml` runs these and the other checks on GitHub. It is off until you start it by hand or turn it on for every push with `gh variable set SCAFFOLD_CI_AUTO_RUN --body true`.
 
@@ -341,16 +348,76 @@ After `npx --no billing init` in a test app, check:
 4. **Check both sides:** `npx --no billing update --dry-run` reports the installed vs available version (`Version: 1.4.1 → 1.4.2`); `npx --no billing info` only shows the module's own version.
 5. **Hand-edited a generated file?** `update` cannot detect edits to files that carry a version header — it overwrites them whenever the template hash changes. Files *without* a header are listed under "files without version tracking" and prompted one by one (`--force` updates them all). Use `--dry-run` to preview which files will be rewritten, and move customised code out of the module's generated paths before updating.
 
-### Billing-Specific Verification
+---
 
-After changes to the Stripe surface, verify against a real Stripe test account:
+## Trying It on a Real Stripe Account
 
-- `stripe listen --forward-to localhost:3100/api/v1/billing/webhook` and complete a test checkout — confirm the plan shows and its status changes land
-- A failed payment: start a free trial, add the card `4000 0000 0000 0341` in the Customer Portal, then end the trial in the Stripe Dashboard. The billing page says "Payment failed", and so does `DunningBanner` if the app has it in its layout. Pay the invoice with another card, and the plan is active again. (`stripe trigger` makes a customer of its own, and a message about somebody the app doesn't know changes nothing.)
-- Change a price and lower a limit on a plan somebody is on — the app asks first, and the person keeps their price
-- Let a free trial end without a card, so the plan is paused, and start it again in the Customer Portal. Cancel and switch plans there too — the page follows
-- Copy the plans to live only with a live key you may use: everything before this works in test mode
-- Type-check against the host: the templates are kept type-clean against React 19 and current `stripe`/Prisma versions — regressions here were the subject of v1.4.1/v1.4.2
+Everything is tested on a stand-in for Stripe. Do this once before an app takes real payments, and again after a change to what the module asks of Stripe. It needs an app with Billing on your own computer, and Stripe in **test mode**: no real money moves.
+
+<Aside type="caution" title="Only with a test key">
+Use a key that starts with `sk_test_` or `rk_test_`, and an app without real people in it.
+</Aside>
+
+### 1. Ask Stripe
+
+In this repo, with the `.env` of the app that has the test key:
+
+```bash
+node --env-file=../my-app/backend/.env tools/ask-stripe.mjs
+```
+
+It asks Stripe the questions that the tests answer themselves, such as how a refusal is worded and what happens to a plan when a free trial ends. It takes a minute or two.
+
+| It says | Meaning |
+|---|---|
+| `SAME` | Stripe does what Billing goes by |
+| `OTHER` | It doesn't. Change `tests/support/fake-stripe.ts` first, then see which tests fail |
+| `KNOW` | Only worth knowing: nothing goes by it |
+
+It only takes a test key, makes no webhook and changes nothing that was there. What it makes is called "Billing test run". It deletes that again, or archives it where Stripe can't delete it, and names anything it couldn't take away.
+
+**For a restricted key**, run it with an `rk_test_` key that has the same permissions. Stripe names each permission that is missing. The script itself also needs to write test clocks, coupons and invoices.
+
+### 2. Set the App Up
+
+1. Install the [Stripe CLI](https://docs.stripe.com/stripe-cli) and run `stripe listen --forward-to localhost:3100/api/v1/billing/webhook`. Put the secret it prints in the backend `.env` as `STRIPE_WEBHOOK_SECRET`, and restart.
+2. Open `/admin/billing`. The checklist should name your Stripe account, and say what is missing.
+3. Write two plans with a monthly and a yearly price and a limit each, one with a free trial. Publish both. Look at them in the Stripe Dashboard.
+4. Import a product you made in the Dashboard.
+5. Run **Verify the connection**.
+
+### 3. Be a Customer
+
+Use [Stripe's test cards](https://docs.stripe.com/testing), and a new account in the app for each line that needs one.
+
+| Do this | It should |
+|---|---|
+| Subscribe with `4242 4242 4242 4242` | Show the plan straight after the checkout, and in the dashboard box |
+| Make a discount code and use it at the checkout | Show what the next payment is, with the discount |
+| Change to the other plan, and from monthly to yearly | Open Stripe's page for that plan, and show the new one after |
+| Start the free trial without a card, and end it in the Dashboard | Pause the plan. Start it again from the billing page |
+| Cancel, wait until it has ended, and subscribe again | Offer no second free trial |
+| Start a free trial, add `4000 0000 0000 0341` in the Customer Portal, and end the trial in the Dashboard | Say "Payment failed", with until when the limits last. Pay with another card, and it is active again |
+| After a plan has ended, choose **Delete me from Stripe** | Delete the customer in the Dashboard, and keep their invoices there |
+| Delete an account that has a plan | Cancel the subscription in the Dashboard |
+
+`stripe trigger` is no use here: it makes a customer of its own, and a message about somebody the app doesn't know changes nothing.
+
+### 4. Change Things as an Admin
+
+| Do this | It should |
+|---|---|
+| Change a price somebody is on | Ask first and say how many people. They keep their price |
+| Lower a limit on that plan | Ask first |
+| Publish the same plan twice | Change nothing the second time |
+| Change a plan's name in the Dashboard | Show the new name on the plan cards within a minute, and ask before a save undoes it |
+| Archive a plan | Take it off the cards. Whoever is on it keeps it |
+
+### 5. Once the App Has a Public Address
+
+Two things can't be tried on your own computer, because Stripe has to reach the app: **Set up webhook** and **Rebuild** on `/admin/billing`. Try both with the test key as soon as the app is online, then run **Verify the connection** once more.
+
+Write what you find on the [roadmap](/modules/billing/roadmap/#not-yet-run-against-a-real-stripe-account).
 
 ---
 
