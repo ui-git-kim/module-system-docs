@@ -64,9 +64,9 @@ A refused call throws one of the starter's errors, with the HTTP status given be
 
 | Method | Return Type | Description |
 |--------|------------|-------------|
-| `getBlocks(userId, filters?, isAdmin?)` | `(BuilderBlock \| SharedSystemBlock)[]` | The user's blocks. `filters` = `{ projectId?, collectionId?, isGlobal?, isSystem? }`. `{ isSystem: true }` returns the system blocks, whoever made them |
+| `getBlocks(userId, filters?, isAdmin?)` | `(BuilderBlock \| SharedSystemBlock)[]` | The user's blocks, without any system blocks they made. `filters` = `{ projectId?, collectionId?, isGlobal?, isSystem? }`. `{ isSystem: true }` returns the system blocks, whoever made them |
 | `getBlock(userId, id, isAdmin?)` | `BuilderBlock \| SharedSystemBlock \| null` | One of the user's blocks, or a system block |
-| `createBlock(userId, input, isAdmin?)` | `BuilderBlock` | Create a block and start its changelog. A `categoryId` or `collectionId` that isn't the user's is stored as `null`. `400` unless the block has a project or is global or system, `403` for a system block without `isAdmin` |
+| `createBlock(userId, input, isAdmin?)` | `BuilderBlock` | Create a block and start its changelog. A `categoryId` or `collectionId` that isn't the user's is stored as `null`. `400` unless the block has a project or is global or system, `403` for a system block without `isAdmin`. A system block is saved without a project or collection |
 | `updateBlock(userId, id, input, isAdmin?)` | `{ block, systemBlock } \| null` | Update a block and add to its changelog (the latest 100 entries are kept). With `isAdmin`, any system block can be updated; without it, only the user's own non-system blocks. `409` (`block_changed`) if the block was saved after `input.expectedUpdatedAt`. An admin who turns somebody else's system block back into a regular one takes it over |
 | `deleteBlock(userId, id, isAdmin?)` | `{ systemBlock } \| null` | Delete a block. The same system-block rule as `updateBlock` |
 | `duplicateBlock(userId, id, overrides)` | `BuilderBlock \| null` | Copy a block (including a system block) to `overrides.projectId`, or as a global block with `overrides.isGlobal`. `400` with neither. The category is kept only when the source block is the user's |
@@ -80,7 +80,7 @@ A refused call throws one of the starter's errors, with the HTTP status given be
 | `deleteCollection(userId, id)` | `boolean` | Delete (clears blocks' `collectionId`) |
 | `userOwnsProject(userId, projectId, opts?)` | `boolean` | Whether the project belongs to the user. Never true for a deleted project; with `{ attach: true }` an archived project is refused too |
 
-A `null` result means the block, category or collection isn't one the caller may use. The three deletes refuse with `409` (`record_hold`) while the user it belongs to has their records on hold, and so does taking over that user's system block.
+A `null` result means the block, category or collection isn't one the caller may use. The three deletes refuse with `409` (`record_hold`) while the user it belongs to has their records on hold, and so do taking over that user's system block and releasing a handle (`projectRegistryService.releaseHandle`).
 
 A `SharedSystemBlock` is what everybody except an admin gets of a system block: `id`, `name`, `displayName`, `description`, `data`, `variant`, `isSystem` and `updatedAt`. It says nothing about who made the block or where they keep it.
 
@@ -115,14 +115,14 @@ A `SharedSystemBlock` is what everybody except an admin gets of a system block: 
 | `getComponentSourceUpdates()` | `{ checkedAt, slugs }` | The result of the last check |
 | `getComponentSourceDiff(type)` | `{ slug, current, latest, hasUpdate } \| null` | A component's pristine file and shadcn's latest, for the diff view |
 | `promoteComponentSource(type, actorId?)` | `{ slug, promoted, error? } \| null` | Replace a component's pristine file with shadcn's latest, and add any file it needs that isn't there. Nothing changes when the app couldn't build with it, and `error` says why. `409` in production |
-| `getProjectComponentSet(projectId)` | `builder_component_set \| null` | The project's pinned component snapshot |
-| `syncProjectComponentSet(projectId, style, names?, actorId?)` | `{ set, errors, failed }` | Create or replace the project's snapshot. `set` is `null`, and nothing changes, when nothing could be downloaded |
-| `checkProjectComponentUpdates(projectId)` | `{ diff, failed } \| null` | Compare the snapshot with shadcn's latest and keep the result as `pending`. `diff` = `{ changed, added, removed, checkedAt }`. `null` without a snapshot, `503` when nothing could be downloaded |
-| `promoteProjectComponentUpdate(projectId, actorId?)` | `builder_component_set \| null` | Make the pending update the snapshot; `null` when there is none |
+| `getProjectComponentSet(userId, projectId)` | `builder_component_set \| null` | The project's pinned component snapshot |
+| `syncProjectComponentSet(userId, projectId, style, names?)` | `{ set, errors, failed }` | Create or replace the project's snapshot. `set` is `null`, and nothing changes, when nothing could be downloaded |
+| `checkProjectComponentUpdates(userId, projectId)` | `{ diff, failed } \| null` | Compare the snapshot with shadcn's latest and keep the result as `pending`. `diff` = `{ changed, added, removed, checkedAt }`. `null` without a snapshot, `503` when nothing could be downloaded |
+| `promoteProjectComponentUpdate(userId, projectId)` | `builder_component_set \| null` | Make the pending update the snapshot; `null` when there is none |
 | `getGlobalComponentSet()` | `builder_component_set \| null` | The app-wide set, for global and system blocks and for projects without a set of their own |
 | `syncGlobalComponentSet(style?, actorId?)` | `{ set, errors, failed }` | Create or replace the app-wide set from the whole palette (the style defaults to the app's) |
 
-The component-set methods don't check who is asking. Call `userOwnsProject` first when a user names the project.
+The project methods find only that user's component sets, but they don't check the project itself. Call `userOwnsProject` before `syncProjectComponentSet` when a user names the project.
 
 <Aside type="note">
 Block scoping is done through the `getBlocks` filters, not dedicated methods. `getBlocksByProject`, `getGlobalBlocks`, `getSystemBlocks`, `getBlocksByCollection`, `checkHandle` and `claimHandle` belong to the **frontend** API client, which is also called `builderService` (`services/builder.service.ts`). Calling them on `serviceRegistry.get('builder')` fails.
@@ -328,7 +328,7 @@ The builder subscribes from its gateable `init` (`registerStructureHooks()` in `
 | `structure.node.merged` | `builder-merged-project` | Moves blocks, categories, and collections to the project that was kept. A name it already has gets a number (`hero-2`). The component snapshot moves only when the kept project has none. When blocks from a private project come into a public one, the kept project becomes private before anything moves |
 | `structure.node.unmerged` | `builder-unmerged-project` | Undoes that move: the same rows go back, under their old names where those are free. The component snapshot goes back too, unless the kept project has synced it since. The undo publishes nothing new, and it doesn't overrule what the user chose since. A project that closed because of the merge opens again only if every block it would serve is one it served then, unchanged. Making the kept project private by hand covers the project that comes back too |
 | `structure.node.deleted`, `structure.nodes.bulkDeleted` | `builder-deleted-project`, `builder-deleted-projects` | A last look for merges it missed, because structure's record of a merge goes when either entry is deleted for good. Nothing is removed |
-| `structure.node.purged` | `builder-purged-projects` | Permanently deletes what the user had in the purged projects: blocks, categories, collections, component snapshots, and registry settings. System blocks are kept, without the project |
+| `structure.node.purged` | `builder-purged-projects` | Permanently deletes what the user had in the purged projects: blocks, categories, collections, component snapshots, and registry settings. System blocks are in no project, so they stay |
 | `structure.nodeType.deleted` | `builder-purged-node-type` | The same, for everybody, when the **project type** is deleted together with the entries in its trash. Other types are ignored |
 | `security.recordHoldLifted` | `builder-hold-lifted` | Finishes the clean-ups that skipped a user while their records were on hold |
 
@@ -475,10 +475,36 @@ The builder registers two articles on the app's Support page, `builder.who-can-i
 The builder registers with the starter's `securityRegistry` (via `security.registration.ts`), so its per-user data takes part in the app's data map, account deletion, and data export.
 
 - **Data map** — `securityRegistry.register()` lists the builder's per-user tables under `dataCategories`, by their database names: `builder_block`, `builder_block_category`, `builder_block_collection`, `builder_registry_handle`, `builder_component_set`, `builder_project_registry`, and `builder_project_merge`, all `owned`. `builder_system_blocks` is `preserved`: it stands for the rows of `builder_block` that everybody shares. The native components, `builder_config`, and the app-wide component set hold nothing of a user's, so they aren't listed.
-- **Row security** — `builder_project_registry` and `builder_project_merge` are in `ownedModels` with `rowSecurity: true`, so the database itself keeps each user's rows apart. The older per-user tables have no `tenantId`, and are kept apart by the queries alone.
+- **Row security** — all seven per-user tables are in `ownedModels` with `rowSecurity: true`, so the database itself keeps each user's rows apart. See [below](#row-security).
 - **Encrypted field** — `sealedToken` on `builder_project_registry` is declared with `always: true`, because a registry token is encrypted at every security level. Generating one therefore needs `SECURITY_ENCRYPTION_KEY` even at `standard`. Without it the builder logs a warning at startup, and generating a token answers `503` (`encryption_key_missing`). When the app moves to a new key, the reseal handler `builder.registry-token` encrypts each token again.
-- **Account deletion** — the handler `builder.user-data` (`order: 40`) first lets go of the user's **system** blocks, categories, and collections. They stay for everybody, without their author, their project, or the notes in their changelog. Then it hard-deletes the user's other blocks, categories, and collections, their handle, their registry settings and merge records, and the component snapshots of **all** their projects. It runs before structure's handlers, because it reads the user's project ids from structure. It throws without a user id, can safely run again, and returns `{ action: 'hard-delete', recordsAffected, detail? }`, where `detail` counts the shared blocks that were kept. A second handler, `builder.system-blocks`, records why those are kept.
-- **Personal-data export** — the export handler `builder.user-data` adds the user's blocks, folders, collections, registry handle, and registry settings, with the names of projects and folders instead of ids. Component snapshots (shadcn's own source) and the registry token (a credential) are left out.
+- **Account deletion** — the handler `builder.user-data` (`order: 40`) first lets go of the user's **system** blocks. They stay for everybody, without their author, their category, or the notes in their changelog. Then it hard-deletes the user's own blocks, categories, and collections, their handle, their registry settings and merge records, and the component snapshots of **all** their projects. It runs before structure's handlers, because a snapshot saved by a version older than v1.33.4 only names its project. It throws without a user id, can safely run again, and returns `{ action: 'hard-delete', recordsAffected, detail? }`, where `detail` counts the shared blocks that were kept. A second handler, `builder.system-blocks`, records why those are kept.
+- **Personal-data export** — the export handler `builder.user-data` adds the user's blocks (with the system blocks they made), categories (under `folders`), collections, registry handle, and registry settings, with the names of projects and categories instead of ids. Component snapshots (shadcn's own source) and the registry token (a credential) are left out.
+
+### Row security
+
+A query on one of these tables runs inside `withTenantContext(tenantId, …)` with `owned(tenantId, …)`. One that doesn't finds nothing and changes nothing, without an error. Only adding a row fails, with `new row violates row-level security policy`. See [Security](/module-starter/security/#each-users-data-tenantid-owned-and-row-security). A database login that may skip row security, such as Neon's default one, isn't held to it, and then only `owned()` keeps users apart ([more](/starter-template/connections/#row-level-security-what-shipped)).
+
+- **`tenantId`** says whose space a row is in, and is the user's id. **`userId`** says who made it.
+- **One `tenantId` is no user's.** `__everyone__` (`EVERYONE` in `spaces.ts`) is on the system blocks and the app-wide component set. Every user can read them. A request to share, change, take back or delete one checks for an admin first. Upkeep doesn't: clearing a system block's category when that category is deleted, letting go of an author whose account is deleted, giving [reserved field keys](/modules/builder/configuration/#9-rename-component-fields-with-a-reserved-key) their new name, and putting the rows of an older version right. A block is a system block exactly when it has this `tenantId`.
+- **An update can't change a row's `tenantId`**, because row security refuses it. When a block becomes a system block, or stops being one, it is deleted and made again in one transaction, with the same id and creation date.
+- **Rows an older version saved after the update had run** are in the wrong place until the builder puts them right. A row it added has an empty `tenantId`, and nobody sees it. A block it shared is still only its user's. One it took back is seen only by its user again, but isn't in its project's list yet. The builder looks for these when it starts, and before work that has to find every row: deleting or exporting an account, following a merge, and deleting a project for good. A component snapshot whose project is gone, with nothing to say whose it was, keeps an empty `tenantId` until a clean-up removes it.
+- **Reads across users** use `withSystemReadContext`: who holds a handle, which project a registry's address means, encrypting registry tokens again under a new key, and work that looks through everybody's rows (the steps at start-up, and the clean-ups after a hold is lifted or the project type is deleted).
+
+### Security Statement
+
+The builder has one entry in the app's [Security Statement](/starter-template/help-feature/#the-security-statement) (`statement.registration.ts`, v1.33.3), named **Blocks**. None of the answers depends on a setting. The statement is sealed and a person may hand it to a court, so a change that makes one of these untrue changes the answer too.
+
+| Answer | Value | Why |
+|--------|-------|-----|
+| `keeps` | `true` | Blocks, categories, collections, the handle and registry settings |
+| `content` | `'readable'` | A block, its description and its changelog are saved as they were made |
+| `usesAi` | `false` | Nothing in the builder calls an AI service |
+| `adminsCanOpen` | `false` | **Admin → Block Builder** holds the app's components, field templates and settings. A block an admin can open is their own, or one shared with everyone |
+| `checksHolds` | `true` | Deleting a block, category or collection, releasing a handle, and the clean-up after a project is permanently deleted |
+| `encrypts` | `['Registry access tokens']` | `sealedToken`, at every security level |
+| `services` | `[]` | shadcn's registry is only sent the names of components |
+| `shareLinks` | `true` | A registry's address lets somebody else install a project's blocks. With public registries switched off it still does, for whoever has the token |
+| `keptAfterDeletion` | Blocks shared with everyone, `'app'` | They stay, without their author |
 
 ---
 
