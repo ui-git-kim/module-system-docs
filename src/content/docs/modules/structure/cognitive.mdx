@@ -339,11 +339,26 @@ structureService.searchNodes(
 ): Promise<{ node: StructureNode; score: number }[]>;
 ```
 
-It **auto-indexes** `name` + `description` + **every string value in the node `data` JSON** (via `jsonb_to_tsvector`) into a **trigger-maintained `structure_node.searchVector` tsvector column**, served by a **GIN** index. Queries run `websearch_to_tsquery` and rank by **Lakebase BM25** (`<@>` / `to_bm25query`) when the `lakebase_bm25` index is available, otherwise **`ts_rank_cd`** — either way `score` is higher-is-better and unbounded (**not** a 0..1 similarity like the cosine `score`). A blank query returns `[]`. There is no per-type configuration knob: a database trigger maintains the column on every insert/update, so keyword search works out of the box across name, description, and custom-field content.
+It **auto-indexes** `name` + `description` + **every string value in the node `data` JSON** (via `jsonb_to_tsvector`) into a **trigger-maintained `structure_node.searchVector` tsvector column**, served by a **GIN** index. Queries run `websearch_to_tsquery` and rank by **Lakebase BM25** (`<@>` / `to_bm25query`) when the `lakebase_bm25` index is available, otherwise **`ts_rank_cd`** — either way `score` is higher-is-better and unbounded (**not** a 0..1 similarity like the cosine `score`). A blank query returns `[]`. There is no per-type configuration knob: a database trigger maintains the column on every insert/update, so keyword search works out of the box across name, description, and custom-field content. Accents don't count: see [Accents](#accents-v1129181).
 
 **Server-side gates.** When the app has an enforced primary scope, `searchNodes` confines results to the user's current primary scope. With none chosen it fails closed: it returns only entries of global types and the user's entries in no primary scope (and `[]` when there are neither). Pass `scopeRootId` to name the primary scope explicitly, or `isSystem` for a trusted caller that should bypass it. For callers that are neither admin nor system it also excludes node types the user may not read — unlike the `structureEmbeddings` methods, `searchNodes` resolves that gate itself, so a caller never passes `excludeNodeTypes` here.
 
 This is the **ranked upgrade** of the `listNodes` `search` substring filter, and it is what `getCognitiveCapabilities().lexical.enabled` (now always `true`) reports.
+
+### Accents (v1.129.181)
+
+"Jose" finds "José" and the reverse, in every keyword search: the search box, a list page's search, `searchNodes`, `searchEntries`, `lexicalSearchChunks`, and the keyword half of `hybridSearchNodes` and `hybridSearchChunks`. What people see keeps its accents, and a snippet still lines up with its match.
+
+- **How it works.** The search words are kept, and asked for, in a Postgres text search setting named `structure_search`: English, with the accents taken off by Postgres' own `unaccent` extension. Structure makes the setting and the extension itself. There is no rules file and nothing to set up.
+- **Short names are kept.** A name that spells a common English word once its accents are off ("Đỗ", "Thé") is still found. Plain "do" and "the" are still ignored.
+- **Entries saved before.** After the first search on the new version, Structure goes through the entries (and passages) saved before, once, in the background. Only those whose words change are written, a few at a time, and one being saved right then is never waited for. An entry's dates and history don't change. Until it is done, a search looks for the old words and the new ones, so nothing stops being found. If the server stops part way, it carries on at the next start.
+- **A database without `unaccent`.** Searches work as before, and accents count. The server's log says so if the extension is offered but the app's database role may not create it. When it is there later, the next start picks it up. Taking it off later never stops a save.
+- **Nothing to declare.** `unaccent` can stay out of the Prisma datasource: `npm run db:migrate` leaves it alone.
+- **For modules.** Don't write your own query against `searchVector` or `contentVector`: use the service's searches. A query made with `'english'` no longer matches an accented word.
+
+**Not covered:** the search boxes that filter a short list already on the screen, a filter that tests whether a field contains some text, and part of a word ("ose" doesn't find "José").
+
+**A list page's search** now also finds a word with an apostrophe or a hyphen in it (O'Brien, well-known), and a whole email address, in an entry's fields. A half-typed email address isn't found until it is whole.
 
 ### Entry search for other modules (v1.129.10)
 
@@ -412,7 +427,7 @@ structureService.getEntryText(nodeId, userId, { scopeRootId?, isAdmin?, isSystem
 
 **What one search costs (v1.129.11).** A search reads the reader's side (global types, primary scope, entries in no primary scope, types they may not read) once and hands it to each of its parts; a named type's entries come from one read, newest first, under the same rules as the word search; the type part and the word part run side by side; snippets read no linked entries' names. With an enforced primary scope, counted on the test database: a word 5 trips to the database (6 with links before), a type's name 5 (was 11), closest matches 7 (was 10). The box drops a search the typing has moved past (its request is cancelled). A search slower than a second is noted in the server's log (`Structure search box: a slow search`) with its time, never its words.
 
-**The first search after a start (v1.129.11)** checks the search setup in two reads (the column, the trigger function as this version writes it, the trigger, the GIN index, Lakebase BM25 and its index, no entry left without its search words). When it is all in place nothing is rebuilt, so the first search no longer re-creates the trigger (which locks the entries table for a moment) or reads every entry again. When anything is missing or different, the full setup runs as before.
+**The first search after a start (v1.129.11)** checks the search setup in two reads (the column, the trigger function as this version writes it, the trigger, the GIN index, the search setting that ignores accents, Lakebase BM25 and its index, no entry left without its search words). When it is all in place nothing is rebuilt, so the first search no longer re-creates the trigger (which locks the entries table for a moment) or reads every entry again. When anything is missing or different, the full setup runs as before.
 
 ### Chunk keyword + hybrid (embeddings-tier)
 
@@ -766,7 +781,7 @@ On the two review hooks, `userId` is the **proposing user** and `actorId` the **
 ## Notes & troubleshooting
 
 - **Init/update now needs a reachable database.** v1.16.0 ships Structure's first module migration, so `npx structure init` and `npx structure update` must be able to connect via `backend/.env` (`DIRECT_DATABASE_URL` or `DATABASE_URL`). Previously the schema step was file-only.
-- **The search columns are added by the update.** `npx structure update` adds `searchVector`, `contentVector` and `observedAt` to the schema and to the database (don't run `prisma migrate dev`). Their triggers and GIN indexes are made then too, or by the first search after the columns exist (`ensureKeywordInfrastructure` for nodes, `ensureInfrastructure` for chunks), so one that is missing gives an empty keyword result, never a crash.
+- **The search columns are added by the update.** `npx structure update` adds `searchVector`, `contentVector` and `observedAt` to the schema and to the database (don't run `prisma migrate dev`). Their triggers and GIN indexes are made then too, or by the first search after the columns exist (`ensureSearchWords` in `structure.search-words.ts`), so one that is missing gives an empty keyword result, never a crash.
 - **Declare pgvector in the datasource**, so Prisma's shadow databases include the extension. Without it, making a migration fails with **P3006** once the vector migration exists. These `generator`/`datasource` blocks are **owned by the starter template** (module schemas are models-only), so structure never edits them itself — it shells out to the starter's declaration-only `ensure-pgvector` primitive. As of **v1.33.1** the embeddings heal **auto-runs** `npm run ensure-pgvector` (declaring pgvector, plus the Lakebase pair when the `pg_extension` probe finds it installed) instead of only advising; on an older starter without the primitive it falls back to advising you to run `scripts/enable-vectors.ps1` (Windows) or answer *"y"* to **"Enable vector database?"** at your next template update. What the declaration adds:
 
   ```prisma
