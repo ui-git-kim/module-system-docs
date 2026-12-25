@@ -472,7 +472,6 @@ export default defineConfig({
                   collapsed: true,
                   autogenerate: { directory: "document-management/local-connect" },
                 },
-                { label: "Archive Audit", slug: "document-management/archive-audit" },
               ],
             },
           ],

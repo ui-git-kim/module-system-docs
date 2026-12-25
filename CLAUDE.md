@@ -46,7 +46,7 @@ src/content/docs/
 │     developer-workflow, gamut-mapping, harmony-map, integration, method-panel, mixing-playground,
 │     palette, roadmap, thesaurus, tonal-scale, usage
 ├── document-management/
-│     index, archive-audit, changelog, configuration, database, developer-workflow, history,
+│     index, changelog, configuration, database, developer-workflow, history,
 │     integration, local-connect/, permissions, roadmap, security, usage
 ├── getting-started/
 │     index, anonymized-branches, aws-kms-setup, backup-restore, cloudflare-edge, documentation,
