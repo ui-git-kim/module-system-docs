@@ -1,7 +1,7 @@
 ---
 title: Roadmap
 description: Known issues, planned improvements, and completed work for the Billing module
-lastUpdated: 2026-12-13
+lastUpdated: 2026-12-25
 sidebar:
   order: 6
 ---
@@ -18,6 +18,10 @@ A full standards audit ran on 2026-07-14 against scaffold v1.18.0/v1.18.1 and ho
 
 ## Known Issues
 
+<Aside type="tip" title="2026-12-24 cleanup and security audit — all fixed in v2.4.0">
+All the generated code of v2.3.11 was read, and the serious findings were run against the module's stand-in for Stripe: 4 critical, 29 moderate and about 45 small ones. All are fixed in [v2.4.0](/modules/billing/changelog/), which says what the main ones were. Four known weaknesses are left in a development tool (Prisma, `npm audit`), waiting for a move to its next major version. None is in what apps get. The module had never been run against a real Stripe account, so nobody should have been affected.
+</Aside>
+
 <Aside type="tip" title="2026-12-13 cleanup and security audit — all fixed in v2.3.9">
 Reading all the generated code and running the real service against a stand-in for Stripe found 3 critical and 10 moderate problems, and some hygiene. All are fixed in [v2.3.9](/modules/billing/changelog/). One question is still open and is part of the run against a real Stripe account below: whether Stripe refuses to archive a product's default price. The code no longer depends on the answer.
 </Aside>
@@ -33,19 +37,9 @@ A four-dimension audit (standards / production / performance / security) of the 
 ### Not yet run against a real Stripe account
 
 - **Description:** Everything is tested with a stand-in for Stripe. The connection itself has never been run end to end, because the webhook needs an app at a public address.
-- **What to do, with a test key:** connect the webhook and verify it; subscribe with a test card and see the plan arrive; change plan and billing interval in the portal; cancel, and subscribe again (no second trial); fail a payment and pay it; change a price and archive a plan (does Stripe archive a default price?); import a product; delete an account with a subscription.
+- **What to do, with a test key:** connect the webhook and verify it; subscribe with a test card and see the plan arrive; change plan and billing interval in the portal; let a trial end without a card (it pauses) and start it again; cancel, and subscribe again (no second trial); fail a payment and pay it; change a price, lower a limit, publish twice, and archive a plan; import a product; delete an account with a subscription.
+- **Questions only that run can answer:** are Stripe's refusals worded and coded as the stand-in has them (an object from the other mode, a price that isn't in the portal's list, a lost portal set-up)? Which permissions does a restricted key really need, and may it read `GET /v1/account`? Which tax settings really make Stripe refuse a checkout? Does closing a checkout end the unpaid subscription in it? Does `prices.list` give archived prices too (nothing depends on it)? Does an archived product take new prices? Does the portal take a lower price on the same product? Does Stripe refuse to archive a product's default price (nothing depends on it)?
 - **Severity:** Medium. Do it before an app takes real payments.
-
-### Prisma model prefix — RESOLVED in v2.3.0
-
-- **Resolved (2026-08-07):** `model Subscription` → `model BillingSubscription` and `enum SubscriptionStatus` → `enum BillingSubscriptionStatus`, so there is no generic name to clash in the host's shared `schema.prisma`. Both carry `@@map`, keeping the **physical** table/type named `"Subscription"`/`"SubscriptionStatus"` — which made this a **datamodel-only** change: `prisma migrate diff` on an existing install comes out empty (verified against a real host), so no data moves and it shipped as a **minor** (2.3.0), not the breaking migration first feared. Existing single-file installs migrate automatically via an `onPrepareDatabase` hook that rewrites the old blocks in place before the migrate. `BillingSettings` / `BillingPlan` were already prefixed. The client accessor is now `prisma.billingSubscription`; the HTTP wire types and the `SubscriptionStatus` React component are unchanged.
-
-### Webhook event dedupe is per-process
-
-- **Description:** Duplicate Stripe deliveries are deduplicated via an in-memory set of the last 1,000 event IDs. Multiple backend instances (or a restart mid-delivery) can process the same event twice. The sync operations are upserts and status transitions, so double-processing is mostly harmless, but it is not guaranteed side-effect-free forever.
-- **Where:** `backend/src/features/billing/webhooks/stripe.webhook.ts` (`processedEvents`).
-- **Severity:** Low (single-instance deployments are the norm for this product)
-- **Workaround:** Run a single backend instance, or back the dedupe with a durable store (see Planned).
 
 *(The 2026-08-07 meta-audit's 2 moderate + 10 minor findings all shipped in **v2.3.1** — see [Completed](#completed).)*
 
@@ -55,35 +49,32 @@ A four-dimension audit (standards / production / performance / security) of the 
 
 ### Short-term (next version)
 
-**Phase 3 — promotions (v2.1.0)**
+**Promotions**
 - Promotions: start with *select an existing Stripe coupon* + an `allow_promotion_codes` toggle, which delivers most of the value for a fraction of the surface. The full builder (reference-B style) is a second versioning UI on near-immutable Coupons. Two hard rules when it lands: "Free Trial" must write `trial_period_days`, **not** a 100%-off coupon (which still collects a payment method and yields `active`, not `trialing`, breaking `TrialCountdown`/`TrialExpiringAlert`); and on the pinned `2024-12-18.acacia` API version promotion codes use the flat `coupon` param, not the 2025-09-30 polymorphic shape.
 
 **Permanently out of scope** (these are per-seat/metered billing wearing a different hat — principle 4): installment payments, per-seat quantity, adjustable quantity in the Portal, product variants, and proforma-invoice line-item builders. Stripe's native Entitlements API is also *not* adopted — it is boolean feature flags with no numeric field, so `max_projects: 3` has no representation there.
 
 ### Medium-term (upcoming)
 
+**Left from the 2026-12-24 audit**
+- **Which Stripe account the last live message came from isn't saved.** With a webhook made by hand and a restricted key, a message from the account before can open the checkout in the new one before its own webhook works. It needs a new column, and care with Stripe's sandboxes, which are accounts of their own. Severity: Minor.
+- **A payment in the old account whose message never arrives can't be known here.** After moving, look in the old account for new subscriptions before closing it ([the steps](/modules/billing/configuration/#moving-to-another-stripe-account)). Severity: Minor.
+- **The screens have no tests of their own.** They are type-checked in an app, and were tried in a browser for this release. Severity: Minor.
+
 **Migrate webhook verification to the host security helpers**
 - Optionally replace the handler's Stripe-SDK verification (`stripe.webhooks.constructEvent`) with the host's `verifyTimestampedWebhookSignature({ payload: req.rawBody, header, secret })` from `@/features/security` (starter ≥ v1.54.0) — replay window and rotation candidates handled host-side, one less behaviour to own.
 - *Context:* deliberately **not** bundled into v1.4.3: `constructEvent` is Stripe's official implementation and already enforces a 300-second replay tolerance and checks all rotation signatures in the header, so the practical gain is small — and the swap touches the payment-critical path, so it should be made against a live ≥ v1.54.0 host (verify the backend import path and parse the event JSON explicitly after verification). Minor release when it lands.
 
-**Durable webhook event dedupe**
-- Since starter v2.18.19 the starter's [incoming webhooks registry](/starter-template/connections/#w1-as-built) remembers messages in a table. Registering Billing's receiver with it would do this without a table of our own.
-- Replace the in-memory `processedEvents` set with a small `billing_webhook_event` table (event ID + processed timestamp, pruned by age), making processing idempotent across instances and restarts.
-- *Context:* clears the per-process dedupe known issue; keep the "mark handled only after success" ordering so Stripe retries still work.
-
 **Complete deletion at Stripe**
-- `billingService.deleteStripeCustomerForTenant(tenantId)` exists, and respects a [hold](/getting-started/privacy-model/#holds-the-person-decides), but no screen offers it. It removes the person's invoices from Stripe, which the normal account deletion keeps for tax.
+- `billingService.deleteStripeCustomerForTenant(tenantId)` exists, and respects a [hold](/getting-started/privacy-model/#holds-the-person-decides), but no screen offers it. It deletes the person at Stripe, which the normal account deletion doesn't. Their invoices stay at Stripe either way.
 
 *(The 2026-08-07 meta-audit — 2 moderate + 10 minor findings — shipped in **v2.3.1**; see [Completed](#completed). The `onUninstall` lifecycle hook shipped in v2.3.0 as a warnings-only manual-cleanup hook: the CLI can't reach the app DB or Stripe, so it deliberately never cancels subscriptions or exports data, unlike this section's original plan.)*
 
 **Adopt the `migrations` array for any breaking schema change**
-- If the model-prefix rename (or the next re-key) goes ahead, ship it via the scaffold v1.18 per-module migration runner (`npx billing migrate-db`) with expand → backfill → contract steps rather than asking apps to hand-migrate.
+- If a re-key or a rename of a real table goes ahead, ship it via the scaffold v1.18 per-module migration runner (`npx --no billing migrate-db`) with expand → backfill → contract steps rather than asking apps to hand-migrate.
 
 **Host-floor-gated adoptions** *(the floor was raised to **starter ≥ v2.13.1** in v2.3.6, which unblocked and shipped `preload`, `getApiErrorMessage` and `registerExportHandler`; one remains)*
 - `ownBodyParser: true` (+ consider `skipGlobalRateLimit`) on the webhook route (starter ≥ v2.15.0) — the route mounts `express.raw()` itself, making signature verification self-contained instead of depending on the host-global `rawBody` capture. Pairs naturally with the existing "migrate webhook verification to the host security helpers" item below.
-
-**HKDF domain separation for the checkout-reference HMAC**
-- The signed `client-reference-id` correctly uses `computeHmac`/`timingSafeEqualStrings`, but keys the HMAC on the raw `SECURITY_ENCRYPTION_KEY` — one key, two purposes. Derive a purpose-bound key (HKDF with an info label, or the security feature's derivation helper if one lands) instead. Deliberate v1.5.0 design, recorded here as hardening.
 
 **The app's settings and plans without a `tenantId` column**
 - `BillingSettings` and `BillingPlan` belong to the app since v2.3.9, but still have the column, always `'app'`. Drop it, with a module migration, once no install from before v2.3.9 is left to take over.
@@ -114,6 +105,8 @@ Most recent first. Items moved here from the sections above as they ship.
 
 | Item | Version | Date |
 |------|---------|------|
+| **New plans start with tax included in the price**, and prices with tax in them say "including any tax" | v2.4.1 | 2026-12-25 |
+| **Everything from the 2026-12-24 audit** — every subscription and the webhook are tied to their Stripe account and mode; messages only make the app ask Stripe (`syncPerson`), with a daily check for lost ones; account deletion never forgets a subscription it can't end; the statement goes by real open subscriptions; nothing but the email address goes to Stripe; a change people would feel needs a yes (`409` with a token); importing, copying to live and publishing reworked, with idempotency keys; honest webhook faults; a stricter stand-in for Stripe | v2.4.0 | 2026-12-25 |
 | **Payments section on the Security Statement** (with starter v2.21.10), and restricted live keys count as live | v2.3.11 | 2026-12-13 |
 | **Everything from the 2026-12-13 audit** — every user can subscribe; app-wide settings that outlive the admin (with take-over of earlier ones); limits that end with the plan, with days of grace after a failed payment; one subscription and one trial each; late webhook messages ignored; complete account deletion at Stripe; Security Statement answers; row security; checked request bodies; honest screens; copy-to-live button; 65 tests | v2.3.9 | 2026-12-13 |
 | Scaffold v1.31.20 → v1.32.9 (test harness, minimum starter check) | v2.3.8 | 2026-12-13 |

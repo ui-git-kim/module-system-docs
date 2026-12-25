@@ -224,6 +224,10 @@ export default defineConfig({
                   label: "Import & Export",
                   slug: "starter-template/config-transfer",
                 },
+                {
+                  label: "Preview Frames",
+                  slug: "starter-template/preview-frames",
+                },
               ],
             },
             {

@@ -189,8 +189,9 @@ Group prompts with `{ section: 'Heading' }` markers (cosmetic headers that carry
 | `prompts` | No | Questions asked during `npx my-module init` — answers available as `{{variable}}` in templates |
 | `features` | Yes | Feature list shown in post-install summary |
 | `envVariables` | No | Split into `{ frontend: [], backend: [] }` — see [Environment Variables](#environment-variables) |
-| `depends` | No | Module id → semver range map (e.g. `{ 'ai-core': '^1.2.0' }`) — see [Module Dependencies](#module-dependencies). Ranges **hard-fail at install** (CLI, scaffold v1.27.0 — bypass with `--skip-dep-check`) and are **enforced at boot** (host, starter v2.0.0 / contract v1.3.0) per `MODULES_DEPENDENCY_POLICY` |
+| `depends` | No | Module id → semver range map (e.g. `{ 'ai-core': '^1.2.0' }`) — see [Module Dependencies](#module-dependencies). Ranges **hard-fail at install** (CLI, scaffold v1.27.0) **and at update** (v1.32.12) — bypass with `--skip-dep-check` — and are **enforced at boot** (host, starter v2.0.0 / contract v1.3.0) per `MODULES_DEPENDENCY_POLICY` |
 | `requiredModules` | No | **Deprecated** — use `depends`. Still honoured everywhere `depends` is checked |
+| `worksWith` | No | For a module that others build on: module id → the versions of that module that work with yours, e.g. `{ builder: '>=1.33.4' }` (scaffold v1.32.12). The other module doesn't have to be installed — see [Which versions work with yours](#which-versions-work-with-yours) |
 | `requires` | No | The host app the module needs: `{ starter: '>=2.16.11' }`, a semver range checked against the app's `VERSION` file. `init`, `update` and `reconfigure` refuse an older app before writing anything (scaffold v1.32.7; bypass with `--skip-dep-check`). The default template declares `>=2.16.1` — see [The starter release a module needs](#the-starter-release-a-module-needs) |
 | `lifecycle` | No | Hooks for install, update, activate, deactivate, uninstall — see [Lifecycle Hooks](/module-starter/lifecycle-hooks/) |
 
@@ -616,7 +617,7 @@ The older `requiredModules: string[]` is **deprecated but still honoured** — e
 - The init script checks that each declared dependency's feature folder exists in `frontend/src/features/` or `backend/src/features/` before proceeding
 - Fails gracefully with a clear message listing missing dependencies
 - **Auto-init offer** (scaffold v1.28.0): for a missing dependency that's already installed locally (its package + CLI bin resolve from `node_modules` at cwd or an ancestor) but not yet set up, init offers to initialise it — running the dependency's init **directly with node** against the resolved local path (a concrete file, never an npm download; skipped in non-interactive/CI runs; one-level recursion cap so mutual deps can't fork endlessly). A dependency that isn't installed is only printed as exact guidance. Full npm-download of uninstalled deps + topological auto-install across the tree defers to the Module Registry
-- **Install-time ranges HARD-fail** (scaffold v1.27.0): the CLI compares the dependency's installed version (from `.module-state.json`) against the declared range and **aborts the install** on a mismatch — like the long-standing missing-dependency abort — unless `--skip-dep-check` (implied by `--dry-run`) is passed. At **boot** the host now **ENFORCES** unmet dependencies (`missing` / `version-mismatch`) and cycles per its `MODULES_DEPENDENCY_POLICY` (default: `fail` in production, `warn` otherwise; `degrade` boots without the affected modules), and drives an ordered, dependency-first `init` pass from the computed topological order — shipped in **starter v2.0.0** (contract v1.3.0). The range semantics live in the synced contract (`satisfiesRange`), so both sides always agree
+- **Install-time ranges HARD-fail** (scaffold v1.27.0): the CLI compares the dependency's installed version (from `.module-state.json`) against the declared range and **aborts the install** on a mismatch — like the long-standing missing-dependency abort — unless `--skip-dep-check` (implied by `--dry-run`) is passed. **`update` and `reconfigure` make the same check** (v1.32.12), before anything is changed, and say which module to update first. At **boot** the host now **ENFORCES** unmet dependencies (`missing` / `version-mismatch`) and cycles per its `MODULES_DEPENDENCY_POLICY` (default: `fail` in production, `warn` otherwise; `degrade` boots without the affected modules), and drives an ordered, dependency-first `init` pass from the computed topological order — shipped in **starter v2.0.0** (contract v1.3.0). The range semantics live in the synced contract (`satisfiesRange`), so both sides always agree
 - The generated `module.registration.ts` mirrors `depends` to the host's `moduleRegistry` at runtime, so the starter's boot-time check can catch a dependency that was **uninstalled** after install
 - Modules should be self-contained at the database level — use `depends` for **runtime** service dependencies, not database foreign keys
 
@@ -627,6 +628,35 @@ The older `requiredModules: string[]` is **deprecated but still honoured** — e
 import { billingService } from '@/features/billing';
 const subscription = await billingService.getSubscription(userId);
 ```
+
+### Which versions work with yours
+
+`depends` looks one way: a module says what **it** needs. A module that others build on, such as Structure, needs none of them, so nothing told you that a new Structure had left the installed Builder behind. Since scaffold **v1.32.12** such a module says it with `worksWith`:
+
+```typescript
+export const moduleDefinition: ModuleDefinition = {
+  id: 'structure',
+  version: '1.130.0',
+  worksWith: { builder: '>=1.33.4', tasks: '>=1.22.136' },
+  // ...
+};
+```
+
+**Say the oldest version that works**, and raise it in the release that breaks older ones. Leave the end open: a range with an end (`<2`) has to be moved for every release of the other module. A module that isn't in the app is passed over, so the list can name all of them. The range syntax is the same as `depends`.
+
+What the commands do with it, and with every installed module's `depends`:
+
+| Command | When | What happens |
+|---------|------|--------------|
+| `npx structure update` | The app's Builder is too old for this Structure | Warns before the first step and **goes on**, because the newer Builder often needs this Structure first. At the end it names Builder again, with the command to run |
+| `npx builder update` | The app's Structure is too old for this Builder (`depends`) | **Stops before it changes anything**, and says to update Structure first |
+| `npx builder init` | This Builder is older than the app's Structure works with | **Stops before it changes anything**, and says to get a newer Builder |
+
+- `--skip-dep-check` goes ahead with a warning. `--dry-run` only warns.
+- **At the end, `init` and `update` also name the other modules that this computer has a newer version of**, in the order to update them. They look where `npx` looks: the app's `node_modules`, then the folder for the whole computer that `npm link` uses. A module that isn't linked there, or that was changed on GitHub and not pulled yet, can't be seen. One that was pulled and not built is named with that.
+- **For all modules at once**, run [`npm run modules:check`](/starter-template/scripts/#check-the-modules) in the app (starter v2.22.3). It uses the same rules and changes nothing.
+- The app keeps both lists in `.module-manifests.json` (`depends`, `worksWith`), so the other modules' commands can read them. For a module that was installed by an older scaffold, `depends` is read from its `module.registration.ts`. Its `worksWith` counts from its next `update`.
+- Both modules need scaffold v1.32.12 for the whole picture: the check is made by the command that you run.
 
 ### The starter release a module needs
 
@@ -1310,6 +1340,7 @@ Before publishing your module, verify:
 - [ ] Updated `package.json` (name, description, bin command)
 - [ ] Updated `module.ts` (id, name, description, version)
 - [ ] Set `depends` (id → semver range) if depending on other modules
+- [ ] Set `worksWith` if other modules build on this one, and raise it when a change breaks older versions of them
 - [ ] Set `requires.starter` to the oldest starter release your templates work in (the default is `>=2.16.1`)
 - [ ] Wrote Prisma schema (if needed) — self-contained, no `@relation`, no cross-module FKs
 - [ ] Wrote frontend templates

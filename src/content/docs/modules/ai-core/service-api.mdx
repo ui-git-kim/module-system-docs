@@ -123,7 +123,7 @@ run(operationId: string, input: RunInput, opts: RunOptions): Promise<RunResult>
 - `prompt-segment-unavailable` — the operation references prompt segments that are missing or disabled (a silently dropped segment would change behaviour with no record).
 - `malformed-framework-record` — the resolved model's prompt framework record is malformed.
 - `model-lacks-image-input` — media was attached but the model's **fetched** capabilities say it does not accept image input. An unknown capability proceeds; only a known-false one refuses.
-- `usage-limit-reached` (v1.61.0) — the host's [usage gate](#usage-gate-and-rate-limit-v1610) said no. Checked before any provider work, so a refused call spends nothing.
+- `usage-limit-reached` (v1.61.0) — the host's [usage gate](#usage-gate-and-rate-limit-v1610) said no, or (v1.81.79) the user has used up the [credits in their plan](/modules/ai-core/configuration/#plan-credits-v18179); then `detail.limit` is `'plan'`, with `resetsAt` and `offerUpgrade`. Checked before any provider work, so a refused call spends nothing.
 - `spend-limit-reached` (v1.66.0) — one of AI Core's own [spending limits](#spending-limits-v1660) has been reached (the user's daily or monthly limit, or the app's monthly one). The message has no dollar amounts and says when the limit resets; `detail` is `{ limit, limitUsd, spentUsd, resetsAt, operationId, kind }`. When more than one limit has been reached, it names the one that resets last.
 - `model-not-approved` and `terms-not-recorded` (v1.81.75) — the call's [lock](#the-lock-on-a-call-v18175) doesn't name the model, or needs a term the admin hasn't recorded as a yes.
 - `model-unpriced` (v1.66.0) — a spending limit is on and the operation's model has no price, even after AI Core tried to fetch one from models.dev. The message names the model; `detail` carries `modelRecordId`, `modelName`, `providerId`, `modelId`, `operationId` and `lookup` (how the price lookup ended).
@@ -798,6 +798,8 @@ Since v1.66.0 it also returns `cost` (US dollars, the sum of the rows that have 
 
 **Over HTTP (for the signed-in user's own figures):** `GET /usage/current?since=<date>` answers the same `CurrentUsage` for the user who asks; `since` is optional.
 
+`GET /usage/allowance` (v1.81.79) answers `{ allowance }`: what the user has used of the [credits in their plan](/modules/ai-core/configuration/#plan-credits-v18179), as `{ included, percentUsed, used, total, resetsAt, offerUpgrade }`. `used` and `total` are `null` when the admin shows only a percentage, and `included` is false when the plan gives no AI. `allowance` is `null` when no plan limits the user, or the admin shows nothing. There are no dollar amounts in it.
+
 ```ts
 const usage = await ai?.getCurrentUsage({ tenantId, since: startOfMonth });
 // usage.operations, usage.inputTokens, usage.outputTokens, usage.cost,
@@ -1082,7 +1084,7 @@ serviceRegistry.registerDynamic('aiCoreUsageGate', gate);
 ```
 
 - **Where it is checked:** at the start of `run` (`'run'`), `embed` and `embedMultimodal` (`'embed'`), `rerank` (`'rerank'`), `retrieve` (`'retrieve'`), and once per `runFlow` / `resumeFlow` (`'flow'`), before any provider call. Each operation step of a flow is checked again as `'run'`, and each eval case as the call it makes (`'run'`, or `'retrieve'` for a retrieval case). AI Core's own nested calls (an eval judge, a context builder's sub-step, a rerank inside a retrieval) are not checked again: the call that started them already was.
-- **Order (v1.66.0):** AI Core's own spending limits are checked first; the gate is asked only when none of them refused. It receives `adminTest` and AI Core's `spend` figures, so a billing module can build on them rather than add up the ledger itself.
+- **Order (v1.66.0):** AI Core's own spending limits are checked first, then (v1.81.79) the [credits in the user's plan](/modules/ai-core/configuration/#plan-credits-v18179); the gate is asked only when neither refused. It receives `adminTest` and AI Core's `spend` figures, so a billing module can build on them rather than add up the ledger itself.
 - **When it says no:** the call throws `RefusedError('usage-limit-reached')` (409), with your `reason` in the message and `{ kind, operationId }` in `detail`. A refused run, embed, rerank or retrieval still gets a ledger row, like every refusal (a refused flow start writes no run row).
 - **When it throws:** the call fails. A gate that breaks never counts as a yes, because a spend brake that opens when it fails is no brake.
 - **No gate registered:** everything is allowed, as before.
@@ -1600,12 +1602,16 @@ Two servers of the same app can still both save within the same moment: the chec
 
 ### Admin routes by release
 
+Since v1.81.79: `GET /admin/plan-credits` (what the plans in Billing give: `{ limitKey, billingInstalled, freeCredits, plans }`; plans, never users). `PUT /admin/policy` takes the five [plan credits](/modules/ai-core/configuration/#plan-credits-v18179) settings.
+
 Since v1.66.0: `GET /admin/spend/summary` (the Spending card's totals), `POST /admin/spend/fetch-prices` (fill missing model prices from models.dev), and `POST /admin/operations/:id/test-run` (the Operations list's Test run row action — an admin test, counted toward the app's monthly limit only). `PUT /admin/policy` takes the rate and spending limits, and `GET /admin/usage` rows carry `cost`, `costBasis` and `adminTest`.
 
 Since v1.67.0 (prompt caching):
 
 - `GET /admin/operations/:id/cache-health` — the operation editor's **Cache health** strip: over the operation's newest 50 calls that reached a provider, how many asked for caching, read from or wrote to the cache, the tokens involved, the share of input read from the cache, and the five most frequent reasons caching fell short (feedback codes and layers the plan skipped). Counts and codes only, never content.
 - `GET /admin/usage/cache-summary?days=` — the Usage tab's **Prompt cache** card: app-wide cache reads and writes over the last `days` (default 30, 1 to 366), the share of input from the cache, per operation too, and an estimated saving in US dollars at today's prices (`null` when no call in the period had a usable price; calls left out for want of a price are counted in `unpricedCalls`).
+- `GET /admin/usage/learning` (v1.81.78) — the **Learning** screen: what users cost in a month (counts and amounts, no ids), and each operation's calls, cost, answer lengths, cut-offs, limit and suggested limit, by the policy's learning settings.
+- `GET /admin/usage/learning/plan?allowanceUsd=` (v1.81.78) — a monthly AI allowance tried on those users: how many would have run out, and the average cost with it as the most. Saves nothing.
 - `POST /admin/operations/:id/preview` no longer returns `inputCacheBreak`; it returns a `cache` object instead — the app-wide switch, the operation's setting as a run reads it, the model's cache facts, one entry per layer (where it ends, who it stays the same for, and whether it ends at a cache point or why not), where caching stops on the input side, and the stability check. The preview always uses a fixed fence tag, never the real key.
 - `PUT /admin/policy` takes `promptCachingEnabled`; the model routes take `cacheSupport`, `cacheMinTokens`, `cacheMaxBreakpoints`, `cacheLongLifetime` and the `cacheWriteLongPer1M` price; the prompt-variable routes take `changes`; the operation routes take `cache` in the current or the older shape; and `GET /admin/usage` rows carry `cacheReadTokens`, `cacheWriteTokens` and `cachePlan`. The fence key is never returned by any route.
 
