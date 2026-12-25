@@ -1,0 +1,187 @@
+---
+title: Preview Frames
+description: Show something made by code nobody checked (a user's block, a synced component) in a frame that can't reach the signed-in user's session. What it keeps out, how a module registers a preview, and what a host needs.
+---
+
+import { Aside, Badge, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Badge text="v2.22.0" variant="tip" /> A **preview frame** shows something made by code that nobody checked, in a page of its own that holds no session. Use one whenever a module runs code it didn't ship: a block a user wrote, a component fetched from a site, a config that is turned into code.
+
+A module registers a component and puts `<PreviewFrame>` on its screen. The starter does the rest: the page, its build, who may talk to whom, the spinner, and a way to start again when the preview fails.
+
+## Why an ordinary route isn't enough
+
+Code that runs in any page of the app can do what the signed-in user can. It can read the session, and call the API as that user. A route in an iframe changes nothing: the iframe has the app's address, so its code can reach up into the page around it.
+
+No route `layout` helps either. `'bare'` takes away the navigation and `'public'` takes away the sign-in check, but [both are pages of the app](/starter-template/auth-feature/#public-pages), at its address.
+
+A preview frame is an iframe with `sandbox="allow-scripts"` and nothing else. The browser gives such a frame **no origin**: to the browser it is a stranger's page.
+
+| Code in a preview frame | |
+|---|---|
+| Read or change the app's page, or read its other pages | No |
+| Read the session, a cookie, or anything the app keeps in the browser | No |
+| Call the app's API | No. It has no token, and the server refuses a page with no origin, in development too |
+| Keep anything in the browser | No |
+| Open a window, or take the app to another address | No |
+| Read everything in `data` | **Yes** |
+| Use the internet | **Yes** |
+| Work so hard that the tab gets slow | **Yes** |
+
+<Aside type="caution" title="It can send away whatever you give it">
+Treat `data` as something the code may pass on to anyone. Never put a token in it, or anything about a user that the preview doesn't show.
+</Aside>
+
+## Add one to a module
+
+A module needs starter **v2.22.0** or newer for this: set `requires: { starter: '>=2.22.0' }`.
+
+This example shows a block that a user wrote.
+
+<Steps>
+
+1. **Write the preview.** It is an ordinary component with two props: `data`, which is whatever the app sends, and `send`, to say something back.
+
+   ```tsx
+   // features/my-module/preview/BlockPreview.tsx
+   import '@/styles/globals.css'; // the app's look; leave it out for none
+   import { useEffect, useMemo } from 'react';
+   import type { PreviewProps } from '@/config/preview-frame.registry';
+   import { compileBlock } from './compile-block'; // new Function(…) is fine in here
+
+   export interface BlockPreviewData {
+     code: string;
+     dark: boolean;
+   }
+
+   export default function BlockPreview({ data, send }: PreviewProps<BlockPreviewData>) {
+     const { Block, error } = useMemo(() => compileBlock(data.code), [data.code]);
+
+     useEffect(() => {
+       document.documentElement.classList.toggle('dark', data.dark);
+     }, [data.dark]);
+     useEffect(() => {
+       if (error) send('compile-failed', { message: error.message });
+     }, [error, send]);
+
+     return (
+       <div onClick={(event) => send('clicked', { block: (event.target as Element).id })}>
+         {Block && <Block />}
+       </div>
+     );
+   }
+   ```
+
+2. **Register it**, in a file with this exact name:
+
+   ```ts
+   // features/my-module/preview-frame.registration.ts
+   import { lazy } from 'react';
+   import { previewFrameRegistry } from '@/config/preview-frame.registry';
+
+   previewFrameRegistry.register({
+     id: 'my-module.block',
+     moduleId: 'my-module',
+     component: lazy(() => import('./preview/BlockPreview')),
+   });
+   ```
+
+   `features/my-module/registrations/preview-frame.registration.ts` works too, and so does `.tsx`.
+
+3. **Show it on your screen.**
+
+   ```tsx
+   // features/my-module/pages/EditorPage.tsx
+   import { useMemo, useState } from 'react';
+   import { PreviewFrame } from '@/components/preview-frame';
+
+   const data = useMemo(() => ({ code, dark }), [code, dark]);
+
+   const hear = (type: string, payload: unknown) => {
+     // The code in the frame can send anything, so look before you use it.
+     const block = (payload as { block?: unknown } | null)?.block;
+     if (type === 'clicked' && typeof block === 'string') setSelected(block);
+   };
+
+   <PreviewFrame preview="my-module.block" title="Block preview" data={data} onMessage={hear} className="h-96" />;
+   ```
+
+</Steps>
+
+<Aside type="caution" title="Never import the registration file from index.ts">
+Every other registration is imported by the feature's `index.ts`. This one isn't: the preview page finds it by its name. Importing it would put the preview into the app, which doesn't need it.
+</Aside>
+
+## `<PreviewFrame>`
+
+| Prop | What it is |
+|---|---|
+| `preview` | The `id` the preview is registered under |
+| `title` | What the frame is, for a screen reader |
+| `data` | What the preview shows: an object of plain values, no functions |
+| `onMessage(type, payload)` | What the preview said with `send(type, payload)`. Check `payload` before you use it |
+| `className` | For its size. It fills the room it is given |
+
+- **`data` is sent in parts.** The preview gets all of it when it starts, then only the top-level parts that are new objects or values. Keep a part the same object until it changes (`useMemo`), so a large one isn't sent on every key press.
+- **Loading and failing are handled.** A spinner shows until the preview is on screen. When it stops, or takes more than 15 seconds to start, the frame says **The preview didn't load** and offers **Reload preview**. The reason goes to Sentry when that is set up.
+- **A link in the preview does nothing**, unless it goes to a place in the same page (`#…`). It could only put another page in the preview's place. Handle the click yourself if it should do something.
+- **Code that takes the frame to another address** gets the same message with the same button. That page is never sent `data`.
+- **For styling**, the wrapper has `data-slot="preview-frame"`.
+
+## Inside the frame
+
+It is not the app, so most of the app isn't there:
+
+| There | Not there: send it in `data` instead |
+|---|---|
+| React, shadcn components, `cn()` | `api`, `publicApi`, `useSession()`, `getAuthToken()` |
+| `@/styles/globals.css`, when the preview imports it | The theme an admin chose, the Style module's rules, light or dark |
+| Its own state, for as long as it is on screen | `localStorage`, `sessionStorage`, cookies and IndexedDB: reading one throws |
+| Images from anywhere, and the fonts its styles import | App settings, the user, the app's name and logo, the router |
+
+When a preview brings in the sign-in code by accident, often through another feature's `index.ts`, the build warns and names the files in between. Import from the file you need instead.
+
+`getApiErrorMessage()` comes from `@/lib/api-error` when you need it without the API client. `@/lib/api` still has it for everything else.
+
+## What the host needs
+
+A frame with no origin may load a script only when the server says that any site may. So the preview's own files, which all sit in `/assets/preview-frame/`, are sent with a header that says so. They hold nothing private: they are the same for everyone, and public like the rest of the app's files. The page itself gets a header too, so it has no origin however it is opened, and no other site can put it in a frame.
+
+| Address | Header |
+|---|---|
+| `/assets/preview-frame/*` | `Access-Control-Allow-Origin: *` |
+| `/preview-frame.html`, and `/preview-frame` on Cloudflare | `Content-Security-Policy: sandbox allow-scripts; frame-ancestors 'self'` |
+
+| Where the pages are | What to do |
+|---|---|
+| Cloudflare Pages, Cloudflare Workers, Netlify | Nothing. `frontend/public/_headers` has both |
+| Cloudflare, with a policy from the [edge guide](/getting-started/cloudflare-edge/#step-5-set-the-frontend-csp) | Leave the two page addresses out of that rule. The guide says how |
+| A server set up with `npm run https:live` | After the update, do [steps 1, 3 and 4](/getting-started/https/#a-live-server) again, once |
+| nginx, Apache, anything else | Add both. [Browser caching](/starter-template/configuration/#browser-caching) has the lines |
+| `npm run dev`, `vite preview` | Nothing |
+
+**A host that sends neither header is still safe.** The preview doesn't start, and the frame says so. The page looks where it is before it loads anything, and stops unless it has no origin.
+
+## How it works
+
+Nothing here needs a setting: no second domain, and no address to configure.
+
+- **A page of its own.** `frontend/preview-frame.html` is a second page beside `index.html`, with none of the app in it. Vite builds it separately, into the same `dist`, and only when a module has registered a preview. The app's own files are the same with or without one.
+- **Who listens to whom.** The app listens only to its own frame's window, and only while that window has no origin. The frame listens only to the page around it, and only when that page is at the app's address, which it knows from its own.
+- **In development**, the dev server gives your source code to no other site, and that stays so. The preview page loads its files through an address with a random key in it, made afresh each time the server starts. Changes to your code show in the frame as you save.
+
+| File | What it is |
+|---|---|
+| `frontend/src/config/preview-frame.registry.ts` | `previewFrameRegistry`, and the types `PreviewProps` and `PreviewRegistration` |
+| `frontend/src/components/preview-frame/` | `<PreviewFrame>` |
+| `frontend/preview-frame.html`, `frontend/src/preview-frame/` | The page inside the frame |
+| `frontend/src/lib/preview-frame.ts` | What the two sides say to each other |
+| `frontend/src/lib/preview-frame.plugin.ts` | The Vite plugin that builds and serves the page |
+
+<Aside type="danger" title="Never add allow-same-origin">
+`sandbox="allow-scripts allow-same-origin"` on a page of the app hands the frame the session, and lets its code take the sandbox off. If a preview doesn't work without it, the preview needs something in `data`.
+</Aside>
+
+### Why not a second address for previews?
+
+Serving previews from an address such as `preview.example.com` also keeps the session out. But every app would need a second name, certificate and host before its first preview, and one that skipped it would have no protection at all. The frame here needs nothing and can't be left half set up.
