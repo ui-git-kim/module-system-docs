@@ -1,7 +1,7 @@
 ---
 title: Usage
 description: The Billing pages, components, hooks and API endpoints
-lastUpdated: 2026-12-13
+lastUpdated: 2026-12-25
 sidebar:
   order: 2
 ---
@@ -18,16 +18,20 @@ Everything you use after installing: two pages, six components, two hooks and th
 
 Each person's own billing. It replaces the starter's placeholder page, and everybody sees the same one:
 
-- Their plan, its status and price, and the days left in a trial
+- Their plan, its status, the price they pay and whether tax comes on top, and the days left in a trial
 - Their payment method, with **Manage** opening Stripe's Customer Portal
 - Their last 10 invoices, with **See all on Stripe** for the rest
 - The plan cards, to choose a plan or change it
 
-Coming back from a checkout, it waits for Stripe's message and then shows what really happened: a trial started, the plan is active, or Stripe hasn't confirmed it yet.
+Coming back from a checkout, it asks Stripe at once, waits if the payment isn't confirmed yet, and then shows what really happened: a trial started, the plan is active, or Stripe hasn't confirmed it yet. After two minutes it stops looking and offers **Check again**, which asks Stripe itself. Nothing can be bought while it waits, so nobody pays twice.
+
+When a plan is ending, it says on which day, and that Stripe still charges the difference then if they changed plan since their last payment. After a cancelled free trial, that they pay nothing. After a failed payment it says until when the plan's limits last. After a declined **first** payment they can try again at once, with any plan.
+
+Coming back from the Customer Portal, the page asks Stripe once, so a change shows even before Stripe's message arrives.
 
 ### Billing Admin — `/admin/billing`
 
-The app's billing set-up, for admins: **Setup** (a checklist, the webhook, verifying it), **Plans** (plans, trials and failed payments), **Free limits**, and **Stripe** (products in Stripe, importing). See [Configuration](/modules/billing/configuration/).
+The app's billing set-up, for admins: **Setup** (a checklist, the webhook, verifying it), **Plans** (plans, trials and failed payments), **Free limits**, and **Stripe** (products in Stripe, importing). A change that people on a plan would feel is asked about first, with what changes and for how many. When an answer gets lost, the page says that nobody knows whether it worked, and reads again. **Refresh** asks Stripe afresh. See [Configuration](/modules/billing/configuration/).
 
 ---
 
@@ -46,11 +50,11 @@ import {
 
 | Component | Purpose | Props |
 |-----------|---------|-------|
-| `PlanCards` | The plans on sale. Somebody without a subscription goes to Stripe Checkout; somebody with one goes to Stripe's plan-change page, also to switch between monthly and yearly | `defaultInterval` (`'month'`) |
-| `SubscriptionStatus` | Card with the plan, status, price and next date | `subscription` (required) |
-| `TrialCountdown` | Days left in the trial, marked urgent at 3 or fewer. Renders nothing otherwise | `subscription` (required) |
-| `TrialExpiringAlert` | Banner near the end of a trial | `thresholdDays` (`3`), `dismissible` (`true`), `onReview` (opens `/settings/billing`) |
-| `DunningBanner` | Banner after a failed payment, with a link to fix it. Put it once in a layout: it renders nothing otherwise | `dismissible` (`true`) |
+| `PlanCards` | The plans on sale. Somebody without a subscription goes to Stripe Checkout; somebody with one goes to Stripe's plan-change page, also to switch between monthly and yearly. Somebody on an older price sees the price they pay on their own card | `defaultInterval` (`'month'`) |
+| `SubscriptionStatus` | Card with the plan, status, price and what happens next. After a failed payment, or while a plan is paused or not finished, it says what to do, with a button | `subscription` (required), `action` (something to show beside the plan, such as a button) |
+| `TrialCountdown` | Days left in the trial, marked urgent at 3 or fewer. Renders nothing otherwise, also when the person has cancelled | `subscription` (required) |
+| `TrialExpiringAlert` | Banner near the end of a trial. Dismissing it is for that person, until the tab closes. Not shown to somebody who has cancelled | `thresholdDays` (`3`), `dismissible` (`true`), `onReview` (opens `/settings/billing`) |
+| `DunningBanner` | Banner after a failed payment, saying until when the plan's limits last, with a button to fix it. Put it once in a layout: it renders nothing otherwise | `dismissible` (`true`) |
 | `ManageSubscriptionButton` | Opens the Customer Portal | `disabled` |
 
 ```tsx
@@ -74,7 +78,7 @@ const {
   isTrial,            // 'trialing'
   needsPayment,       // 'past_due' or 'incomplete'
   isCanceled,         // 'canceled'
-  hasSubscription,    // there is one now, paid up or not (false once cancelled)
+  hasSubscription,    // there is one now, paid up or not (false once cancelled, and until a first payment has gone through)
   hasBillingHistory,  // there is or was one, so there may be invoices
 } = useSubscription();
 ```
@@ -110,28 +114,30 @@ All under `/api/v1/billing`. Whose request it is always comes from the session, 
 
 | Method | Path | Who | Purpose |
 |--------|------|-----|---------|
-| GET | `/subscription` | Signed in | Their subscription and plan |
+| GET | `/subscription` | Signed in | Their subscription and plan, as saved |
+| POST | `/subscription/check` | Signed in, web session | The same, after asking Stripe first. 30 times in 15 minutes for each person |
 | GET | `/plans` | Signed in | The plans on sale, at Stripe's prices |
 | POST | `/checkout` | Signed in, web session | Open a Stripe Checkout |
 | POST | `/portal` | Signed in, web session | Open the Customer Portal, or with `priceId` its plan-change page |
-| GET | `/payment-method` | Signed in | Their card: brand, last four digits, expiry |
+| GET | `/payment-method` | Signed in | How they pay: `type`, and for a card its brand, last four digits and expiry |
 | GET | `/invoices` | Signed in | Their invoices (`limit` up to 100) |
 | GET | `/entitlements` | Signed in | What they can use now |
 | POST | `/entitlements/check` | Signed in | Check one limit |
 | GET / PUT | `/admin/entitlements-config` | Admin | Free limits |
 | GET / PUT | `/admin/stripe-config` | Admin | Trial and grace settings |
-| GET | `/admin/setup-status` | Admin | The setup checklist, checked live |
+| GET | `/admin/setup-status` | Admin | The setup checklist, checked live. `?fresh=1` skips the caches |
 | GET | `/admin/connection-status` | Admin | Whether a webhook secret is there, and from where |
-| POST | `/admin/connect-webhook` | Admin + confirm | Make the Stripe webhook endpoint |
-| POST | `/admin/webhook/rebuild` | Admin + confirm | Make it again with the current events |
-| POST / GET | `/admin/verify/start`, `/admin/verify/status`, `/admin/verify/cleanup` | Admin | Test the webhook (test key only) |
-| GET | `/admin/catalogue` | Admin | Products in Stripe, with warnings |
+| POST | `/admin/connect-webhook` | Admin + confirm | Make the Stripe webhook endpoint. Answers `{ endpointId, connected, warning }`: `warning` is a sentence when the address couldn't be checked |
+| POST | `/admin/webhook/rebuild` | Admin + confirm | Bring the same endpoint up to date and switch it on. Makes a new one only when the saved secret can't be read |
+| POST / GET | `/admin/verify/start`, `/admin/verify/status`, `/admin/verify/cleanup` | Admin | Test the webhook (test key only). The clean-up answers `{ deleted }` |
+| GET | `/admin/catalogue` | Admin | Products in Stripe, with warnings. `?fresh=1` skips the caches |
 | GET / POST | `/admin/catalogue/plans` | Admin | List plans; write a draft |
-| PUT | `/admin/catalogue/plans/:id` | Admin + confirm when live | Change a plan. `409` when it would change a live price and that wasn't confirmed |
-| POST | `/admin/catalogue/plans/:id/publish` | Admin + confirm when live | Provision it into Stripe |
+| PUT | `/admin/catalogue/plans/:id` | Admin + confirm when live | Change a plan: `{ plan, confirm?, stamp? }`. `stamp` is the plan's mark from the list: with an old one the answer is `409`, because somebody else changed the plan. `409` when people would feel it ([below](#a-change-people-would-feel)) |
+| POST | `/admin/catalogue/plans/:id/publish` | Admin + confirm when live | Provision it into Stripe: `{ confirm? }`. The same `409` |
 | POST | `/admin/catalogue/plans/:id/archive` | Admin + confirm when live | Take it off sale |
-| POST | `/admin/catalogue/import` | Admin + confirm when live | Adopt a product already in Stripe |
-| POST | `/admin/catalogue/copy-to-live` | Admin + confirm | Publish the test plans under the live key |
+| POST | `/admin/catalogue/import` | Admin + confirm when live | Put a product already in Stripe on sale here: `{ productId, takeOver? }`. `409` `managed_by_another_app` without `takeOver` |
+| POST | `/admin/catalogue/copy-to-live` | Admin + confirm | Publish the test plans under the live key. Answers `{ copied, skipped, failed }`, with reasons |
+| POST | `/admin/catalogue/portal-sync` | Admin + confirm when live | Try again to give the Customer Portal the list of plans. Answers `{ portalError }` |
 | GET | `/admin/entitlement-keys` | Admin | Limits other modules registered |
 | POST | `/webhook` | Stripe | Signature-verified |
 
@@ -143,7 +149,37 @@ All under `/api/v1/billing`. Whose request it is always comes from the session, 
 |--------|------|
 | 400 | The price isn't one this app sells now |
 | 409 | They already have a subscription. Stripe is asked, so this holds even if the app hadn't heard |
-| 503 | No webhook is connected, or Stripe can't be reached. Stripe's own error goes to the log, never to the person |
+| 409 | They still have a live subscription that the app's Stripe key can't reach, or their account is being deleted |
+| 409 | Their first payment is still being handled. They can try again in a few minutes |
+| 429 | More than 20 tries in 15 minutes. The portal has the same limit |
+| 503 | No working webhook for the Stripe account in use (changing plan is refused as well), or Stripe can't be reached. Stripe's own error goes to the log, never to the person |
+
+### A Change People Would Feel
+
+Saving or publishing a plan answers `409` when it would change a price that is on sale or leave people with a lower limit. Saving also asks before it undoes something changed in the Stripe Dashboard. Send the same request again with `confirm` set to the `token`. If something changed at Stripe in between, the answer is a new `409` with the new list, so nobody confirms something they didn't see. A `409` **without** a `token` is a refusal, not a question: somebody else changed the plan.
+
+```json
+{
+  "error": "plan_change_requires_confirmation",
+  "token": "…",
+  "prices": [{
+    "interval": "month", "from": 2000, "to": 2500, "affectedSubscribers": 12,
+    "fromCurrency": "aud", "fromInterval": "month", "fromIntervalCount": 1, "toCurrency": "aud"
+  }],
+  "limits": [{ "key": "max_projects", "label": "Projects", "from": 100, "to": 50, "after": "plan" }],
+  "backOnSale": [],
+  "putBack": [],
+  "subscribers": 14
+}
+```
+
+| Field | |
+|---|---|
+| `prices[].from` | `null` for a new billing option, or for a price without one amount (tiers, or charged by use). `fromInterval` is only set for the second |
+| `limits[].after` | Where the limit people end up with comes from: `plan`, `free` or `default`. `null`, and `to` as well, when none of them has it |
+| `backOnSale` | `plan`, `month` or `year`: taken off sale in Stripe, and this would sell it again |
+| `putBack` | What was changed in Stripe and would be replaced: `{ field, stripe, here }`, with `field` `name`, `description`, `features`, `trial` or `limit` (with its `label`) |
+| `subscribers`, `affectedSubscribers` | `null` when they couldn't be counted |
 
 ### Examples
 
@@ -153,15 +189,24 @@ All under `/api/v1/billing`. Whose request it is always comes from the session, 
 ```json
 {
   "status": "trialing",
-  "plan": { "id": "prod_ABC123", "name": "Pro", "priceId": "price_XYZ789", "amount": 2900, "currency": "aud", "interval": "month" },
+  "plan": { "id": "prod_ABC123", "name": "Pro", "priceId": "price_XYZ789", "amount": 2900, "currency": "aud", "interval": "month", "intervalCount": 1, "taxBehavior": "exclusive" },
   "trialEndsAt": "2026-12-28T00:00:00.000Z",
   "currentPeriodEnd": "2026-12-28T00:00:00.000Z",
+  "planUnavailable": false,
   "cancelAtPeriodEnd": false,
+  "endsAt": null,
+  "limitsEndAt": null,
   "daysRemaining": 13
 }
 ```
 
-Without a subscription, `status` and `plan` are `null`. Amounts are in cents.
+Without a subscription, `status` and `plan` are `null`. Amounts are in the currency's smallest unit (cents, or whole yen). `plan.amount` is `null` when a price has no single amount, and `intervalCount: 3` with `month` means every 3 months. `taxBehavior` is `exclusive`, `inclusive`, `unspecified` or `null`.
+
+| Field | |
+|---|---|
+| `planUnavailable` | They have a plan, but Stripe couldn't be asked for its name and price. `plan` is `null` then |
+| `endsAt` | When a plan that was cancelled stops. `null` when it goes on |
+| `limitsEndAt` | After a failed payment: until when the plan's limits last |
 
 </TabItem>
 <TabItem label="POST /checkout">
