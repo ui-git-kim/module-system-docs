@@ -495,12 +495,38 @@ score = Σ_arm  weight_arm / (rrfK + rank_arm)
 
 Each arm over-fetches 3× `topK`; a node that surfaces in only one arm contributes `0` from the other. `lexicalWeight` / `semanticWeight` bias the mix (both default `1`), and `rrfK` (default `60`, clamped to `1..1000`) flattens how much each rank position contributes. A blank query drops the lexical arm and the result is the pure semantic ranking.
 
-**Filtered-search hygiene (v1.33.6).** Every arm is always `userId`-scoped (plus optional status/type filters), so filtered queries get the treatment they need. On the **semantic arm**, when pgvector ≥ 0.8 the vector queries set `hnsw.iterative_scan = strict_order` — the HNSW scan keeps going until the filtered `LIMIT` is filled instead of post-filtering a fixed candidate set — while keeping the 3× over-fetch; `lakebase_ann` has no iterative-scan equivalent and relies on the over-fetch + `ef_search` tuning. On the **keyword arm**, BM25 queries set `lakebase_bm25.prefilter = on` so the strict `WHERE` filters run inside the bm25 scan rather than after top-K. Both are `SET LOCAL` (transaction-scoped), feature-detected, and no-ops off Lakebase / pre-0.8 pgvector.
+**Filtered-search hygiene (v1.33.6).** Every arm is always `userId`-scoped (plus optional status/type filters), so filtered queries get the treatment they need. On the **semantic arm**, when pgvector ≥ 0.8 the vector queries set `hnsw.iterative_scan = strict_order` — the HNSW scan keeps going until the filtered `LIMIT` is filled instead of post-filtering a fixed candidate set — while keeping the 3× over-fetch; `lakebase_ann` has no iterative-scan equivalent and relies on the over-fetch + `ef_search` tuning. It is `SET LOCAL` (transaction-scoped), feature-detected, and does nothing on pgvector before 0.8.
+
+**Every match is scored (v1.129.182).** On the **keyword arm**, with Lakebase, Structure works out the BM25 score of every entry or passage that holds the words, then puts them in order. It never walks the `lakebase_bm25` index in order. Neon says such a walk stops at `lakebase_bm25.default_limit` (1,000 unless changed) and may leave out a row whose score is exactly 0. So neither affects these searches, and `lakebase_bm25.prefilter` is no longer set: it only matters to that walk. A keyword search with Lakebase is one trip to the database (it was 4).
 
 <Aside type="note" title="Lakebase (feature-detected, embeddings-tier)">
 On embeddings-enabled installs the v1.33.0 migration also provisions a **`lakebase_ann`** index for each vector column when Neon **Lakebase** is available. It is **pgvector-compatible** — the same `<=>` cosine operator, so no query change — but **storage-resident** (survives Neon scale-to-zero) and builds **50–100× faster** than HNSW. It is **feature-detected**: `CREATE EXTENSION` fails cleanly when the Lakebase preload libraries are not loaded, so non-Lakebase hosts are unaffected and **HNSW stays the automatic fallback**. `lakebase_bm25` for the keyword (text) tier **shipped in v1.33.4** (`searchNodes`) and extended to **chunk + hybrid** search in **v1.33.5** (`lexicalSearchChunks`, `hybridSearchNodes` / `hybridSearchChunks`): when the `lakebase_bm25` index is available, keyword ranking uses **BM25** (`<@>` / `to_bm25query`, IDF + length-normalised) instead of `ts_rank_cd` — feature-detected per index (node `searchVector`, chunk `contentVector`), with a **self-healing** query-time fallback to **GIN + `ts_rank_cd`** if the index is ever absent: the fallback resets the memoised infrastructure promise, so the next call re-provisions the index and BM25 returns. Non-Lakebase installs (and any degraded state) are unaffected.
 
-**Enabling Lakebase (verified 2026-08-02).** Lakebase Search is not self-serve at the current `0.1.0-dev` preview — there is no console toggle. Enable it through the Neon **management API**: `PATCH` the project's `settings.preload_libraries.enabled_libraries` to include `lakebase_vector` and `lakebase_text`, `POST` to restart the compute, then `CREATE EXTENSION lakebase_vector CASCADE; CREATE EXTENSION lakebase_text CASCADE`. It requires Postgres 16+ and is reversible.
+**Turning Lakebase on (checked against Neon's pages, 2026-12-26).** Lakebase Search is released: `lakebase_vector` 1.1.2 and `lakebase_text` 0.1.3, on Postgres 16 or later. Either way works:
+
+- **With SQL,** in Neon's SQL Editor:
+
+  ```sql
+  CREATE EXTENSION IF NOT EXISTS lakebase_vector CASCADE;
+  CREATE EXTENSION IF NOT EXISTS lakebase_text CASCADE;
+  ```
+
+- **With Neon's command line tool** (9.21.0 or later): `neon config add search`, then `neon config apply`.
+
+Then restart the app's backend, so Structure looks again and makes its indexes. Structure makes `lakebase_vector` itself when embeddings are on and the database offers it. It never makes `lakebase_text`, the one that ranks words with BM25, so turn that on yourself. pgvector stays the base either way.
+
+- **Preloaded libraries.** Both need a library that Neon loads by default. If your Neon project has its own list of preloaded libraries, that list must include `lakebase_vector` and `lakebase_text`.
+
+**Updating an older Lakebase.** From v1.129.182, `npx structure update` looks at the version your database has and says so when a newer one is available, with the statement to run. It only looks. Nothing is changed until you run it:
+
+```sql
+ALTER EXTENSION lakebase_vector UPDATE;
+ALTER EXTENSION lakebase_text UPDATE;
+```
+
+Neon says this isn't urgent, and indexes made by an older version keep working. A newer version becomes available to a database after its compute restarts, and Neon's own regular restarts count. If the new version has a newer index format, `REINDEX INDEX CONCURRENTLY` moves an index to it. Try it on a branch of the database first.
+
+**After a large import,** run `VACUUM structure_nodes;` (and `VACUUM structure_chunks;` with passages). Neon suggests it for the BM25 index, whose word counts catch up then. Until then nothing is missing from a search, but the order can be a little off.
 
 **Prisma-drift caveat.** The extensions must be **declared in the app's Prisma datasource** — `extensions = [vector, lakebase_vector, lakebase_text]` — otherwise Prisma sees the installed-but-undeclared pair as drift and blocks `prisma migrate` / `db push`. Structure declares them **automatically**: as of **v1.33.3** the `onPrepareDatabase` lifecycle hook runs the starter's `ensure-pgvector --lakebase` primitive **before** `prisma migrate dev` (on both `init` and `update`), gated on a `pg_extension` probe — so the very first migrate on a Lakebase-enabled app already sees the extensions declared and never fails on drift (needs the module-starter scaffold v1.31.3+; on older scaffolds structure falls back to declaring in the post-migrate heal, as it did from v1.33.1). You only declare by hand on a starter that predates `ensure-pgvector --lakebase`.
 </Aside>
