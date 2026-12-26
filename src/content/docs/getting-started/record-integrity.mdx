@@ -245,6 +245,67 @@ await prisma.exampleLog.deleteMany({
 });
 ```
 
+### Keep for at least
+
+<Badge text="v2.22.8" variant="tip" /> A hold is the person's. The **admin** can also say how long each kind of thing must be kept before it can be deleted for good (Admin → Security → Settings → Keep for at least). Everything starts with no set time.
+
+| Setting | Choices | Starts as |
+|---------|---------|-----------|
+| How long, for each kind | No set time, or 1 to 1,200 months | No set time |
+| What it counts from | When it was made, its last change, or when it went in the Trash | Its last change |
+| Deleting an account waits too | On or off | Off: deleting an account deletes everything in it |
+
+- **Putting something in the Trash always works.** Only deleting it for good waits.
+- **A hold is asked about first**, and stops a delete whatever the time says.
+- **It throws when it can't be read** (503 `keep_time_unreadable`), so nothing is deleted on a guess. Let that error through; never treat it as "no set time".
+- **The end of a time is never early.** A month that doesn't have the day runs on to the first of the next.
+- A change that lets something go sooner, and any change to the accounts setting, takes an emailed code at every security level. Each change goes in the event log.
+- A deletion of an account that has already started is finished.
+
+A module names each kind of thing it can delete for good, then asks:
+
+```typescript
+import { assertMayDeleteForGood, getKeepTime, keepTimesRegistry } from '../keep-times/index.js';
+import { heldTenantIds } from '../security/index.js';
+
+keepTimesRegistry.register({
+  id: 'invoices.invoices',      // '<module id>.<kind>'. Never change it: the admin's time is saved under it
+  moduleId: 'invoices',
+  label: 'Invoices',            // plural: "Invoices: 7 years after the last change"
+  hasTrash: true,               // offers "After it goes in the Trash"
+  // The newest date this person has, by what the time counts from; null: they have none.
+  // With 'trashed', one that isn't in the Trash counts from its last change.
+  newest: ({ tenantId, from }) => invoiceService.newestDate(tenantId, from),
+});
+
+// A person's own "delete forever" or "empty the Trash". It asks about the hold as
+// well, so it takes the place of assertNoRecordHold. One that must stay refuses them all.
+await assertMayDeleteForGood({
+  tenantId,
+  kind: 'invoices.invoices',
+  dates: rows.map((row) => ({ made: row.createdAt, changed: row.contentChangedAt, trashed: row.deletedAt })),
+});
+
+// A clean-up across everyone: `limit` is the latest date that may go. null: no set time.
+const { limit } = await getKeepTime('invoices.invoices');
+const COLUMN = { made: 'createdAt', changed: 'contentChangedAt', trashed: 'deletedAt' } as const;
+await prisma.invoice.deleteMany({
+  where: {
+    AND: [
+      { deletedAt: { lt: cutoff }, tenantId: { notIn: await heldTenantIds() } },
+      ...(limit ? [{ [COLUMN[limit.from]]: { lte: limit.date } }] : []),
+    ],
+  },
+});
+```
+
+- **`changed` is the last change to what is in it.** Prisma's `updatedAt` moves when something goes in the Trash or the app writes its own notes on the row, which would start the time again. Keep a date of your own if that happens.
+- **To delete some and leave the rest,** ask each one: `(await getKeepTime(kind)).until(dates)` is the moment it may go, or `null` for now. Ask about the hold yourself then.
+- **The refusal is 409 `kept_until`**, with `details.until` (ISO) and `details.kinds`. Its message names the day where the person is, ready to show.
+- **On a Trash page,** `useKeepTimes()` and `keepTimeWords()` from `@/features/user` say the time before anyone presses Delete.
+- **Don't check it in your account-deletion handler.** The starter asks before anything is erased; a refusal halfway would leave part of an account behind.
+- **Asking about a kind you haven't registered throws**, because no admin could have set a time for it.
+
 On a starter older than v2.17.4, reach them through the guarded import (`const SECURITY = '../security/index.js'`) and treat a missing function as "no hold". A database without the hold columns reads as "no hold" too. Modules that keep a retention schedule can listen to `security.recordHoldPlaced` / `security.recordHoldLifted` to pause and resume it.
 
 ---
