@@ -398,18 +398,21 @@ Do NOT `import { documentManagementService } from '../../features/document-manag
 
 ### Resolving the service (soft dependency)
 
-If Document Management is optional for your module, use `getOptional` and guard the result. This is exactly the pattern Document Management itself uses to detect Structure — so it is the idiomatic approach:
+If Document Management is optional for your module, ask `has()` first and read it with `getDynamic()`. Document Management looks for Structure the same way:
 
 ```typescript
 // backend/src/features/my-feature/my-feature.service.ts
 import { serviceRegistry } from '../../config/service.registry.js';
 import type { DocumentManagementServiceInterface } from './types.js';
 
+/** Another module's service, or undefined in an app that doesn't have it. */
+function optionalService<T>(name: string): T | undefined {
+  return serviceRegistry.has(name) ? serviceRegistry.getDynamic<T>(name) : undefined;
+}
+
 export const myFeatureService = {
   async maybeAttachFiles(nodeId: string, userId: string) {
-    const docs = serviceRegistry.getOptional('document-management') as
-      | DocumentManagementServiceInterface
-      | undefined;
+    const docs = optionalService<DocumentManagementServiceInterface>('document-management');
 
     if (!docs?.isAvailable()) {
       return [];               // degrade gracefully — module not installed
@@ -420,8 +423,8 @@ export const myFeatureService = {
 };
 ```
 
-<Aside type="tip" title="get vs getOptional">
-`serviceRegistry.get('document-management')` throws if the module is not installed — use it only when you have declared `requiredModules: ['document-management']`. `serviceRegistry.getOptional('document-management')` returns `undefined` when absent — use it for soft dependencies and always null-check before calling.
+<Aside type="caution" title="Not with get() or getOptional()">
+`serviceRegistry.get('document-management')` throws if the module is not installed — use it only when you have declared `requiredModules: ['document-management']`. `serviceRegistry.getOptional('document-management')` works while the app runs, but it takes only names that an installed module declares, so an app **without** Document Management wouldn't build (`TS2345`). `has()` and `getDynamic()` take any name. The examples on this page use the small `optionalService` above, and `DocumentManagementServiceInterface` stands for the part of the service your module uses, written in your module.
 </Aside>
 
 ### Storage usage (v1.18.1+)
@@ -438,7 +441,7 @@ interface DocumentManagementUsage {
   generatedAt: string;              // ISO timestamp
 }
 
-const dm = serviceRegistry.getOptional('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 const usage = dm ? await dm.getUsage(userId) : null;
 ```
 
@@ -605,7 +608,7 @@ actionRegistry.addActionAsync(
 ```
 
 <Aside type="tip" title="Soft Structure detection at the data layer too">
-Beyond these hooks, the service also calls `serviceRegistry.getOptional('structure')` inside `linkDocument` to verify a node exists before creating a `doc_node_link`. If Structure is absent, that check is skipped and links are created without node validation. Your module gets the same graceful-degradation behaviour for free if you follow the `getOptional` pattern above.
+Beyond these hooks, the service also asks for Structure with `optionalService('structure')` inside `linkDocument` to verify a node exists before creating a `doc_node_link`. If Structure is absent, that check is skipped and links are created without node validation. Your module gets the same graceful-degradation behaviour for free if you follow the pattern above.
 </Aside>
 
 ### Linking into an isolation section (v1.18.2+)
@@ -630,7 +633,7 @@ A module calling in-process should leave the fourth argument out. Pass a princip
 
 ## Raw document location on the node
 
-When a document is linked to a node, Document Management records the document's **raw storage location** on that node — so anything looking at the node (cognitive-pipeline, a search index, another module) can find the source file **without calling back into this module**. This is a backend, optional-Structure integration: it goes through `serviceRegistry.getOptional('structure')` (no `@/features/structure` import), is best-effort, and is inert when Structure is absent.
+When a document is linked to a node, Document Management records the document's **raw storage location** on that node — so anything looking at the node (cognitive-pipeline, a search index, another module) can find the source file **without calling back into this module**. This is a backend, optional-Structure integration: it goes through the service registry (no `@/features/structure` import), is best-effort, and is inert when Structure is absent.
 
 `linkDocument` writes one entry **per document**, keyed `doc_<documentId>`, into the isolated `document-management` metadata namespace:
 
@@ -990,7 +993,7 @@ export {};
 **2. Ask, switch your AI off for the run, then read:**
 
 ```typescript
-const dm = serviceRegistry.getOptional('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (await dm.isHiddenFromAi(ownerId, documentId)) {
   if (!(await dm.mayReadWithoutAi?.('my-module'))) return;   // kept out of AI, and not allowed: stop here
   const stream = await dm.getDownloadStream(documentId, ownerId, {
@@ -1044,7 +1047,7 @@ A list reads as its first item, so a later "several files" option can store an a
 A module with a button on the same card (AI Chat's **Chat PDF**, AI Core's **Summary**) reads the file through the service, with the same rules as a person opening it:
 
 ```typescript
-const dm = serviceRegistry.getOptional('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (dm) {
   // With no fieldId: the type's first Document field that holds a file.
   // NotFoundError when viewerId may not open it; 403 kept_out_of_ai when it is kept out of AI.
@@ -1243,9 +1246,7 @@ Document Management passes `nodeId` through **without checking it**. Over HTTP i
 actionRegistry.addActionAsync('documents.document.uploaded', 'my-module-file-under-node', async (ctx) => {
   const { userId, nodeId } = ctx as { userId: string; nodeId: string | null };
   if (!nodeId) return;
-  const structure = serviceRegistry.getOptional('structure') as
-    | { getNode?: (id: string, userId: string, options?: { isSystem?: boolean; includeChildren?: boolean }) => Promise<unknown> }
-    | undefined;
+  const structure = optionalService<{ getNode?: (id: string, userId: string, options?: { isSystem?: boolean; includeChildren?: boolean }) => Promise<unknown> }>('structure');
   const node = await structure?.getNode?.(nodeId, userId, { isSystem: true, includeChildren: false }).catch(() => null);
   if (!node) return; // not the user's node (or Structure absent): ignore the claim
   // ...file the derived records in that node's isolation section
@@ -1255,7 +1256,7 @@ actionRegistry.addActionAsync('documents.document.uploaded', 'my-module-file-und
 The id is trimmed. A blank one (`''` or whitespace) counts as no node: it is sent as `null` and never looked up.
 
 <Aside type="note" title="Optional, safe, and namespace-guarded">
-The node's type / name is read through `serviceRegistry.getOptional('structure')` — no `@/features/structure` import, and resolution is inert (falls back to `uploadPath` / root) when Structure is not installed or the node is unreachable. The resolved template still flows through [the upload contract](#the-upload-contract): on the app storage it nests under `u/<userId>/` and is rejected if it would escape, so neither a template nor a node name can climb out of a user's namespace.
+The node's type / name is read through the service registry — no `@/features/structure` import, and resolution is inert (falls back to `uploadPath` / root) when Structure is not installed or the node is unreachable. The resolved template still flows through [the upload contract](#the-upload-contract): on the app storage it nests under `u/<userId>/` and is rejected if it would escape, so neither a template nor a node name can climb out of a user's namespace.
 </Aside>
 
 ### Registering defaults from another module
@@ -1532,7 +1533,7 @@ Every error body is `{ error, code }`, and `error` is written to be shown to the
 Store `{ documentId, fileName }` with your own record, for example on a chat message. On the backend, resolve and read it through the service. Both calls are scoped to the user, so another user's id reads as not found:
 
 ```typescript
-const dm = serviceRegistry.getOptional('document-management') as DocumentManagementServiceInterface | undefined;
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (dm) {
   const doc = await dm.getDocument(documentId, userId); // null when missing or not this user's
   if (doc) {
@@ -1685,7 +1686,7 @@ On the backend the same list is `listUploadFolders(userId, path?, { offset?, lim
 Document Management makes Word (.docx) documents from Structure nodes: from an admin's Word template, or as an automatic summary. People use it from the node's **Documents** tab (see [Usage](/document-management/usage/#making-word-documents-from-nodes)); another module can call it too.
 
 ```typescript
-const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (dm?.generateDocument) {
   const templates = await dm.listGenerationTemplatesFor('job'); // [] when none
   const made = await dm.generateDocument(userId, {
@@ -1725,7 +1726,7 @@ How it works:
 When your module makes something from a file the person chose (a summary, a letter, a table), offer to save it in the folder that file is in: on their computer, their own storage, or their folder on the app's.
 
 ```typescript
-const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (typeof dm?.saveBeside === 'function') {
   const place = await dm.canSaveBeside(documentId, userId);
   // { storage: 'Work files (Studio PC)', folder: 'Autumn launch', canSave: true, message: null, … }
@@ -1753,7 +1754,7 @@ if (typeof dm?.saveBeside === 'function') {
 A long PDF is more than an AI call should take whole. Another module can ask for it in parts by page, find out once what each part covers, and from then on send only the part a question needs. Document Management does the splitting and keeps track of which part holds which pages of the original; working out what each part covers is the consumer's (ai-chat calls that its map).
 
 ```typescript
-const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (typeof dm?.splitDocument === 'function') {
   const split = await dm.splitDocument(documentId, userId, {
     maxPages: 40,           // what one call can carry
@@ -1805,7 +1806,7 @@ For another module:
 - **Read a document's history and check it** (for example a Tasks timeline that shows the same written times and integrity status):
 
   ```typescript
-  const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
+  const dm = optionalService<DocumentManagementServiceInterface>('document-management');
   const history = await dm?.getDocumentHistory?.(documentId, userId); // versions, oldest first
   const check = await dm?.checkDocumentIntegrity?.(documentId, userId, { file: false });
   // check.ok, check.breaks: [{ seq, reason: 'gap' | 'link' | 'hash' | 'seal' | 'live' | 'timestamp' | 'file' }]
@@ -2062,7 +2063,7 @@ A common pattern for processing modules such as `cognitive-pipeline` or `ai-chat
 
 ```typescript
 // backend/src/features/cognitive-pipeline/cognitive-pipeline.service.ts
-import { serviceRegistry } from '../../config/service.registry.js';
+import { optionalService } from './optional-service.js'; // the small function above, in a file of its own
 
 export const cognitivePipelineService = {
   async ingestProviderFile(
@@ -2071,7 +2072,7 @@ export const cognitivePipelineService = {
     remotePath: string,
     fileName: string,
   ) {
-    const docs = serviceRegistry.getOptional('document-management');
+    const docs = optionalService<DocumentManagementServiceInterface>('document-management');
     if (!docs?.isAvailable()) {
       throw new Error('Document Management is required to ingest provider files');
     }
@@ -2110,11 +2111,11 @@ export const cognitivePipelineService = {
 
 ```typescript
 // backend/src/features/ai-chat/ai-chat.tools.ts
-import { serviceRegistry } from '../../config/service.registry.js';
+import { optionalService } from './optional-service.js'; // the small function above, in a file of its own
 
 // An AI tool that lets the assistant read a node's documents
 export async function readNodeDocuments(nodeId: string, userId: string) {
-  const docs = serviceRegistry.getOptional('document-management');
+  const docs = optionalService<DocumentManagementServiceInterface>('document-management');
   if (!docs?.isAvailable()) return { available: false, documents: [] };
 
   const refs = await docs.getDocumentsForNode(nodeId, userId);
@@ -2398,8 +2399,8 @@ The `doc_recent_access` row is written before the file is opened, so a pull that
 
 Use this when building a module that integrates with Document Management:
 
-- [ ] **Dependency declared** — `requiredModules: ['document-management']` for a hard dependency, or `getOptional` + `isAvailable()` guards for a soft one.
-- [ ] **Service access via the registry** — `serviceRegistry.get('document-management')` (or `getOptional`), never a direct feature-folder import.
+- [ ] **Dependency declared** — `requiredModules: ['document-management']` for a hard dependency, or `has()` and `getDynamic()` with an `isAvailable()` check for a soft one.
+- [ ] **Service access via the registry** — `serviceRegistry.get('document-management')`, or `has()` and `getDynamic()` when it may be missing, never a direct feature-folder import.
 - [ ] **Public interface only where possible** — prefer the `DocumentManagementServiceInterface` methods; treat anything beyond them (e.g. `createDocument`) as tighter coupling.
 - [ ] **Event subscriptions** — `addActionAsync` on the `documents.*` hooks you care about, with priority 30+ (the module's own subscriptions run at 20).
 - [ ] **Provenance** — pass `computeHash: true` when creating references if you may need to show later that a file hasn't changed, and persist the returned `contentHash`.
