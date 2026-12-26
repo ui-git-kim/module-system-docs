@@ -398,18 +398,21 @@ Do NOT `import { documentManagementService } from '../../features/document-manag
 
 ### Resolving the service (soft dependency)
 
-If Document Management is optional for your module, use `getOptional` and guard the result. This is exactly the pattern Document Management itself uses to detect Structure — so it is the idiomatic approach:
+If Document Management is optional for your module, ask `has()` first and read it with `getDynamic()`. Document Management looks for Structure the same way:
 
 ```typescript
 // backend/src/features/my-feature/my-feature.service.ts
 import { serviceRegistry } from '../../config/service.registry.js';
 import type { DocumentManagementServiceInterface } from './types.js';
 
+/** Another module's service, or undefined in an app that doesn't have it. */
+function optionalService<T>(name: string): T | undefined {
+  return serviceRegistry.has(name) ? serviceRegistry.getDynamic<T>(name) : undefined;
+}
+
 export const myFeatureService = {
   async maybeAttachFiles(nodeId: string, userId: string) {
-    const docs = serviceRegistry.getOptional('document-management') as
-      | DocumentManagementServiceInterface
-      | undefined;
+    const docs = optionalService<DocumentManagementServiceInterface>('document-management');
 
     if (!docs?.isAvailable()) {
       return [];               // degrade gracefully — module not installed
@@ -420,8 +423,8 @@ export const myFeatureService = {
 };
 ```
 
-<Aside type="tip" title="get vs getOptional">
-`serviceRegistry.get('document-management')` throws if the module is not installed — use it only when you have declared `requiredModules: ['document-management']`. `serviceRegistry.getOptional('document-management')` returns `undefined` when absent — use it for soft dependencies and always null-check before calling.
+<Aside type="caution" title="Not with get() or getOptional()">
+`serviceRegistry.get('document-management')` throws if the module is not installed — use it only when you have declared `requiredModules: ['document-management']`. `serviceRegistry.getOptional('document-management')` works while the app runs, but it takes only names that an installed module declares, so an app **without** Document Management wouldn't build (`TS2345`). `has()` and `getDynamic()` take any name. The examples on this page use the small `optionalService` above, and `DocumentManagementServiceInterface` stands for the part of the service your module uses, written in your module.
 </Aside>
 
 ### Storage usage (v1.18.1+)
@@ -438,7 +441,7 @@ interface DocumentManagementUsage {
   generatedAt: string;              // ISO timestamp
 }
 
-const dm = serviceRegistry.getOptional('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 const usage = dm ? await dm.getUsage(userId) : null;
 ```
 
@@ -605,7 +608,7 @@ actionRegistry.addActionAsync(
 ```
 
 <Aside type="tip" title="Soft Structure detection at the data layer too">
-Beyond these hooks, the service also calls `serviceRegistry.getOptional('structure')` inside `linkDocument` to verify a node exists before creating a `doc_node_link`. If Structure is absent, that check is skipped and links are created without node validation. Your module gets the same graceful-degradation behaviour for free if you follow the `getOptional` pattern above.
+Beyond these hooks, the service also asks for Structure with `optionalService('structure')` inside `linkDocument` to verify a node exists before creating a `doc_node_link`. If Structure is absent, that check is skipped and links are created without node validation. Your module gets the same graceful-degradation behaviour for free if you follow the pattern above.
 </Aside>
 
 ### Linking into an isolation section (v1.18.2+)
@@ -630,7 +633,7 @@ A module calling in-process should leave the fourth argument out. Pass a princip
 
 ## Raw document location on the node
 
-When a document is linked to a node, Document Management records the document's **raw storage location** on that node — so anything looking at the node (cognitive-pipeline, a search index, another module) can find the source file **without calling back into this module**. This is a backend, optional-Structure integration: it goes through `serviceRegistry.getOptional('structure')` (no `@/features/structure` import), is best-effort, and is inert when Structure is absent.
+When a document is linked to a node, Document Management records the document's **raw storage location** on that node — so anything looking at the node (cognitive-pipeline, a search index, another module) can find the source file **without calling back into this module**. This is a backend, optional-Structure integration: it goes through the service registry (no `@/features/structure` import), is best-effort, and is inert when Structure is absent.
 
 `linkDocument` writes one entry **per document**, keyed `doc_<documentId>`, into the isolated `document-management` metadata namespace:
 
@@ -728,7 +731,7 @@ structureFrontend?.nodeTabRegistry?.register({
 });
 ```
 
-While share links are on, each of the documents in the tab has a **Share** button (v1.37.0+). A file still waiting to move to a linked computer has none.
+While share links are on, each of the documents in the tab has a **Share** button (v1.37.0+). Only people who may make share links see it (v1.39.0+): see [Who may make share links](#who-may-make-share-links-v1390). A file still waiting to move to a linked computer has none.
 
 ### nodeWidgetRegistry — "Recent Documents" node widget
 
@@ -954,6 +957,7 @@ actionRegistry.addActionAsync('documents.document.aiHidden', 'my-module', async 
 actionRegistry.addActionAsync('documents.document.aiAllowed', 'my-module', async (ctx: { userId: string; documentId: string }) => {});
 ```
 
+  **Each is sent once, so don't rely on it alone.** The switch is saved first and the event goes out last. If the server stops in between, or your listener fails (the app logs that and carries on), it isn't sent again, and keeping the same document out a second time changes nothing and sends nothing. Look again from time to time as well: ask `isHiddenFromAi` about the documents you hold something from, and delete what you made from any that are kept out.
 - **Answers a check:** `isHiddenFromAi(ownerId, documentId)`, or `isPathHiddenFromAi(ownerId, providerId, path)` for a file known only by its place, before work that has no Document Management call of its own (re-reading a cached copy, say). A path is matched in every form it can be written (`x` and `/x`), and on the app storage a file another person keeps out stays out.
 - **Keeps the audit trail:** a kept-out upload fires `documents.document.uploadedHiddenFromAi` instead of the upload event, for an audit listener. AI modules should not take it in.
 - **`DocumentUpload`** shows **Keep out of AI** while the controls are on. An AI module attaching files for AI passes `aiChoice={false}` to hide it.
@@ -989,7 +993,7 @@ export {};
 **2. Ask, switch your AI off for the run, then read:**
 
 ```typescript
-const dm = serviceRegistry.getOptional('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (await dm.isHiddenFromAi(ownerId, documentId)) {
   if (!(await dm.mayReadWithoutAi?.('my-module'))) return;   // kept out of AI, and not allowed: stop here
   const stream = await dm.getDownloadStream(documentId, ownerId, {
@@ -1017,7 +1021,7 @@ Document Management registers a **Document** field type with Structure, a card p
 |----------|----|-----------|
 | `nodeFieldTypeRegistry` | `document` | The field: `DocumentFieldInput` on the form, `DocumentFieldDisplay` on the entry's page and, with Structure v1.129.171+, on cards and in tables. Category `media` |
 | `nodeCardExtensionRegistry` | `document-file` | A card piece (position `content`): each Document field's file with View and Download. For an older Structure, and cards that already have it |
-| `nodeActionRegistry` | `document-view`, `document-download`, `document-upload`, `document-share` | View, Download, Upload file, Share file, at `context-menu` (cards) and `detail-header`. Each works on the type's first Document field; Upload and Share show only to the entry's owner |
+| `nodeActionRegistry` | `document-view`, `document-download`, `document-upload`, `document-share` | View, Download, Upload file, Share file, at `context-menu` (cards) and `detail-header`. Each works on the type's first Document field; Upload and Share show only to the entry's owner, and Share only when the owner may make share links (v1.39.0+) |
 
 The display shows View and Download when it knows which entry it is on: `host.nodeId`, or `host.formulaContext.nodeId` from a Structure before v1.129.171. Where only words fit (a table's sorting, an export, a version's changes, the text AI reads), Structure uses the value's own `name`, so the field registers no `toText`.
 
@@ -1036,14 +1040,14 @@ interface DocumentFieldValue {
 
 A list reads as its first item, so a later "several files" option can store an array.
 
-**The host.** The buttons and the field send a `document-management:field-file` window event (`requestFieldFile({ action, nodeId, fieldId })`, `action` one of `view`, `download`, `upload`, `share`). `DocumentManagementHost`, mounted once in the signed-in shell through the starter's `shellInitRegistry`, answers it from any page: the viewer, a download, the file picker (opened inside the click) or the share dialog.
+**The host.** The buttons and the field send a `document-management:field-file` window event (`requestFieldFile({ action, nodeId, fieldId })`, `action` one of `view`, `download`, `upload`, `share`). `DocumentManagementHost`, mounted once in the signed-in shell through the starter's `shellInitRegistry`, answers it from any page: the viewer, a download, the file picker (opened inside the click) or the share dialog. Where Structure is installed, it reads the app's settings (`GET /settings`) once the person is signed in, to know whether to show **Share file** (v1.39.0+).
 
 ### The file in a Document field, from another module
 
 A module with a button on the same card (AI Chat's **Chat PDF**, AI Core's **Summary**) reads the file through the service, with the same rules as a person opening it:
 
 ```typescript
-const dm = serviceRegistry.getOptional('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (dm) {
   // With no fieldId: the type's first Document field that holds a file.
   // NotFoundError when viewerId may not open it; 403 kept_out_of_ai when it is kept out of AI.
@@ -1242,9 +1246,7 @@ Document Management passes `nodeId` through **without checking it**. Over HTTP i
 actionRegistry.addActionAsync('documents.document.uploaded', 'my-module-file-under-node', async (ctx) => {
   const { userId, nodeId } = ctx as { userId: string; nodeId: string | null };
   if (!nodeId) return;
-  const structure = serviceRegistry.getOptional('structure') as
-    | { getNode?: (id: string, userId: string, options?: { isSystem?: boolean; includeChildren?: boolean }) => Promise<unknown> }
-    | undefined;
+  const structure = optionalService<{ getNode?: (id: string, userId: string, options?: { isSystem?: boolean; includeChildren?: boolean }) => Promise<unknown> }>('structure');
   const node = await structure?.getNode?.(nodeId, userId, { isSystem: true, includeChildren: false }).catch(() => null);
   if (!node) return; // not the user's node (or Structure absent): ignore the claim
   // ...file the derived records in that node's isolation section
@@ -1254,7 +1256,7 @@ actionRegistry.addActionAsync('documents.document.uploaded', 'my-module-file-und
 The id is trimmed. A blank one (`''` or whitespace) counts as no node: it is sent as `null` and never looked up.
 
 <Aside type="note" title="Optional, safe, and namespace-guarded">
-The node's type / name is read through `serviceRegistry.getOptional('structure')` — no `@/features/structure` import, and resolution is inert (falls back to `uploadPath` / root) when Structure is not installed or the node is unreachable. The resolved template still flows through [the upload contract](#the-upload-contract): on the app storage it nests under `u/<userId>/` and is rejected if it would escape, so neither a template nor a node name can climb out of a user's namespace.
+The node's type / name is read through the service registry — no `@/features/structure` import, and resolution is inert (falls back to `uploadPath` / root) when Structure is not installed or the node is unreachable. The resolved template still flows through [the upload contract](#the-upload-contract): on the app storage it nests under `u/<userId>/` and is rejected if it would escape, so neither a template nor a node name can climb out of a user's namespace.
 </Aside>
 
 ### Registering defaults from another module
@@ -1531,7 +1533,7 @@ Every error body is `{ error, code }`, and `error` is written to be shown to the
 Store `{ documentId, fileName }` with your own record, for example on a chat message. On the backend, resolve and read it through the service. Both calls are scoped to the user, so another user's id reads as not found:
 
 ```typescript
-const dm = serviceRegistry.getOptional('document-management') as DocumentManagementServiceInterface | undefined;
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (dm) {
   const doc = await dm.getDocument(documentId, userId); // null when missing or not this user's
   if (doc) {
@@ -1684,7 +1686,7 @@ On the backend the same list is `listUploadFolders(userId, path?, { offset?, lim
 Document Management makes Word (.docx) documents from Structure nodes: from an admin's Word template, or as an automatic summary. People use it from the node's **Documents** tab (see [Usage](/document-management/usage/#making-word-documents-from-nodes)); another module can call it too.
 
 ```typescript
-const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (dm?.generateDocument) {
   const templates = await dm.listGenerationTemplatesFor('job'); // [] when none
   const made = await dm.generateDocument(userId, {
@@ -1703,13 +1705,19 @@ From a browser, `POST /api/v1/document-management/generation/documents` with `{ 
 How it works:
 
 - **The automatic summary can be switched off (v1.37.0+).** An admin can stop offering it (`screens.summaryOffered`). A call without a `templateId` then fails with a `400`, "The automatic summary isn't offered in this app. Choose a template instead.", whoever makes it. So check `printout`, or send a template.
+- **The summary can name linked entries (v1.39.0+).** Link fields are left out of it, until an admin switches on `screens.summaryNamesLinks`: see [Usage](/document-management/usage/#linked-entries-in-the-summary-v1390).
+  - It is set for the whole app. There is nothing for a caller to send, `generateDocument` is called as before, and templates are not affected.
+  - The names are read as the person, after everything else and many at a time, with Structure's `getNodeNames`. In an app with primary scopes that is `listNodes`, for the primary scope of the entry the summary is about.
+  - An entry that is gone, can't be opened by this person or is in another primary scope is left out, and nothing in the document says so. A field with no name left to show is in `made.emptyTokens`, as a blank one is.
+  - When the names can't be read, the document is made without them and `made.warnings` says why. A Structure without `getNodeNames` is one such reason.
+  - A named entry counts for AI like any other in the document, and so does what its name is worked out from: see [Security](/document-management/security/#word-documents-and-ai-v1330).
 - **Language and paper (v1.37.0+).** `language` (`'en-US'`) sets how the summary writes every day and time in it, and its paper: US Letter where that is what people use, else A4. Without one it is Australian English on A4. A template keeps the paper it was made with.
 - **Reads go through Structure, as the person.** Every value comes from Structure's `resolveTemplate(nodeId, template, userId)`, batched under its 2,000-character limit, so Structure's access rules apply and secret fields read as blank. Document Management never uses the node's unsealed data. A merge token Structure cannot read comes out blank, with a warning. A list's entries come from Structure's own `{field->id}`, `{by:type.field->id}` or `{connection:slug->id}` token, read in the same call as the entry's other values, so it holds only entries the person can read (v1.28.0). A `by:` or `connection:` token gives at most 100, so those lists are read with Structure's `listNodes` too, which counts every match (v1.35.3, Structure v1.129.155 or later). It is used only when it holds everything the token gave. A list can name its order after its link: `{#by:task.about|sort=due_date}`, or `|sort=-due_date` for the last first (v1.37.0+). Structure does the sorting, so it needs v1.129.155 or later; with an older one the list keeps its usual order, with a warning. A template with an old `{#children…}` list is refused before anything is read.
 - **The rows of a field group (v1.38.0+)**, for `{#rows:costs}` and the summary, are read with Structure's numbered tokens (`{costs[3].what}`), all rows together. How many there are comes from the group's own token, `{costs}`, which prints `[object Object]` once for each row (Structure v1.129.180). In a group with name or address parts, or with a field called `items` or `entries`, the rows are looked at twenty at a time instead. Structure has no token that follows a link in a row of a group that is itself in a row. Those entries are the ones the link prints, looked up with `getNodeNames` once for the whole list. Without `getNodeNames` the list is empty, with a warning.
 - **In the entry's own primary scope** (`getNodeSection`, v1.35.3), whichever is open in the person's header. `scopeRootId` in the input names another.
 - **It needs Structure's `getNode` and `resolveTemplate`.** Without them the call fails with a `400` that says so. `getMergeFieldSchema` is used by the automatic summary when present, and `listNodeTypes` by the summary, by templates that list a field group, and to say when a list names a link or a type that doesn't exist (`listConnectionTypes` for a connection type, v1.38.0+). Without them the summary is called after the entry alone, and rows are listed all the same.
 - **The document is stored like a reference upload.** It goes through `uploadToDefault(userId, fileName, bytes, { nodeId, reference: true })`, so it lands in the upload folder set for the node's type and gets a new `documentId` every time, then it is linked to the node (`linkType: 'attachment'`). The usual `documents.document.uploaded` (with `documentId` and `nodeId`) and `documents.document.linked` events fire, then `documents.document.generated`.
-- **Limits.** One document lists at most 500 nodes and makes at most 1,500 `resolveTemplate` and `listNodes` calls for its values; past either, the rest is left out or blank, with a warning. In an app that keeps something out of AI it can make up to 1,500 more `resolveTemplate` calls, to find out whether the document holds any of it (v1.37.2+); past those, the document is kept out of AI, and says it couldn't be checked. A list shows at most 200 entries and lists nest at most 3 deep. One list shows at most 200 rows of a field group, and one document 2,000 (v1.38.0+).
+- **Limits.** One document lists at most 500 nodes and makes at most 1,500 `resolveTemplate` and `listNodes` calls for its values; past either, the rest is left out or blank, with a warning. The calls that read the names of linked entries count too (v1.39.0+). In an app that keeps something out of AI it can make up to 1,500 more `resolveTemplate` calls, to find out whether the document holds any of it (v1.37.2+); past those, the document is kept out of AI, and says it couldn't be checked. A list, or a link field in the summary, shows at most 200 entries, and lists nest at most 3 deep. One list shows at most 200 rows of a field group, and one document 2,000 (v1.38.0+).
 - **Who may use which Word template.** Word templates are added by admins only (the **Word templates** tab of `/admin/documents`). Anyone signed in can use an enabled template for the node's type, or an any-type (`*`) one, on a node they can open. A template for another type is refused with a `400`; a disabled or missing template is a `404`, and so is a node the person cannot open.
 - **File name.** The template's pattern, filled in with the same merge tokens. Without one it is `<record> - <template>.docx`, and the summary is `<record> - <the type's name>.docx` (v1.38.0+; it was `<record> - Summary.docx`), or `<record>.docx` when the type's name can't be read.
 
@@ -1718,7 +1726,7 @@ How it works:
 When your module makes something from a file the person chose (a summary, a letter, a table), offer to save it in the folder that file is in: on their computer, their own storage, or their folder on the app's.
 
 ```typescript
-const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (typeof dm?.saveBeside === 'function') {
   const place = await dm.canSaveBeside(documentId, userId);
   // { storage: 'Work files (Studio PC)', folder: 'Autumn launch', canSave: true, message: null, … }
@@ -1746,7 +1754,7 @@ if (typeof dm?.saveBeside === 'function') {
 A long PDF is more than an AI call should take whole. Another module can ask for it in parts by page, find out once what each part covers, and from then on send only the part a question needs. Document Management does the splitting and keeps track of which part holds which pages of the original; working out what each part covers is the consumer's (ai-chat calls that its map).
 
 ```typescript
-const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
+const dm = optionalService<DocumentManagementServiceInterface>('document-management');
 if (typeof dm?.splitDocument === 'function') {
   const split = await dm.splitDocument(documentId, userId, {
     maxPages: 40,           // what one call can carry
@@ -1798,7 +1806,7 @@ For another module:
 - **Read a document's history and check it** (for example a Tasks timeline that shows the same written times and integrity status):
 
   ```typescript
-  const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
+  const dm = optionalService<DocumentManagementServiceInterface>('document-management');
   const history = await dm?.getDocumentHistory?.(documentId, userId); // versions, oldest first
   const check = await dm?.checkDocumentIntegrity?.(documentId, userId, { file: false });
   // check.ok, check.breaks: [{ seq, reason: 'gap' | 'link' | 'hash' | 'seal' | 'live' | 'timestamp' | 'file' }]
@@ -1933,12 +1941,15 @@ The routes are on [Usage](/document-management/usage/#search).
 
 ## App Settings and the Default Provider
 
-`GET /settings` is readable by any signed-in user (`useAppSettings()` in the frontend). It returns the same object as the service's `getAppSettings()`: the engine policy, upload limits, artefact retention, the app storage (`defaultProviderId`), the Local Connect download URL and, since v1.37.0, [what an admin decided about documents and screens](#documents-and-screens-v1370). `installedAdapters` is every kind of storage, because an admin can switch any of them on (v1.37.0+). Since v1.25.0 it no longer returns `defaultIsolateUsers`. The route also adds `sharing` and `ai` (the share link and AI settings), and two per-request fields:
+`GET /settings` is readable by any signed-in user (`useAppSettings()` in the frontend). It returns the same object as the service's `getAppSettings()`: the engine policy, upload limits, artefact retention, the app storage (`defaultProviderId`), the Local Connect download URL and, since v1.37.0, [what an admin decided about documents and screens](#documents-and-screens-v1370). `installedAdapters` is every kind of storage, because an admin can switch any of them on (v1.37.0+). Since v1.25.0 it no longer returns `defaultIsolateUsers`. The route also adds `sharing` and `ai` (the share link and AI settings), and these per-request fields:
 
 | Field | Who gets it | Meaning |
 |-------|-------------|---------|
 | `defaultProvider` | Admins in a web session; `null` for everyone else, linked devices included | The current app storage provider, credentials redacted, whoever it belongs to: another admin, or the organisation after its creator's account was erased (`orgOwned: true`). `GET /providers` only lists the caller's own providers, so this is how an admin page names a default that is not in the admin's list. |
 | `viewerIsAdmin` | Everyone | `true` for an admin web session. A UI hint only, never a security gate. |
+| `networkAddresses`, `allPrivateAllowed` | Admins in a web session; `null` for everyone else, linked devices included | v1.39.0+. [The addresses on the network people may connect](#addresses-on-the-network-people-may-connect-v1390), and whether `DOC_ALLOW_PRIVATE_ENDPOINTS` allows them all anyway. |
+| `sharing.viewerMayShare` | Everyone | v1.39.0+. Whether **this** person [may make share links](#who-may-make-share-links-v1390). |
+| `sharing.shareMakers` | Admins in a web session; left out for everyone else | v1.39.0+. Who may make them. |
 
 An in-process call to `getAppSettings()` from another module returns none of these.
 
@@ -1955,12 +1966,40 @@ An in-process call to `getAppSettings()` from another module returns none of the
 | `trashDays` | `null` | How many days a document stays in Trash before the app deletes it permanently (1 to 3650). `null`: until somebody does. |
 | `firstStorageIsDefault` | `true` | The first storage a person connects takes their uploads. |
 | `screens.summaryOffered` | `true` | The automatic summary is offered. |
+| `screens.summaryNamesLinks` | `false` | The automatic summary shows link fields, by the names of the entries they lead to (v1.39.0+). |
 | `screens.showDocumentHistory` | `true` | A document's page shows its history and file fingerprint. `false`: they are folded away under one **History** button. Versions are kept either way. |
 | `screens.localConnectOffered` | `null` | Whether people are offered Local Connect. `null`: only where it is set up, or once somebody has linked a computer. `false`: only people who already use it see it. |
 | `screens.localConnectSetUp` | | Read-only. Whether it is set up here: a download address, managed tunnels, or (while no admin has chosen) a computer somebody linked. |
 | `screens.defaultView`, `screens.defaultSort` | `list`, `name` | How Documents opens for a person who hasn't chosen (`list` or `grid`; `name`, `date`, `size` or `type`). |
 
 The share link settings, in `sharing`, gained two: `shareMinPassword` (the shortest password a new or changed link takes, 4 to begin with, at most 64) and `shareStartAccess` (what a new link starts on, `download` or `view`).
+
+### Who may make share links (v1.39.0)
+
+An admin sets `sharing.shareMakers` with `PUT /settings`: `everyone` (to begin with), `chosen` (admins, and the people on a list) or `admins`. Any other value is a `400`.
+
+**Show your own Share control by `sharing.viewerMayShare`**, together with `sharing.shareLinksEnabled`. An older server doesn't send `viewerMayShare`: take that as yes. It is a hint for the screen. The server checks again each time, and answers `403` with code `share_not_allowed` when somebody who may not makes or changes a link, or gives one a logo. It is `false` for a linked computer's token, which can make no link.
+
+The list is read and changed with `GET`, `POST` and `DELETE` on `/admin/share-makers`, for admins only: see the [API reference](/document-management/usage/#share-links-and-the-drive-v1290).
+
+The list can be made before `shareMakers` is set to `chosen`, and it stays when that is changed back. Setting it to fewer people, or taking somebody off, stops the links of the people it leaves out from the next request on. They open again when those people may make links again. No event is fired for that: `documents.share.updated` and `documents.share.deleted` are about a link itself. See [Security → Share links](/document-management/security/#share-links-v1290).
+
+### Addresses on the network people may connect (v1.39.0)
+
+`PUT /settings` (admin-only) with `networkAddresses` replaces the list of private addresses people may connect storage at, one string for each line:
+
+```json
+{
+  "networkAddresses": ["nas.example.internal", "192.168.1.20:5006"],
+  "networkAddressesBefore": ["nas.example.internal"]
+}
+```
+
+- **The whole request is checked first.** A line that can't be on the list refuses all of it with a `400`, and so does any other part that can't be saved. The message names the line: "Line 2 (127.0.0.1): this always means the app's own machine, and can't be on this list."
+- **`networkAddressesBefore` is optional, but send it:** the list as your page last read it. When another admin has changed it since, the answer is a `409` with code `conflict` and nothing in the request is saved. Sending the same change again is safe: when the list is already as you ask, the answer is a `200`. Without it, the last one to save wins, and an address somebody has just taken off can come back.
+- **Read it back.** Each line is kept in one plain form, with empty lines and repeats left out, so what is saved can differ from what was sent. With more than 50, the whole request is refused with a `400`.
+
+What a line may be is in [Configuration](/document-management/configuration/#addresses-people-may-connect-v1390), and what it opens in [Security](/document-management/security/#addresses-an-admin-lists-v1390). A provider that an address lets in is an ordinary one: `POST /providers` is called as before, and answers `endpoint_not_allowed` where no line fits.
 
 ### Renaming the app storage
 
@@ -1988,7 +2027,7 @@ The **App storage** section of the module's admin page (`/admin/documents`) is b
 Every Document Management route answers an error with the same JSON envelope:
 
 ```json
-{ "error": "This storage address is not allowed. Storage on a private network, such as a NAS in an office or at home, can be connected only if whoever runs the app allows that.", "code": "endpoint_not_allowed" }
+{ "error": "This storage address is not allowed. For storage on a private network, such as a NAS in an office or at home, an administrator can allow its address.", "code": "endpoint_not_allowed" }
 ```
 
 Since v1.18.0 the module's own UI shows the server's reason everywhere through the starter's `getApiErrorMessage(err, fallback)` from `@/lib/api`, instead of a generic failure or a raw "Request failed with status code 400". Use the same helper when you build UI on the module's hooks or its HTTP API:
@@ -2007,7 +2046,7 @@ function UploadStatus() {
 
 - `getApiErrorMessage` returns the envelope's `error` (with any field-level `details` appended), else the error's own message, else your fallback.
 - File downloads and the bulk zip use `responseType: 'blob'`, so their error body arrives as a `Blob`. The module's download calls parse a JSON error body back onto the error first, so the helper still shows the server's reason. Those two calls also opt out of the shared API client's 30-second request timeout, because large bodies can take longer.
-- Stable `code` values worth handling: `endpoint_not_allowed` (400), `conflict` (409), `forbidden` (403, including the linked-device refusal on the app storage), `read_only` (403), `name_not_allowed` (400, v1.37.4+: no file on the linked computer can have that name; v1.37.5+: also a name a Samba or Windows share refuses), `name_too_long` (400, v1.37.5+), `policy_disabled`, `engine_disabled` and `limit_reached` (403, v1.37.4+: why somebody can't add a storage connection; it was `forbidden` before, and the words are the same), `not_found` (404), `storage_not_found` (404, v1.37.0+: the storage itself isn't one of the person's, which a missing file or folder is told from), `too_large` (413) and `provider_unavailable` (503).
+- Stable `code` values worth handling: `endpoint_not_allowed` (400), `conflict` (409), `forbidden` (403, including the linked-device refusal on the app storage), `read_only` (403), `share_not_allowed` (403, v1.39.0+: an admin chooses who may make share links, and this person isn't one of them), `name_not_allowed` (400, v1.37.4+: no file on the linked computer can have that name; v1.37.5+: also a name a Samba or Windows share refuses), `name_too_long` (400, v1.37.5+), `policy_disabled`, `engine_disabled` and `limit_reached` (403, v1.37.4+: why somebody can't add a storage connection; it was `forbidden` before, and the words are the same), `not_found` (404), `storage_not_found` (404, v1.37.0+: the storage itself isn't one of the person's, which a missing file or folder is told from), `too_large` (413) and `provider_unavailable` (503).
 
 <Aside type="caution" title="Host requirement: starter v2.21.0 or later">
 The module asks for starter v2.21.0 or later (`requires` in its `module.ts`). What this section uses is older than that. The generated frontend imports `getApiErrorMessage` from `@/lib/api`, which the starter exports from v2.13.0. Since v1.18.3 the admin page registration also passes `preload`, which the starter's admin pages registry accepts from v2.13.1. On an older starter, `tsc` or `vite build` fails with "has no exported member getApiErrorMessage". The generated backend routes also import `attachRole` from the starter's auth middleware (`middleware/auth.middleware.js`), which current starters provide.
@@ -2024,7 +2063,7 @@ A common pattern for processing modules such as `cognitive-pipeline` or `ai-chat
 
 ```typescript
 // backend/src/features/cognitive-pipeline/cognitive-pipeline.service.ts
-import { serviceRegistry } from '../../config/service.registry.js';
+import { optionalService } from './optional-service.js'; // the small function above, in a file of its own
 
 export const cognitivePipelineService = {
   async ingestProviderFile(
@@ -2033,7 +2072,7 @@ export const cognitivePipelineService = {
     remotePath: string,
     fileName: string,
   ) {
-    const docs = serviceRegistry.getOptional('document-management');
+    const docs = optionalService<DocumentManagementServiceInterface>('document-management');
     if (!docs?.isAvailable()) {
       throw new Error('Document Management is required to ingest provider files');
     }
@@ -2072,11 +2111,11 @@ export const cognitivePipelineService = {
 
 ```typescript
 // backend/src/features/ai-chat/ai-chat.tools.ts
-import { serviceRegistry } from '../../config/service.registry.js';
+import { optionalService } from './optional-service.js'; // the small function above, in a file of its own
 
 // An AI tool that lets the assistant read a node's documents
 export async function readNodeDocuments(nodeId: string, userId: string) {
-  const docs = serviceRegistry.getOptional('document-management');
+  const docs = optionalService<DocumentManagementServiceInterface>('document-management');
   if (!docs?.isAvailable()) return { available: false, documents: [] };
 
   const refs = await docs.getDocumentsForNode(nodeId, userId);
@@ -2360,8 +2399,8 @@ The `doc_recent_access` row is written before the file is opened, so a pull that
 
 Use this when building a module that integrates with Document Management:
 
-- [ ] **Dependency declared** — `requiredModules: ['document-management']` for a hard dependency, or `getOptional` + `isAvailable()` guards for a soft one.
-- [ ] **Service access via the registry** — `serviceRegistry.get('document-management')` (or `getOptional`), never a direct feature-folder import.
+- [ ] **Dependency declared** — `requiredModules: ['document-management']` for a hard dependency, or `has()` and `getDynamic()` with an `isAvailable()` check for a soft one.
+- [ ] **Service access via the registry** — `serviceRegistry.get('document-management')`, or `has()` and `getDynamic()` when it may be missing, never a direct feature-folder import.
 - [ ] **Public interface only where possible** — prefer the `DocumentManagementServiceInterface` methods; treat anything beyond them (e.g. `createDocument`) as tighter coupling.
 - [ ] **Event subscriptions** — `addActionAsync` on the `documents.*` hooks you care about, with priority 30+ (the module's own subscriptions run at 20).
 - [ ] **Provenance** — pass `computeHash: true` when creating references if you may need to show later that a file hasn't changed, and persist the returned `contentHash`.
