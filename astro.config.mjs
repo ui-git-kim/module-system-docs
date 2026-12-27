@@ -85,7 +85,7 @@ export default defineConfig({
               slug: "getting-started/cloudflare-edge",
             },
             {
-              label: "Error Tracking (Sentry)",
+              label: "Error Reports",
               slug: "getting-started/error-tracking",
             },
             { label: "LLM Rules", slug: "getting-started/llm-rules" },
