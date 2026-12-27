@@ -99,6 +99,9 @@ A lightweight reference to a file in connected storage. A row is created when yo
 | `lastAccessedAt` | `DateTime?` | |
 | `lastSyncedAt` | `DateTime?` | Last metadata refresh from the provider |
 | `hiddenFromAi` | `Boolean` | v1.32.0+. `@default(false)`: kept out of AI by its owner (never offered or handed to an AI module). Not in the version snapshot; changes are on `doc_ai_use` |
+| `keptOutWithAt` | `DateTime?` | v1.41.0+. Since when something else is known to keep it out of AI: an entry it is on or came from, or another file with the same contents |
+| `aiTellAt` | `DateTime?` | v1.41.0+. Since when the AI modules have to be told that it is kept out, or no longer is. `null`: they were |
+| `contentSize` | `Int?` | v1.41.0+. Bytes of the contents that `contentHash` is of, where `fileSize` may be of others, as the file was changed on its storage and chosen again. `-1`: not known; `null`: there is no fingerprint. For documents from before v1.41.0 the daily run fills it in once, from their history |
 | `createdAt` | `DateTime` | `@default(now())` |
 | `updatedAt` | `DateTime` | `@updatedAt` |
 
@@ -123,6 +126,9 @@ model doc_document {
   lastAccessedAt DateTime?
   lastSyncedAt   DateTime?
   hiddenFromAi   Boolean   @default(false)
+  keptOutWithAt  DateTime? // v1.41.0
+  aiTellAt       DateTime? // v1.41.0
+  contentSize    Int?      // v1.41.0
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
@@ -130,7 +136,7 @@ model doc_document {
   @@index([userId, createdAt])
   @@index([userId, isFavourite])
   @@index([userId, status])
-  @@index([tenantId])
+  @@index([tenantId, contentHash])   // v1.41.0
   @@index([providerId, userId])      // v1.36.2
   @@index([providerId, remotePath])  // v1.36.2
   @@map("doc_documents")
@@ -339,7 +345,8 @@ An app-wide **singleton** (always `id = "app"`) holding the admin policy: which 
 | `shareMakers` | `String` | v1.39.0+. `@default("everyone")`: [who may make share links](/document-management/security/#share-links-v1290), and whose links open: `everyone` \| `chosen` (admins, and the people in [`doc_share_maker`](#doc_share_maker)) \| `admins`. A value the app doesn't know is read as `admins` |
 | `aiControlsEnabled` | `Boolean` | v1.32.0+. `@default(false)`: show **Keep out of AI** (the switch and the upload tick) and each document's AI-use log |
 | `aiNotice` | `String?` | v1.32.0+. `@db.Text`. The notice shown beside **Upload** while the AI controls are on; `null` = none |
-| `withoutAiModules` | `String[]` | v1.33.0+. `@default([])`: ids of the modules an admin lets read documents kept out of AI, without AI |
+| `withoutAiModules` | `String[]` | v1.33.0+. `@default([])`: ids of the modules an admin lets read documents kept out of AI, without AI. Since v1.41.0 only for those with their own switch on |
+| `withoutAiEntryModules` | `String[]` | v1.41.0+. `@default([])`: the same for documents that an entry in Structure keeps out. One that is kept out by both needs both |
 | `archiveWithEntry` | `Boolean` | v1.37.0+. `@default(true)`: when an entry is archived in Structure, the documents linked to it are archived too, unless they are also linked to an entry that isn't |
 | `deleteFileToo` | `Boolean` | v1.37.0+. `@default(false)`: a document deleted permanently takes its file with it, when the file is in the person's own folder on the app's storage, or on one that was the app's before |
 | `trashDays` | `Int?` | v1.37.0+. Once a day, documents that have been in the trash for longer than this many days (1 to 3,650) are deleted permanently, but for those that [have to be kept](/document-management/history/#documents-that-have-to-be-kept-v1400) for longer (v1.40.0+; that time is saved with the app's own settings, not in this module's tables); `null` = never |
@@ -379,6 +386,7 @@ model doc_app_settings {
   aiControlsEnabled     Boolean  @default(false)
   aiNotice              String?  @db.Text
   withoutAiModules      String[] @default([])
+  withoutAiEntryModules String[] @default([])
   archiveWithEntry      Boolean  @default(true)
   deleteFileToo         Boolean  @default(false)
   trashDays             Int?
@@ -456,6 +464,7 @@ Artefacts are never kept beside the original. Since v1.37.0 a new one goes in th
 | `sourceRemotePath` | `String` | Path of the original source within its provider |
 | `documentId` | `String?` | Optional `doc_document.id` when a durable reference exists |
 | `sourceContentHash` | `String?` | SHA-256 of the source bytes — the dedup key |
+| `sourceHashes` | `String[]` | `@default([])`. v1.41.0+. For a file on a person's own computer or storage: what was in the file as it was read for this copy. More than one where it was read again after a change, as nobody can say which of them it was made from. Empty: nobody looked, and `sourceContentHash` is only what the document, or a module, said |
 | `format` | `String` | Artefact format, e.g. `docling-json`, `markdown` |
 | `version` | `Int` | `@default(1)` — monotonic ordinal per `(source, format)` |
 | `artefactProviderId` | `String` | Provider the artefact bytes are stored on |
@@ -478,6 +487,7 @@ model doc_parsed_artefact {
   sourceRemotePath   String
   documentId         String?
   sourceContentHash  String?
+  sourceHashes       String[] @default([])     // v1.41.0
   format             String
   version            Int      @default(1)
   artefactProviderId String
@@ -820,9 +830,49 @@ Indexed on `[tenantId, documentId, at]` and `[userId, at]`; `@@map("doc_ai_use")
 
 ---
 
+## `doc_ai_source`
+
+Since v1.41.0. What a document came from or is on, besides its links (`doc_node_link`): it is kept out of AI while one of these is, in Structure. One row for each. Under row security.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `id` | `String` | `@id @default(cuid())` |
+| `userId`, `tenantId` | `String` | The document's owner, and whose space: always the same id |
+| `documentId` | `String` | The `doc_document`; empty in four rows a person, which say when their entries were last gone through (`looked`), when what those say of kept-out documents was last put right (`shown`), when merges that nobody had heard of were last looked for from the start (`merges`), and that their entries were gone through, once, for the names of documents that aren't on them any more (`named`), and in a `stale` one |
+| `kind` | `String` | `upload` (for the entry), `field` (in a Document field of it), `form` (chosen on a form that isn't saved yet), `unasked` (Structure couldn't be asked: it waits; or the person let AI use it before it was ever offered, and it is offered next), `made` (a Word document: from the entry, or with a value of the field), `merged` (its entry, in `field`, was merged into this one), `left` (it was taken off this entry, or out of this field of it: gone once it is known whether that kept it out, and its own switch says so), `let-in` (a module let AI use it while something else kept it out), `stale` (a document was unlinked from this entry, or was kept out and deleted permanently, and the entry may still say its name: gone once the entry is put right, which waits while the entry is kept out itself), `looked`, `shown`, `merges`, `named` |
+| `nodeId` | `String` | `@default("")`: the Structure entry. Of an upload the person let in, the entry it was for is in `field`: it no longer keeps the file out |
+| `field` | `String` | `@default("")`: `type.field`, or `type.group.field`. `type.?` for an entry of that type when it can't be told which, `type.*` for anything of it, `*` for anything at all. Never a value |
+| `scope` | `String` | `@default("")`: the primary scope that keeps this value for itself, or the merge; of a `left` row, what makes each one its own |
+| `others` | `String` | `@default("")`: other fields with the same ID that were there beside this one, so none of them is taken for it when it is moved or deleted. A `made` row whose value was no field of the type then names itself here |
+| `at` | `DateTime` | `@default(now())` |
+
+Unique on `[userId, documentId, kind, nodeId, field, scope]`, indexed on `[tenantId, documentId]`, `[nodeId]` and `[scope]`; `@@map("doc_ai_sources")`. A document's rows go when it is deleted permanently.
+
+---
+
+## `doc_kept_out_file`
+
+Since v1.41.0. The fingerprints of files a person keeps out of AI that none of their documents says: of one that was deleted permanently, or of one whose document has no fingerprint yet. So the same file is known when it comes back. Under row security.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `id` | `String` | `@id @default(cuid())` |
+| `userId`, `tenantId` | `String` | Whose file, and whose space: always the same id |
+| `documentId` | `String?` | `@unique`. The document without a fingerprint; `null` for one that was deleted permanently |
+| `contentHash` | `String?` | SHA-256; `null` while it is still to be worked out |
+| `fileSize` | `Int?` | Bytes of the contents that `contentHash` is of, when known. A file is only compared with a kept-out one of its own size, so the two always go together |
+| `nodeId` | `String` | `@default("")`: this entry kept it out, so it counts while that entry is kept out (one row for each such entry). Empty: for good, as its own switch or the field it was in kept it out, or its entry or that entry's type was deleted while it was kept out |
+| `isOpen` | `Boolean` | `@default(false)`: AI may have that entry by now, so the file isn't kept out for good when the entry is deleted later |
+| `providerId`, `remotePath` | `String?` | Where the file is, only until its fingerprint is known |
+| `at` | `DateTime` | `@default(now())` |
+
+Indexed on `[tenantId, contentHash]`; `@@map("doc_kept_out_files")`. Account erasure deletes both tables' rows, and both are in the person's data download.
+
+---
+
 ## Conventions
 
-- **Each user's data is keyed on `tenantId`** (v1.26.0+, the starter's rule: one user is one tenant). Every per-user table carries `tenantId` beside `userId`, always the same value, with an index on it. New rows set it; the `1.26.0__backfill-tenant-id.sql` module migration filled it for the rows that existed before, and `1.27.0__backfill-tenant-id-again.sql` fills any an older server wrote during that update. Since v1.27.0 every read and write of a person's own rows goes through the starter's `owned()`, and six tables (`doc_folder_bookmarks`, `doc_included_folders`, `doc_recent_access`, `doc_record_exports`, `doc_document_parts`, `doc_ai_use`) are under the starter's row security, queried only inside `withTenantContext`. On the tables from before v1.29.0 it is still optional in the schema; making it required, and the other seven tables' row security, are on the [roadmap](/document-management/roadmap/). The app-wide tables (`doc_app_settings`, `doc_node_type_upload_location`, `doc_generation_template`) have no `tenantId`.
+- **Each user's data is keyed on `tenantId`** (v1.26.0+, the starter's rule: one user is one tenant). Every per-user table carries `tenantId` beside `userId`, always the same value, with an index on it. New rows set it; the `1.26.0__backfill-tenant-id.sql` module migration filled it for the rows that existed before, and `1.27.0__backfill-tenant-id-again.sql` fills any an older server wrote during that update. Since v1.27.0 every read and write of a person's own rows goes through the starter's `owned()`, and eight tables (`doc_folder_bookmarks`, `doc_included_folders`, `doc_recent_access`, `doc_record_exports`, `doc_document_parts`, `doc_ai_use`, and since v1.41.0 `doc_ai_sources` and `doc_kept_out_files`) are under the starter's row security, queried only inside `withTenantContext`. On the tables from before v1.29.0 it is still optional in the schema; making it required, and the other seven tables' row security, are on the [roadmap](/document-management/roadmap/). The app-wide tables (`doc_app_settings`, `doc_node_type_upload_location`, `doc_generation_template`) have no `tenantId`.
 - **Self-contained.** No `@relation` directives; foreign keys are plain `String` fields with `@@index`. This lets the module install independently without modifying other modules' tables. See the [Module Database](/module-starter/database/) guide.
 - **Each row belongs to a user.** Every per-user table carries `userId`; queries filter by it and by `tenantId` (through `owned()`), and the service layer checks that a row belongs to the caller. The app-wide tables (`doc_app_settings`, `doc_node_type_upload_location`, `doc_generation_template`) are admin-managed instead.
 - **Plural table names.** Each model `@@map`s to a snake_case table — usually pluralised (`doc_storage_providers`, `doc_documents`, `doc_node_links`, `doc_folder_bookmarks`, `doc_included_folders`, `doc_parsed_artefacts`); the singleton `doc_app_settings` and the `doc_recent_access` log keep their singular names.
