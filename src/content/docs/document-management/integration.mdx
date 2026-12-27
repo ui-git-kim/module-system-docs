@@ -347,7 +347,8 @@ export interface DocumentReference {
   lastAccessedAt: Date | null;
   lastSyncedAt: Date | null;
   deletedAt: Date | null;          // when it was moved to the trash
-  hiddenFromAi: boolean;           // kept out of AI by its owner (v1.32.0+)
+  hiddenFromAi: boolean;           // kept out of AI by its own switch (v1.32.0+)
+  keptOutWithAt?: Date | null;     // since when something else is known to keep it out (v1.41.0+): ask isHiddenFromAi, not this
   createdAt: Date;
   updatedAt: Date;
 }
@@ -489,7 +490,7 @@ The exact event ids and context shapes (from `action.registration.ts` and the se
 | `documents.aiSettings.updated` | `{ userId, changed, aiControlsEnabled?, withoutAiModules? }` | An admin changed the AI settings (v1.33.2+). `userId` is the admin; `changed` names the settings; `withoutAiModules` is the whole list now allowed. Never the notice's words |
 | `documents.document.aiHidden` | `{ userId, documentId, providerId, remotePath, contentHash }` | A document is kept out of AI (v1.32.0+): delete what you made from it. By the person's switch or, since v1.41.0, by an entry it is on or came from, or as it has the same contents as one that is kept out. Since v1.38.0 it fires once for each of the person's documents of that name, as they are all kept out together. See [Keeping documents out of AI](#keeping-documents-out-of-ai-v1320). |
 | `documents.document.aiAllowed` | `{ userId, documentId }` | AI may have a document again (v1.32.0+): the owner allowed it or, since v1.41.0, nothing else keeps it out any more. Nothing is offered by itself. Since v1.38.0 it fires once for each document of that file: a file can have two, as WebDAV lists a path with a slash in front and an upload keeps it without one. |
-| `documents.document.uploadedHiddenFromAi` | `{ userId, providerId, documentId, size, contentHash }` | A file was uploaded already kept out of AI (v1.32.0+), in place of `documents.document.uploaded`. For an audit module; AI modules should not take it in. |
+| `documents.document.uploadedHiddenFromAi` | `{ userId, providerId, documentId, size, contentHash, nodeId, why }` | A file was uploaded already kept out of AI (v1.32.0+), in place of `documents.document.uploaded`. For an audit module; AI modules should not take it in. Since v1.41.0 `why` says what kept it out (`'person'`, `'entry'` or `'copy'`), `nodeId` is the entry it was uploaded for, and it can come later, for an upload that waited. |
 | `documents.document.created` | `{ userId, documentId, providerId, remotePath }` | A `doc_document` reference is created (a star, a link, keywords or notes, or a cross-module `createDocument`). |
 | `documents.document.updated` | `{ userId, documentId }` | A reference's keywords (`tags`), notes, star, or status changes. |
 | `documents.provider.connected` | `{ userId, providerId, providerType }` | A storage provider is created/connected. `providerType` is `s3 \| r2 \| webdav \| smb \| local`. |
@@ -946,7 +947,7 @@ A person can keep a document out of AI (see [Usage](/document-management/usage/#
   - `putParsedArtefact` and `getParsedArtefactStream`.
 
   `getParsedArtefact` answers `null` and `listParsedArtefacts` `[]`.
-- **Says when it can't tell** (v1.41.0+). If Structure can't be asked right now, the same calls, and the checks below, answer `503` with `code: 'ai_state_unknown'`. That is "not now", never "kept out": don't use the document, delete nothing, and try again later.
+- **Says when it can't tell** (v1.41.0+). If Structure can't be asked right now about a document that isn't known to be kept out, the same calls, and the checks below, answer `503` with `code: 'ai_state_unknown'`. That is "not now", never "kept out": don't use the document, delete nothing, and try again later. One that is already known to be kept out answers `403` as before. `whyKeptOut` can answer `503` for such a one too: only the reason can't be told then.
 - **Tells you when it changes:**
 
 ```typescript
@@ -960,7 +961,7 @@ actionRegistry.addActionAsync('documents.document.aiHidden', 'my-module', async 
 actionRegistry.addActionAsync('documents.document.aiAllowed', 'my-module', async (ctx: { userId: string; documentId: string }) => {});
 ```
 
-  Since v1.41.0 both fire for whatever keeps the document out, so many can come at once: when an admin keeps a type out of AI, one for each document on its entries. An upload that waited (for its form, or for Structure to answer) is announced as any other, only later. If a server stops before an event has gone out, the daily run sends it, so one can also come twice.
+  Since v1.41.0 both fire for whatever keeps the document out, so many can come at once: when an admin keeps a type out of AI, one for each document on its entries. An upload that waited (for its form, or for Structure to answer) is announced as any other, only later: up to a day, when nothing else asks. If a server stops before `aiHidden` or `aiAllowed` has gone out, the daily run sends it, so one can also come twice. `documents.document.uploaded` isn't sent again.
 
   **Don't rely on it alone.** If your listener fails (the app logs that and carries on), the event isn't sent again. Look again from time to time as well: ask `isHiddenFromAi` about the documents you hold something from, and delete what you made from any that are kept out.
 - **Says why** (v1.41.0+): `whyKeptOut(ownerId, documentId)` answers `'person'` (its own switch), `'entry'`, `'copy'` (the same contents, or the same name, as one that is kept out), `'form'` (chosen on a form that isn't saved yet), or `null` when AI may have it. Older versions don't have it: call it with `?.`.
@@ -975,7 +976,7 @@ actionRegistry.addActionAsync('documents.document.aiAllowed', 'my-module', async
 3. **Delete what you took** on `documents.document.aiHidden`: embeddings, chunks, extracted text, summaries, stored copies, attachments. Check `isHiddenFromAi` before using anything cached.
 4. **Say who and why** when you read: pass `{ source: '<your module id>', purpose: 'Chat PDF' }` to `getDownloadStream`, `getDownloadStreamByPath` and `fieldFile`, and `source` to `splitDocument`. It goes on the document's AI-use log, which the person sees.
 5. **Never read storage directly.** Only these calls apply the switch.
-6. **A form that uploads before its entry is saved** passes `onForm: true` to `uploadToDefault` (or `?onForm=true`), so the file waits for the entry (v1.41.0+). The Document field's own form does.
+6. **A form that uploads before its entry is saved, and puts the file in a Document field of that entry**, passes `onForm: true` to `uploadToDefault` (or `?onForm=true`) (v1.41.0+). The file waits until it is in the field: AI is refused it with `kept_out_of_ai` meanwhile (`whyKeptOut` says `'form'`), and `documents.document.uploaded` comes when it no longer waits. The Document field's own form does this. Don't pass it when you link the file with `linkDocument` instead: a link doesn't end the wait.
 
 ### Reading a document without AI (v1.33.0)
 
@@ -1002,15 +1003,15 @@ export {};
 
 ```typescript
 const dm = optionalService<DocumentManagementServiceInterface>('document-management');
-if (await dm.isHiddenFromAi(ownerId, documentId)) {
-  if (!(await dm.mayReadWithoutAi?.('my-module'))) return;   // kept out of AI, and not allowed: stop here
-  const stream = await dm.getDownloadStream(documentId, ownerId, {
-    source: 'my-module', purpose: 'Filed without AI', withoutAi: true,
-  });
-}
+// Allowed by an admin? Then what keeps the document out of AI makes no difference, nor does an outage of Structure.
+const mayRead = (await dm.mayReadWithoutAi?.('my-module')) || !(await dm.isHiddenFromAi(ownerId, documentId));
+if (!mayRead) return;   // kept out of AI, and not allowed: stop here
+const stream = await dm.getDownloadStream(documentId, ownerId, {
+  source: 'my-module', purpose: 'Filed without AI', withoutAi: true,
+});
 ```
 
-`getDownloadStreamByPath` takes the same `use`. A refusal is `403` with code `kept_out_of_ai`, as for an AI read: final. A `503` means the read couldn't be recorded: try again later.
+`getDownloadStreamByPath` takes the same `use`. A refusal is `403` with code `kept_out_of_ai`, as for an AI read: final. A `503` means "not now", so try again later: with code `ai_state_unknown` it can't be told whether AI may have the document and your module isn't allowed to read it anyway (v1.41.0+), else the read couldn't be recorded.
 
 **What `withoutAi: true` promises.** Nothing of the document goes to AI, now or later: not its bytes, not its text, not anything worked out from them.
 
@@ -1482,7 +1483,7 @@ The response is `201` with:
 }
 ```
 
-`documentId` is the user's own reference to the stored file, and `path` is where it was actually stored (it carries the code when the name was taken). Without `reference=true`, `documentId` is `null` when the file went to the user's own provider. `staged: true` means the user's default is an offline Local Connect folder: the file is held on the app storage and moves to their computer when it reconnects. The `documentId` stays valid through that move, including when the same file is already in that folder (the moved copy then gets its own name).
+`documentId` is the user's own reference to the stored file, and `path` is where it was actually stored (it carries the code when the name was taken). Without `reference=true`, `documentId` is `null` when the file went to the user's own provider, unless you gave a `nodeId` or `onForm` (v1.41.0+): such an upload is a document too, so that it can follow its entry. `staged: true` means the user's default is an offline Local Connect folder: the file is held on the app storage and moves to their computer when it reconnects. The `documentId` stays valid through that move, including when the same file is already in that folder (the moved copy then gets its own name).
 
 A minimal uploader, using the host's `api` client (every host has it, so this is not a Document Management import):
 
