@@ -1261,7 +1261,7 @@ Since scaffold **v1.32.0** every backend module carries a scaffold-owned **runti
 npm test        # vitest run — renders templates, boots PGlite, runs tests/*.test.ts
 ```
 
-- **You own** `tests/*.test.ts`, the optional `tests/harness.config.ts` (setup-answer variants, PGlite extensions such as `vector`, extra host stubs) and `tests/README.md`. A module with no test files passes (`passWithNoTests`) — but **any template that runs raw SQL (`$queryRaw` / `$executeRaw`) deserves a test**: this class of bug type-checks clean and was first caught in the field as silent data corruption.
+- **You own** `tests/*.test.ts`, the optional `tests/harness.config.ts` (setup-answer variants, PGlite extensions such as `vector`, extra host stubs, and `rowSecurity`: see [below](#rows-held-to-their-user)) and `tests/README.md`. A module with no test files passes (`passWithNoTests`) — but **any template that runs raw SQL (`$queryRaw` / `$executeRaw`) deserves a test**: this class of bug type-checks clean and was first caught in the field as silent data corruption.
 - **The scaffold owns** `tests/harness/**`, `vitest.config.ts`, `tests/tsconfig.json` and `tests/.gitignore` — updated via `scaffold:update`, so don't edit them.
 - **Your backend's own packages are installed for the tests too.** The sandbox lives inside your module repo, so the packages your generated code imports (`backend.dependencies` in `module.ts`, which an app installs at `init`) must also be in the module's `node_modules`. Since v1.32.5, `scaffold:update` adds them as `devDependencies` (your own pins win); then run `npm install`. If npm reports install scripts "not covered by allowScripts" for one of them (for example `sharp`), approve it with `npm install-scripts approve <name>`. When a package is still missing, `npm test` prints a warning naming it and the install command.
 - A test file calls `setupHarness()` once and imports your generated code with `importFeature('my-feature.service.ts')`; `h.db.pg` gives raw SQL for assertions. See the harness's `tests/harness/index.ts` header for the pattern, or the structure module's `tests/` for a worked example.
@@ -1275,8 +1275,8 @@ npm test        # vitest run — renders templates, boots PGlite, runs tests/*.t
   ```
 
   Lift it with `{ on: false }`, or call `clearRecordHolds()` from `features/security/record-hold.ts` (test-only) in a `beforeEach`. A module-owned replacement of the security stand-in for either of these (through `extraHostStubs`) can be deleted.
-- **Tenant-scoped queries run as in an app** (v1.32.8). The harness carries the starter's own `lib/owned.ts`, so code that queries through `withTenantContext` + `owned()` runs unchanged, and a query with no tenant fails as it would in an app. The database's row-security policy itself isn't applied in the harness: `owned()` does the scoping there, which is what a test of "another user can't see it" checks. The harness's copies of the starter's security types, security registry, error classes and audit sink were brought up to date at the same time (they now know `rowSecurity`).
-- **More of the starter in the stand-ins** (v1.32.9). `withSystemReadContext`, the starter's read across every user for work with no signed-in user (a sweep that finds whose rows need attention), is there from `../security/index.js` or `../security/row-security.js`. It turns on the same setting the starter does; no policy applies in the harness, so it reads every user's rows either way. `config/base.registry.ts`, the starter's base for a module's own registry (`class X extends BaseRegistry<T>`), is there too. A copy a module kept in `tests/module-stubs` for either can go.
+- **Tenant-scoped queries run as in an app** (v1.32.8). The harness carries the starter's own `lib/owned.ts`, so code that queries through `withTenantContext` + `owned()` runs unchanged, and a query with no tenant fails as it would in an app. Whether the database refuses a query that forgot this depends on `rowSecurity`, [below](#rows-held-to-their-user). The harness's copies of the starter's security types, security registry, error classes and audit sink were brought up to date at the same time (they now know `rowSecurity`).
+- **More of the starter in the stand-ins** (v1.32.9). `withSystemReadContext`, the starter's read across every user for work with no signed-in user (a sweep that finds whose rows need attention), is there from `../security/index.js` or `../security/row-security.js`. It turns on the same setting the starter does. `config/base.registry.ts`, the starter's base for a module's own registry (`class X extends BaseRegistry<T>`), is there too. A copy a module kept in `tests/module-stubs` for either can go.
 - **An admin's "Keep for at least" is in the stand-ins** (v1.32.13), with the starter's own rules, dates and errors (those of starter v2.22.10 since v1.32.14: a time ends once its day has come in every country, so at noon UTC). Set a time with the real call, as the admin's page does, and check that your delete is refused:
 
   ```typescript
@@ -1286,8 +1286,35 @@ npm test        # vitest run — renders templates, boots PGlite, runs tests/*.t
   ```
 
   Take it off with `months: 0`. Two test-only functions are in `features/keep-times/keep-times.ts`, not in the barrel: `clearKeepTimes()` for an `afterEach`, and `setKeepTimesUnreadable(true)`, after which every question is a 503 `keep_time_unreadable`, so you can prove that your module deletes nothing on a guess. Test your `newest` with `saveKeepAccounts({ accountsWait: true }, {})` and `getAccountKept(userId)`. Settings are kept in memory, and the day in a refusal is in UTC. `heldTenantIds()` is in the security stand-in too, for a clean-up across everyone. A module that wrote its own stand-in for any of this can delete it.
-- **GitHub CI is off by default in a module** (v1.32.7). `.github/workflows/scaffold-ci.yml` runs the template, conformance and parity checks and `npm test` on GitHub, which uses Actions minutes — limited on a private repo. It runs automatically only in the module starter itself. In a module, run it when you want it (Actions → Scaffold CI → Run workflow, or `gh workflow run scaffold-ci.yml`), or switch it on for every push with its own repository variable: `gh variable set SCAFFOLD_CI_AUTO_RUN --body true`. It no longer follows `CI_AUTO_RUN`, the switch a module's own `ci.yml` uses, so turning on your own CI doesn't turn this one on too. When it runs, it is one job on Node 24 (add Node 22 with the "all Node versions" option on a manual run), and a newer push cancels an older run of the same branch.
+- **Encryption with a key that changes** (v1.32.16). The security stand-in has the starter's own `crypto.ts`, `envelope.ts` and `reseal.ts`, so `registerResealHandler`, `resealRows` and `resealField` are there and `security.registration.ts` imports as it is. Only the keys are made up. Two test-only functions in `features/security/key-provider.ts` play the rest:
+
+  ```typescript
+  const { moveToNewKey, forgetEarlierKeys } = await h.importHost('features/security/key-provider.ts');
+  moveToNewKey(); // what is saved now still opens, with the earlier key
+  for (const handler of securityRegistry.getResealHandlers()) await handler.run({ signal: new AbortController().signal });
+  forgetEarlierKeys(); // from here only what was saved again opens
+  ```
+
+- **Outside addresses and the Security Statement** (v1.32.16). `outboundUrlProblem`, `checkedLookup`, `checkedRequest`, `sentEncrypted`, `storageServiceFrom` and `securityStatementRegistry` are the starter's own too.
+- **A module that replaces the security stand-in** through `extraHostStubs` hides everything that is added to it later. If yours was only there for one of the above, delete it. If you need it for something else, let it start with the harness's: `export * from` the files you don't change, `./row-security.js` among them.
+- **GitHub CI is off by default in a module** (v1.32.7). `.github/workflows/scaffold-ci.yml` runs `npm audit` on the packages the module's own commands need (v1.32.16), the template, conformance and parity checks and `npm test` on GitHub, which uses Actions minutes — limited on a private repo. It runs automatically only in the module starter itself. In a module, run it when you want it (Actions → Scaffold CI → Run workflow, or `gh workflow run scaffold-ci.yml`), or switch it on for every push with its own repository variable: `gh variable set SCAFFOLD_CI_AUTO_RUN --body true`. It no longer follows `CI_AUTO_RUN`, the switch a module's own `ci.yml` uses, so turning on your own CI doesn't turn this one on too. When it runs, it is one job on Node 24 (add Node 22 with the "all Node versions" option on a manual run), and a newer push cancels an older run of the same branch.
 - Frontend-only module? The harness renders nothing, the scaffold gives you no `test` script or harness devDependencies, and CI treats the missing script as a pass. The harness files are inert — but if you want them gone entirely, delete them and put the line `tests/harness` (plus `vitest.config.ts`, `tests/tsconfig.json`, `tests/.gitignore`) in `.scaffoldignore` so the backfill doesn't restore them.
+
+#### Rows held to their user
+
+In an app, the database refuses a query that forgot `withTenantContext`: it finds nothing. The tests can do the same (v1.32.16). A module made with `create-module` has it on. In an older one, `npm test` prints a note about it until you decide:
+
+```typescript
+// tests/harness.config.ts: every test file. Or setupHarness({ rowSecurity: true }) in one file at a time.
+export default defineHarnessConfig({ rowSecurity: true });
+```
+
+- **The generated code** then goes to the database as an ordinary login, and the tables your `security.registration.ts` lists with `rowSecurity: true` have the starter's own policies. A query without `withTenantContext` finds nothing, and a write without it fails with "row-level security".
+- **Your test** still sees and writes every row, through `h.prisma` and `h.db.pg`. `h.securedTables` names the tables that have the policies.
+- **A clean-up across everyone** needs `withSystemReadContext`, as in an app. It reads every row and changes none.
+- `rowSecurity: false` keeps the old way and stops the note.
+
+Turning it on in a finished module can show real faults. It can also show a stand-in of the module's own that is out of date: a copy of the security stand-in without `withSystemReadContext` makes a clean-up find nothing.
 
 ### Installing into a real app
 
