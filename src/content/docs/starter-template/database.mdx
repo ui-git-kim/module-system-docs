@@ -3,7 +3,7 @@ title: Database & Prisma
 description: Prisma 7 setup, Neon PostgreSQL, and module database guidelines
 ---
 
-import { Aside, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
+import { Aside, Badge, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
 
 The starter template uses **Prisma 7** with **Neon PostgreSQL**. This page covers the Prisma 7 architecture, runtime client setup, and **critical guidelines for modules adding database tables**.
 
@@ -257,6 +257,43 @@ Raise `DB_POOL_MAX` if requests queue under load (each connection goes to Neon's
 </Aside>
 
 `DB_QUERY_TIMEOUT` is a different setting: the interactive-transaction budget (`maxWait` and `timeout`) that `withTransaction()` passes to Prisma. It doesn't bound plain queries.
+
+### Times, and the server's time zone
+
+<Badge text="v2.22.12" variant="tip" /> Every time reads the same, whatever time zone the database server is set to, and stays right when the database moves to another server. There is nothing to set.
+
+Prisma's adapters send a time in UTC without saying so, and read one back by dropping its zone. A column that keeps a zone (`@db.Timestamptz`) was therefore saved by the server's own setting. In the app that cancelled out, until the setting changed: then every such time read hours off, and a record's history failed its fingerprint check though nobody had changed it.
+
+So the database now remembers which zone its times were saved in, in a row beside the settings (`ServiceConnectionConfig`, `_database`) that moves along with them. The app opens every connection in that zone:
+
+| The database | Its zone |
+|--------------|----------|
+| New, or on a server set to UTC or GMT (Neon is) | UTC |
+| Filled before v2.22.12 on a server set to another zone | That zone, for good, so none of its times move |
+
+- **It costs one question when the app starts.** A connection is set only where the server's own setting differs, so on Neon none is.
+- **A database in the second row** says so in the log when the app starts. The app reads its times right; a program that reads the database directly sees them hours off, as before.
+- **It keeps the zone's name** (`Australia/Sydney`), so summer time is right too. If a new server doesn't know that name, the app gets no connection rather than wrong times. Install the server's time zone data.
+- **`DateTime` without `@db.Timestamptz`** keeps no zone, and was never affected.
+
+#### If the database moved before v2.22.12
+
+The app can't tell from the times which zone they were saved in: it takes the new server's. So say it yourself, before anybody works in the app on the new server. Times saved there in the meantime are in the new server's zone, and no setting reads both right.
+
+- **Before you update:** put the old server's setting on the new one (`ALTER DATABASE my_app SET timezone TO 'Australia/Sydney'`), update, and start the app once.
+- **After you updated:** change what is remembered, and start the app again.
+
+```sql
+UPDATE "ServiceConnectionConfig" SET "settings" = '{"timeZone": "Australia/Sydney"}' WHERE "serviceId" = '_database';
+```
+
+Use the old server's own setting (`SHOW timezone` there). To see whether you have it right, open a record you know and run [Check integrity](/getting-started/record-integrity/).
+
+#### What it doesn't cover
+
+- **One hour a year, in a database that keeps a zone with summer time.** When the clocks go forward an hour is skipped, and a time whose UTC clock reads as that hour is saved an hour late (02:30 UTC on 4 October 2026, in `Australia/Sydney`). A record saved then fails Check integrity at once. It was so before v2.22.12 too. A database that keeps UTC never has it.
+- **SQL that compares with `now()`** in a database that keeps another zone is hours off, as before. Write `now() AT TIME ZONE 'UTC'` there, which is right in every database.
+- **Connections that aren't the app's:** Prisma's migrations, the modules' data changes, and a script of your own with `pg` go by the server's setting. Send times with their zone (`toISOString()` does), and don't turn a `timestamptz` into a date or a plain `timestamp` there without saying the zone.
 
 ### Pool errors and connection names
 
@@ -757,6 +794,7 @@ A query failed with `timeout exceeded when trying to connect` or `Connection ter
     - lib/
       - prisma.ts (Runtime client)
       - database-connection.ts (Direct-URL fallback, -pooler check, channel binding, connect-timeout tap; v2.14.2. The Neon WebSocket check, assertNeonWebSocket; v2.14.4)
+      - database-zone.ts (Connections opened in the zone the database's times are saved in; v2.22.12)
       - owned.ts (owned() and withTenantContext())
     - generated/
       - prisma/ (Generated client)
