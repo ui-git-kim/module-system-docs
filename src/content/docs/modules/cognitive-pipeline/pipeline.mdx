@@ -1,7 +1,7 @@
 ---
 title: Ingestion Pipeline
 description: The master architecture for content-driven ingestion — anything in, graph out. The config layers, the pipeline stages, producers, retrieve/match/connect, and the quality + human-in-the-loop model.
-lastUpdated: 2026-12-13
+lastUpdated: 2026-12-28
 sidebar:
   order: 1
   label: "Pipeline & Architecture"
@@ -61,7 +61,7 @@ The stages, in order. Deterministic work comes first and gives the AI its contex
 |---|-------|--------------|-----|-----|
 | 1 | **Acquire → parse** | Decide *how* to get the text out (scan → OCR, screenshot → vision, JavaScript page → render, digital PDF → its text) and produce **one clean, layout-faithful version** — reading order, tables, headings preserved. | Deterministic | **Docling** on the VM |
 | 2 | **Check the extraction** ✅ *(v1.21.76, observe-only)* | A quick deterministic "does the extracted text match the source?" check, right after acquire — grade the extraction *before* spending anything on it. Garbage in is caught here. A second, more thorough parse-quality judge runs later. | Det. now; vision "compare to the page" + hold-on-fail next | cognitive-pipeline |
-| 3 | **Detect shape** ✅ | On the *clean text*: one item or a composite? which splitter? Form-agnostic. | Det. → AI triage if unclear | cognitive-pipeline detection (`needsTriage`) |
+| 3 | **Detect shape** ✅ | On the *clean text*: is it a numbered document, one item or a composite? which splitter? Form-agnostic. Its [numbered paragraphs](/modules/cognitive-pipeline/usage/#numbered-paragraphs-v2277) are checked right after (v2.2.81). | Det. → AI triage if unclear | cognitive-pipeline detection (`needsTriage`) |
 | 4 | **Retrieve / match / connect** | *Before AI:* do we already have this, or something like it? Resolve the content + its people/entities to **existing** nodes and connect to them. | Hash dedup → semantic match | Structure graph + the engine |
 | 5 | **Confirm** *(human)* | You confirm the matches — *"yes, that's the same person / rule / matter — connect it"*, or *"no, it's new"*. | **You** | The app's Suggestions page |
 | 6 | **Split → typed nodes** ✅ | Break a composite into units: a **container** + **one child per unit**. A new child **type is created here** if the ontology doesn't have it yet (declared → auto → propose). | Deterministic producers | producer framework + split |
@@ -72,7 +72,7 @@ The stages, in order. Deterministic work comes first and gives the AI its contex
 | 11 | **Check the fields** | A second pass over the *filled values*: faithful? grounded in the source text? | AI judge, on AI fields | AI Core |
 | 12 | **Chunk + embed** | Split long content into chunks, give each a short **summary/context**, and store the vectors — so an affidavit is searchable *without* reopening the original. | Deterministic + AI (per-chunk summary) | Structure chunk store + AI Core |
 | 13 | **Cog-db engine** | On ingestion, the engine perceives each node and **extracts entities / concepts / discovers connections** across the wider graph. | AI (the engine) | cognitive-db |
-| 14 | **Find + connect other types** *(shipped v1.21.50)* | Targeted passes for *specific* node types the source cares about (evidence → "behaviours"), matched to existing and connected. One per type. | AI + retrieve | engine + retrieve-to-connect |
+| 14 | **Find & connect** ✅ | Compares every entry the document made with the ones that are there, and connects or suggests the ones that belong together, also where nothing in the document says so. By the admin's dials. See [What connects two entries](/modules/cognitive-pipeline/usage/#what-connects-two-entries-v2230). The older step of this name (v1.21.50), which had to be told what to look for, is gone since v2.2.82. | Embedding, no AI; AI only to say which connection | cognitive-pipeline |
 | 15 | **Link / provenance** | Every node, field and edge back to its exact origin, plus the **`followed_by`** sequence edges so message order survives. | Deterministic | cognitive-pipeline |
 
 <Aside type="tip" title="The multi-pass, in plain terms">
@@ -207,10 +207,21 @@ Every AI op the pipeline uses — parse-QA, field-analysis, the field-quality ju
 
 The admin canvas draws **two kinds of line**, and the picture is what runs:
 
-- **Solid — what runs next.** A node's **Next** section sends the flow into the **top** of the node that runs after it. Several Next lines from one node send those nodes off **at the same time** (in parallel); a node with several Next lines coming in waits until all of them have finished (Collate waits for the deterministic pass and every AI Op). A node no Next line leads to **doesn't run**; the canvas flags it *Not reached*. The 18-stage order (stage → stage) is solid too, and **Acquire is the content-type router**: its Upload / In-app input / Scrape / Feed / API rows send the flow into the top of the node that handles that kind of content.
+- **Solid — what runs next.** A node's **Next** section sends the flow into the **top** of the node that runs after it. Several Next lines from one node send those nodes off **at the same time** (in parallel); a node with several Next lines coming in waits until all of them have finished (Collate waits for the deterministic pass and every AI Op). A node no Next line leads to **doesn't run**; the canvas flags it *Not reached*. The steps in the top row are joined by solid lines too, and always run one after another. **Acquire is the content-type router**: its Upload / In-app input / Scrape / Feed / API rows send the flow into the top of the node that handles that kind of content.
 - **Dashed — what data goes where.** A node's **output** row (or an AI Op's *Result*) wires into an **input** row of another node. A node's inputs are exactly what is wired into it; there are no toggles. Every graph node (AI Op, Function) and the *Check extraction* stage has an **Input** section with a *Drop an output here* slot.
 
 Draw a Next line by dragging a node's Next handle (the squared dot) onto another node's top, or pick one from the **+ Add next node…** list. Draw a data wire by dragging an output's dot onto a node. It becomes an input row there, whichever part of the node you drop it on. A wire that could never run (a loop, a duplicate, data into a stage with no inputs) is refused as it is drawn.
+
+### Working on the canvas (v2.2.81)
+
+- **Move a box** by any part of it that isn't a control. It stays where you put it, and never on top of another: let go over one, and it goes to the nearest free spot.
+- **Change when a step runs** by dropping its box on the step it should come before (its left half) or after (its right half), or between two. The canvas says where it will go before you let go. A line drawn from one step to another does the same: the second one runs right after the first. The other boxes move along.
+- **Where a step can't go,** the canvas says why, and the box goes back. For example, **Numbered paragraphs** has to come before **Enrich**, because AI may not read a document that is held back for its numbers.
+- **Tidy up** puts every box back in rows and leaves the order alone. **Back to the usual order** is there when you changed it. **Full screen** gives the canvas the whole window, and Escape closes it.
+- **The small map** at the bottom moves the canvas along when you drag in it, or click where you want to go (v2.2.82).
+- **On the badge of a box:** On or Off is for this source, **Always** runs for every source, and **Whole app** is set for the whole app, on the Engine tab (v2.2.82).
+
+**Numbered paragraphs** used to come before **Detect shape**. A drawing saved before v2.2.81 gets the new order by itself, unless you had moved those steps. What you put in another order since is kept.
 
 **The engine runs by the Next lines.** The generic graph engine (`runNodeGraph`) follows the solid lines, decoupled from the data:
 

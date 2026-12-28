@@ -637,9 +637,9 @@ A module calling in-process should leave the fourth argument out. Pass a princip
 
 ---
 
-## Raw document location on the node
+## What an entry says of its documents
 
-When a document is linked to a node, Document Management records the document's **raw storage location** on that node — so anything looking at the node (cognitive-pipeline, a search index, another module) can find the source file **without calling back into this module**. This is a backend, optional-Structure integration: it goes through the service registry (no `@/features/structure` import), is best-effort, and is inert when Structure is absent.
+When a document is linked to a node, Document Management notes on that node which document it is, so anything looking at the node knows what is there. This is a backend, optional-Structure integration: it goes through the service registry (no `@/features/structure` import), is best-effort, and is inert when Structure is absent.
 
 Each linked document has its own key, `doc_<documentId>`, in the isolated `document-management` metadata namespace. Structure keeps that part whole, so since v1.41.0 all of an entry's documents are written together (the 200 linked last), and nothing is written when nothing changed. Before, linking a second document wiped what was said of the first.
 
@@ -648,9 +648,7 @@ Each linked document has its own key, `doc_<documentId>`, in the isolated `docum
 await structureService.updateNodeMetadata(nodeId, userId, 'document-management', {
   ['doc_' + documentId]: {
     documentId,
-    // These four are left out while the document is kept out of AI (v1.41.0+):
-    providerId,     // the storage provider the file lives on
-    remotePath,     // the file's path within that provider
+    // These two are left out while the document is kept out of AI (v1.41.0+):
     fileName,
     mimeType,       // may be null
     linkType,       // 'attachment' | 'reference' | 'primary'
@@ -663,19 +661,21 @@ Unlinking takes that key out (before v1.41.0 it was set to `null`). Read it back
 ```typescript
 const node = await structureService.getNode(nodeId, userId);
 const docs = node?.metadata?.['document-management'] ?? {};
-// { doc_<id>: { documentId, providerId, remotePath, fileName, mimeType, linkType }, ... }
-for (const [, loc] of Object.entries(docs)) {
-  if (!loc?.providerId) continue;           // unlinked by an older version, or kept out of AI
-  // loc.providerId + loc.remotePath is the raw source file
+// { doc_<id>: { documentId, fileName, mimeType, linkType }, ... }
+for (const said of Object.values(docs)) {
+  if (!said?.fileName) continue;            // kept out of AI, or waiting; or unlinked by an older version
+  try {
+    const bytes = await dm.getDownloadStream(said.documentId, userId, { source: 'my-module', purpose: 'What you do with it' });
+  } catch (err) {
+    // 404: in the Trash. 403 kept_out_of_ai, 503 ai_state_unknown: see "Keeping documents out of AI". Go on with the next one.
+  }
 }
 ```
 
-<Aside type="note" title="Location vs reference vs provenance">
-Three ways to reach a node's source files, by increasing indirection: this **node metadata** (the location sits on the node, zero extra calls); the module's own `doc_node_link` + `getDocument(documentId)` (a query into document-management); and `resolveProvenance({ documentId })` (adds the parsed-artefact chain for citations). Use the node metadata when you only need "where does this node's raw file live".
-</Aside>
+**It doesn't say where the file is** (v1.41.1+; before, `providerId` and `remotePath` were there too). What an entry says can go to AI, and a folder can be called after another entry, or after a value, that is kept out of AI. An admin's upload folder such as `Jobs/{customer->name}` does just that. The daily run takes the place off entries that still have it; an entry that is kept out of AI itself is put right when it is opened, and one in Deleted when it comes back. Entries where the place is no more than the file's own name aren't written for that alone, so an older one can still have `providerId` and `remotePath`: don't rely on them. Ask for the file by its `documentId`: `getDownloadStream` for its bytes, `getDocument` for its details, `resolveProvenance({ documentId })` for a citation.
 
-<Aside type="caution" title="It records where a file IS, not where new uploads GO">
-This is the *individual document's* saved location, recorded per link. Choosing a **destination folder for new uploads** to a node — e.g. routing every upload under a node-type folder — is a separate setting: see [Node-type upload destinations](#node-type-upload-destinations).
+<Aside type="caution" title="Never give a file's path to AI">
+Many calls and events answer with a path, a folder's name or both, as a module can need them: `getDocument` and `documents.document.uploaded`, but also what an upload answers, a processed copy (`sourceRemotePath`, `artefactPath`), and `canSaveBeside` and `listUploadFolders`, which name the folder itself. That is for your code, and for the person's own screen. Leave it out of a prompt, out of what a tool tells the model it did ("saved in ..."), and out of anything AI can read later, such as an entry you make: a file that AI may have can lie in a folder with the name of something it may not know.
 </Aside>
 
 ---
@@ -1068,14 +1068,14 @@ if (dm) {
   // With no fieldId: the type's first Document field that holds a file.
   // NotFoundError when viewerId may not open it; 403 kept_out_of_ai when it is kept out of AI.
   const file = await dm.fieldFile(viewerId, nodeId, undefined, { source: 'ai-chat', purpose: 'Chat PDF' });
-  // { documentId, name, mimeType, size, isOwner, providerId, path, ownerId, fieldId }
+  // { documentId, name, mimeType, size, isOwner, ownerId, fieldId }
   const bytes = await file.open();                     // a Readable; audited as a view by viewerId
 }
 ```
 
 - `viewerId` must be the person who pressed the button. Structure decides whether they may read the entry, and the file must be the entry owner's own document, not in Trash.
 - `documentId` and `ownerId` name the owner's document. Use `documentId` with the owner's id only for work done for the owner (`splitDocument`, `getDocumentParts`). For anyone else, read through `open()`.
-- `providerId` and `path` are set only when `viewerId` is the owner.
+- It doesn't say where the file is (v1.41.1+; before, `providerId` and `path` were there for the owner): a folder can have the name of something that is kept out of AI.
 - **Always an AI read (v1.32.3).** Document Management reads the entry from Structure as AI, for the module named in `source`. So a file is refused when its document is kept out of AI, or when an admin keeps the entry's type or the field out of AI in Structure. Both answer `403` with code `kept_out_of_ai`. With no `fieldId`, a field kept out is passed over for the next one that holds a file.
 
 ### Who is asking, in Document Management's reads of Structure (v1.32.3)
@@ -1216,7 +1216,7 @@ Which provider is the user's default is set on **Document Storage** settings (a 
 
 ## Node-type upload destinations
 
-Where a raw document *is* (recorded above) is the complement of where new uploads *go*. An admin can map a Structure node **type** to a folder **template**, so uploads for a node of that type land in a derived folder — set once per type, not per node.
+This is where new uploads *go*. An admin can map a Structure node **type** to a folder **template**, so uploads for a node of that type land in a derived folder — set once per type, not per node.
 
 An admin manages the mapping on `/admin/documents` (the **Node-type upload folders** card), or via the API:
 
