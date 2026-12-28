@@ -256,7 +256,8 @@ interface StructureEmbeddingsService {
   replaceNodeChunks(
     nodeId: string,
     userId: string,
-    chunks: Array<{ chunkIndex?: number; content: string; tokenCount?: number; metadata?: Record<string, unknown> }>
+    chunks: Array<{ chunkIndex?: number; content: string; tokenCount?: number; metadata?: Record<string, unknown>; says?: Record<string, string[]> }>,
+    options?: { only?: 'entry' | 'document' } // v1.129.194
   ): Promise<Array<{ id: string; chunkIndex: number }>>;
 
   /** Store a chunk's embedding (the engine's write path) */
@@ -301,11 +302,36 @@ interface ChunkSearchResult {
 
 Method semantics:
 
-- **`replaceNodeChunks`** checks the node belongs to the caller, then in one transaction deletes the node's existing chunks and inserts the new spans with `embeddingModel: null`. `chunkIndex` defaults to array order. Returns the created `{ id, chunkIndex }` so the caller can embed each; fires `structure.node.chunksReplaced`. Passing `[]` clears a node's chunks.
+- **`replaceNodeChunks`** checks the node belongs to the caller, then in one transaction deletes the node's existing chunks and inserts the new spans with `embeddingModel: null`. `chunkIndex` defaults to array order. Returns the created `{ id, chunkIndex }` so the caller can embed each; fires `structure.node.chunksReplaced`. Passing `[]` clears a node's chunks. With `only` (v1.129.194) it replaces the passages of the entry's own text alone (`'entry'`: `metadata.from` is `'entry'`), or a document's alone, and the others stay. Each new one then needs a `chunkIndex` that none of those has.
 - **`setChunkEmbedding`** validates the vector dimension and rejects an `embeddingModel` that is missing or longer than 100 characters (`BadRequestError`) — a chunk has no separate `embeddingText`, as its `content` is the embedded text. It writes via parameterised raw `UPDATE`, throws `NotFoundError` when the chunk doesn't exist, and fires `structure.chunk.embeddingUpdated`. For an entry kept out of AI, by its type or by [its type's condition](/modules/structure/fields/#some-of-a-types-entries-v1129175) (v1.129.175), it stores nothing and fires nothing (v1.129.165).
 - **`setChunkEmbeddings`** (v1.129.165) does the same for many, 100 to a statement. One refused costs only itself: `errors` has its chunk's id and the message `setChunkEmbedding` throws. `skipped` lists the chunks not stored because their entry is kept out of AI. The same chunk given twice keeps its last. The hook fires for each one stored. An older Structure doesn't have it: check that it is there before calling it.
 - **`semanticSearchChunks`** uses the cosine operator (`<=>`) and **joins `structure_nodes`** so the source node's `status` (default `['active']`) and optional `nodeTypes` filter apply — a chunk of an archived or deleted node never surfaces. Over-fetches 2× `topK`, tunes `hnsw.ef_search` per query, converts distance to score, applies `minScore`.
 - **`listChunksNeedingEmbedding` / `getNodeChunks` / `deleteNodeChunks`** are Prisma-backed reads/deletes, all `userId`-scoped.
+
+### Which fields a passage says (v1.129.194)
+
+A field can be kept out of AI, or made a Secret, after an entry's own text was stored. So a passage of that text keeps which fields it says, and every passage search leaves it out while AI isn't given one of them. Nothing is deleted, and a search takes no extra trip to the database for it.
+
+- **Say what is the entry's own:** `metadata.from: 'entry'`. Any other passage is a document's, and is never held back for a field.
+- **Make the text with `getEntryText(id, userId, { purpose: 'ai', says: true })`,** and give its `says`, as it is, with each passage cut from it: the fields it says, by node type (`{ task: ['notes'], person: ['phone'] }`, for a value worked out from a linked person's phone), and under `'@'` what was already hidden from it. Without it, Structure works it out from the entry as it is when the passage is stored, which misses what was kept out in between.
+- **A value read through a link** says that field on every type that has it, since a link may still name an entry its settings no longer allow. So now and then an entry is made again that didn't need it.
+- **Listen for `structure.node.keepOutOfAiChanged`.** With `keptOut: false` (and `because: 'text'`) it names the entries to make again. It comes a few seconds after the type was saved (about ten after an entry was kept out, for the entries around it), up to 500 entries at a time and the next only once your listener is done, and again after the app starts for any that were missed.
+- **`getNodeChunks`** gives the user's own held-back passages with `embeddingModel: null`: as waiting for an embedding, so make them again even when the text is the same. `metadata['structure.says']` is the note. When you store a document's passages and hand the entry's own back with them, leave it there.
+- **`listChunksNeedingEmbedding`** leaves held-back passages out.
+- **What a passage says of another entry** is found from the entries themselves, as a read for AI does, each time a search has it. It is held back when an entry it names, or one a value of it is worked out from, was kept out after the text was made, whatever that one is called now, and when it was deleted for good. One that was hidden already when the text was made (`'@'` in the note) holds nothing back, so the entry's own words may be the same as its name.
+- **Passages stored before v1.129.194** have no note. While anything is kept from AI they are all held back until the app has gone through them, soon after it starts. Each is taken to say every field that holds something now (a Secret, and what is left of a removed field, too), or any field when the entry was changed after it was stored. What a formula worked out as it is read said is not known any more when that formula was changed or removed before then.
+
+```typescript
+const { text, says } = await structure.getEntryText(id, userId, { purpose: 'ai', says: true });
+await structureEmbeddings.replaceNodeChunks(
+  id,
+  userId,
+  cut(text).map((content, i) => ({ chunkIndex: 1000 + i, content, metadata: { from: 'entry' }, says })),
+  { only: 'entry' }
+);
+```
+
+**Not covered:** the entry's own embedding (it may still be found, and is handed over without the field), what a document says, words copied into another entry by hand, and what a connection's own fields said. An entry whose text could say more now, because something was let in again, isn't told of. Once nothing at all is kept out and no field is a Secret, text from before is found again, a removed field's too.
 
 ### Chunk lifecycle
 
@@ -805,7 +831,7 @@ Eight hooks join the [Structure action hooks](/modules/structure/integration/#re
 | `structure.connection.proposed` | `{ userId, connection }` | A connection is created with status `pending` |
 | `structure.connection.promoted` | `{ userId, connection }` | A pending connection is promoted to active |
 | `structure.node.embeddingUpdated` | `{ userId, nodeId, embeddingModel }` | An embedding is set — or cleared (`embeddingModel: null`) |
-| `structure.node.chunksReplaced` | `{ userId, nodeId, count }` | A node's chunk set is replaced by `replaceNodeChunks` |
+| `structure.node.chunksReplaced` | `{ userId, nodeId, count }` | A node's chunk set, or the part of it `only` names, is replaced by `replaceNodeChunks` |
 | `structure.chunk.embeddingUpdated` | `{ userId, chunkId, embeddingModel }` | A chunk embedding is stored by `setChunkEmbedding`, or by `setChunkEmbeddings` (once for each) |
 | `structure.nodeType.proposed` | `{ userId, proposal }` | A node type is proposed |
 | `structure.nodeType.proposalApproved` | `{ userId, actorId, proposalId, nodeType, scope }` | A proposal is approved (the type is live) |
