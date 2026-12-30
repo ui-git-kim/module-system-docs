@@ -1,6 +1,6 @@
 ---
 title: Jobs Feature
-description: The foundation-owned background-jobs seam — import-time handler registration, one enqueueJob entry point, big work that takes turns, an in-process default, and a durable pg-boss adapter path.
+description: The foundation-owned background-jobs seam — import-time handler registration, one enqueueJob entry point, work after a hook, big work that takes turns, an in-process default, and a durable pg-boss adapter path.
 ---
 
 import { Aside, Steps } from '@astrojs/starlight/components';
@@ -29,9 +29,13 @@ A background job is how the server runs work later. When a person is waiting for
 // features/my-feature/jobs.registration.ts (side-effect import from index.ts)
 import { registerJobHandler } from '../jobs/index.js';
 
-registerJobHandler('my-feature.export', async (data, ctx) => {
-  // job content lives HERE, with the feature — the foundation only moves messages
-});
+registerJobHandler(
+  'my-feature.export',
+  async (data, ctx) => {
+    // job content lives HERE, with the feature — the foundation only moves messages
+  },
+  { label: 'Making exports' }, // what the admin reads on the Background tasks page (v2.23.2)
+);
 ```
 
 ```typescript
@@ -45,6 +49,21 @@ if (!result.queued) {
 ```
 
 Job names follow `{feature}.{job}`. Payloads must be JSON-serialisable (durable adapters round-trip them through Postgres). `EnqueueOptions` carries `delayMs`, `retryLimit` (honoured by durable adapters; the inline runner runs once), the durable-adapter retry-spacing knobs `retryDelaySeconds` (seconds before the first retry) and `retryBackoff` (exponential backoff between retries, defaulting to `true` whenever `retryLimit > 0`), and `tenantId` (audit context for failure logs).
+
+### Work that a hook sets off
+
+When a [hook](/starter-template/hooks/) is what starts the work, `afterHook()` (v2.23.2) registers the job and listens to the hook in one go. It gathers what happens within a moment into one run for each user, and keeps their runs in order. See [Work after a hook](/starter-template/hooks/#work-after-a-hook).
+
+```typescript
+import { afterHook } from '../jobs/index.js';
+
+afterHook('structure.node.updated', 'my-module.follow-entry', {
+  label: 'Following changed entries',
+  pick: (ctx: NodeUpdated) => ({ userId: ctx.userId, nodeId: ctx.node.id }),
+  userId: (event) => event.userId,
+  run: (events) => follow(events.map(({ nodeId }) => nodeId)),
+});
+```
 
 ## Big work takes turns
 
@@ -152,7 +171,7 @@ Since v2.14.2 the auto-wired runner also:
 
 `createPgBossJobRunner()` takes the two pool settings as optional `connectionTimeoutMillis` and `enableChannelBinding` options, for an app that wires the runner itself.
 
-A declared-but-broken config stays **visible**: startup logs an error, `getJobRunnerStatus()` reports `configured: true, ready: false`, and jobs run on the inline fallback in the meantime. BullMQ (Redis-backed) or any other queue can be wired the same way — implement the `JobRunner` interface (two required members — `name` and `enqueue` — plus optional `start`/`drain`) and call `setJobRunner(...)` at bootstrap.
+A declared-but-broken config stays **visible**: startup logs an error, `getJobRunnerStatus()` reports `configured: true, ready: false`, and jobs run on the inline fallback in the meantime. BullMQ (Redis-backed) or any other queue can be wired the same way — implement the `JobRunner` interface (two required members — `name` and `enqueue` — plus optional `start`, `drain` and `waiting`, which says how many jobs of each name it holds that nobody works on yet; without it the admin reads "Not known") and call `setJobRunner(...)` at bootstrap.
 
 ### pg-boss keeps a Neon compute awake
 
@@ -206,6 +225,7 @@ import { registerSweep } from '../jobs/index.js';
 
 registerSweep({
   name: 'reviews.poll',            // dotted, by owner
+  label: 'Looking for new reviews', // what the admin reads (v2.23.2)
   everyMs: 60 * 60_000,           // at least a minute
   firstRunAfterMs: 5 * 60_000,    // optional; default a minute after start
   run: async ({ signal }) => {
@@ -221,7 +241,7 @@ What a sweep is, and isn't:
 - **One run at a time** per sweep. A tick while one runs is skipped; `runSweepNow(name)` while one runs joins it.
 - **It pauses while the backend is idle** ([idle mode](/starter-template/data-fetching/#the-backends-idle-mode)): a tick then runs once on the next request, however many were missed, so a sweep never keeps the database compute awake.
 - **The first run comes shortly after start**, so a backend that restarts often still runs its sweeps.
-- **A run that throws is logged** and the next tick tries again. `getSweepStatus()` gives each sweep's last run and outcome.
+- **A run that throws is logged** and the next tick tries again. `getSweepStatus()` gives each sweep's last run and outcome. Since v2.23.2 its `lastError` is the error's kind, code and place, never its words; an error whose message is a code (`throw new Error('nothing_answered')`) has that one.
 - **At shutdown** the timers stop, a running sweep's `signal` is aborted, and the jobs drain waits for it (within the shutdown timeout).
 
 Sweeps start with `startJobRunner()` (whatever the runner does, so a broken durable adapter doesn't stop them) and stop with the jobs drain on `app.shutdown`. Timers are unref'd.
@@ -232,12 +252,23 @@ That is the point of idle mode, and harmless for upkeep. Work that must happen a
 
 The first sweep is the service connections keep-alive (`connections.keep-alive`, every six hours). See [Service connections](/starter-template/connections/#refreshing).
 
+## How it is all going
+
+**Since v2.23.2.** Every job, every sweep and all big work is counted from when the server starts: how many run, wait, went well and failed, and whether the latest one failed. An admin reads it on [Admin → Background tasks](/starter-template/background-tasks/#what-the-server-is-doing); in code it is `getWorkStatus()`.
+
+- **Give each a `label`:** what it does, in words, such as "Sending notification emails". Without one the admin reads its name in the code.
+- **Numbers only.** Never whose work it is or what it is about. A failure is kept as its kind, its code and its place in the code.
+- **Stopped isn't failed.** When a user stops the work, let the handler end, or throw the `signal`'s own reason from `inTurn()`. Anything else it throws counts as a failure.
+- **Paused work doesn't run:** while it is in `stepAside()` it counts neither as running nor as waiting.
+- **Of this server, since it started.** An app on two servers has two counts, and a restart begins again.
+- **With pg-boss,** "waiting" is what pg-boss last counted in the database, up to a minute ago, and what waits for its turn in the server.
+
 ## What the foundation deliberately does not do
 
 - **Cron-style schedules at a set time of day** — a sweep runs every so often, not at 9am. For exact timing use the runner's native scheduling through the adapter escape hatch (pg-boss has `schedule()`).
 - **Retries on the inline runner** — retry semantics belong to a durable queue; faking them in-process would hide the durability gap.
 - **Concurrency caps on the inline runner for ordinary jobs** — only [big work](#big-work-takes-turns) waits for a turn; every other enqueue starts immediately. If an HTTP-reachable path can enqueue at attacker-controlled rates, rate-limit that route (the global limiter already applies) or use the durable runner, whose worker pool bounds concurrency.
-- **A jobs dashboard** — Admin → Background tasks shows how much big work runs and waits. A page of everything that runs, waits and fails is on the [roadmap](/starter-template/roadmap/#background-tasks-tidying-the-hooks).
+- **A history of jobs** — [Admin → Background tasks](/starter-template/background-tasks/#what-the-server-is-doing) shows how each kind of work is going since the server started. Single jobs, and what they were about, are not kept or shown.
 
 Other ready-made adoption candidates already in the codebase: lifted-legal-hold erasure of `preserved` data, grace-period account deletion, and the audit-prune interval. (The deletion cascade's retry was adopted in v2.13.0 — see [above](#the-account-deletion-retry-job).)
 

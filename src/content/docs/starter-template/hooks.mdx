@@ -20,6 +20,52 @@ Both are available on frontend and backend. The action registry is identical on 
 | **Pipeline** | Each filter receives previous output | Independent execution |
 | **Example** | Modify a user's display name | Send an email after user creation |
 
+## A hook only says that something happened
+
+**Since v2.23.2 there is one rule for listeners.** What a listener does runs right there, inside whatever fired the hook. So a listener is done in moments, and the work it sets off is a job of its own:
+
+| What you do when you hear a hook | How |
+|---|---|
+| Something quick that must be so when the save answers (a row, a cleared cache) | `addActionAsync()`, or `addAction()` when nothing is awaited |
+| Work that takes longer: reading several rows, calling another service, an email, going through an entry's connections | [`afterHook()`](#work-after-a-hook) |
+| Work that takes minutes, or much memory | `afterHook()` with `bigWork: true`, so that it [takes its turn](/starter-template/jobs-feature/#big-work-takes-turns) |
+
+In development the log names a listener that took more than a second. On a live app, **Admin → Background tasks** says who listens to which hook, how long each takes, and which one is failing.
+
+### Work after a hook
+
+```typescript
+// my-module/after-hooks.registration.ts (side-effect import from index.ts)
+import { afterHook } from '../jobs/index.js';
+
+afterHook('structure.node.updated', 'my-module.follow-entry', {
+  label: 'Following changed entries',                          // what the admin reads
+  pick: (ctx: NodeUpdated) => ({ userId: ctx.userId, nodeId: ctx.node.id }),
+  userId: (event) => event.userId,                             // whose it is. null: the app's own
+  run: async (events) => {
+    await follow(events.map(({ nodeId }) => nodeId));          // all of them at once
+  },
+});
+```
+
+The listener only notes what `pick` answers. Whoever fired the hook goes on at once, and the work runs a moment later, as a [job](/starter-template/jobs-feature/) named by the second argument.
+
+- **Many changes are one run.** Events are gathered for a quarter of a second, user by user, and `run` gets them all, oldest first: at most 500 at a time, and the rest in the runs after it. The same event twice is there once. Never two users in one run.
+- **What happened first is worked on first.** A user's next run waits until the one before it is done, or for an hour when that one hangs. With pg-boss that isn't promised for work that is tried again, nor for big work: read what is so now, and trust no order.
+- **Several hooks can set off the same work:** give a list of names, and `pick` is told which one it was.
+- **`pick` only picks.** It runs inside the save, so look nothing up there. Take ids, never what somebody wrote: with pg-boss it is kept in the database until the work is done. Answer `null` when there is nothing to do.
+- **It can be tried again** with `retryLimit`, `retryDelaySeconds` and `retryBackoff`, as [any job](/starter-template/jobs-feature/#registering-a-handler-and-enqueueing) on a durable runner. So make `run` safe to do twice.
+- **At shutdown** what was gathered is worked on first, or kept in the database with pg-boss. After a crash, what was gathered in the last moment is lost.
+- **On the inline runner big work that hadn't begun is lost at every restart,** as is anything that ran at a crash.
+
+It can't be used for `app.shutdown`: no work can begin after it. On `job.completed` and `job.failed` it doesn't hear of work that a hook set off, nor of the jobs that work enqueues, or they could set each other off for ever. With pg-boss it does hear of the second kind: leave out in `pick`, by `jobName`, the jobs your own `run` enqueues.
+
+<Aside type="tip" title="Work that must never be lost">
+Keep a row for it, as "waiting", in the same save. A [sweep](/starter-template/jobs-feature/#recurring-work-sweeps) finds the ones left over, and the hook only makes it sooner. For big work, register the job yourself with [`stillWaiting`](/starter-template/jobs-feature/#a-job-that-is-big-work), and enqueue it from a quick listener.
+</Aside>
+
+A module that must run on older starters looks for it first: `serviceRegistry.getOptional('jobs')?.afterHook`.
+
 ---
 
 ## Filter Registry
@@ -162,17 +208,25 @@ actionRegistry.addAction('settings.saved', 'notifications', (ctx) => {
   <TabItem label="Backend">
 ```typescript
 import { actionRegistry } from '../../config/action.registry.js';
-import { enqueueJob } from '../jobs/index.js';
+import { afterHook } from '../jobs/index.js';
 
 // Sync action (fire-and-forget)
 actionRegistry.addAction('user.created', 'audit', (ctx) => {
   auditLog.record('USER_CREATED', { userId: ctx.userId });
 });
 
-// Async action (awaited when using doActionAll). The new user's first
-// screen waits for it, so hand slow work (sending email) to a job.
-actionRegistry.addActionAsync('user.created', 'welcome-email', async (ctx) => {
-  await enqueueJob('my-feature.welcome-email', { email: ctx.email });
+// Async action (awaited when using doActionAll): the new user's first
+// screen waits for it, so only what must be there by then.
+actionRegistry.addActionAsync('user.created', 'my-feature.settings', async (ctx) => {
+  await prisma.myFeatureSettings.create({ data: { userId: ctx.userId } });
+});
+
+// Anything slower happens afterwards, as a job.
+afterHook('user.created', 'my-feature.welcome-email', {
+  label: 'Sending welcome emails',
+  pick: ({ userId }) => ({ userId }),
+  userId: (event) => event.userId,
+  run: ([{ userId }]) => sendWelcomeEmail(userId),
 });
 ```
   </TabItem>
@@ -226,7 +280,7 @@ await actionRegistry.doActionAsync('user.created', { userId, email });
 | `countActions(hook)` | Count actions for a hook |
 | `getHooks()` | List all hook names |
 | `getActionIds(hook)` | List action IDs for a hook |
-| `getActionInfo(hook)` | Backend only — list `{ id, order, async }` for each action on a hook |
+| `getActionInfo(hook)` | Backend only — list `{ id, order, async }` for each action on a hook, and how it has gone since the server started (v2.23.2): `runs`, `failed`, `totalMs`, `longestMs` and `isFailing` (its latest run failed) |
 | `clear()` | Remove all registered actions (useful for testing) |
 
 ---
@@ -267,7 +321,7 @@ filterRegistry.register<CoreFilterValues['auth.emailTypeEnabled'], CoreFilterCon
 
 **Dev-mode dispatch tracing** (v1.57.0): every dispatch logs one debug line — hook, dispatcher, and per-pool listener counts — so "did my hook fire, and did anyone listen?" is answerable from `LOG_LEVEL=debug` (backend) or the browser console's verbose level (frontend). Silent in production.
 
-**Job lifecycle hooks** (v1.57.0): both job runners now dispatch `job.completed` and `job.failed` (`void doActionParallel`, context `{ jobName, jobId?, attempt, runner, tenantId?, error? }`). `job.failed` was declared in the jobs security manifest since v1.46 but never fired — subscribe to it for background-work failure alerts (e.g. from a notifications module).
+**Job lifecycle hooks** (v1.57.0): both job runners now dispatch `job.completed` and `job.failed` (`void doActionParallel`, context `{ jobName, jobId?, attempt, runner, tenantId?, error? }`). `job.failed` was declared in the jobs security manifest since v1.46 but never fired — subscribe to it for background-work failure alerts (e.g. from a notifications module). Since v2.23.2 its `error` holds the error's kind, its code and where it happened, never its words.
 
 ## Available Backend Hooks
 
@@ -277,7 +331,7 @@ The starter template fires these action hooks in the user and admin services. Al
 
 | Hook | Execution | Context |
 |------|-----------|---------|
-| `user.created` | `await doActionAll` | `{ userId, email, role, isFirstUser }` — the first sign-in waits for it, so return quickly and hand slow work to `enqueueJob()` |
+| `user.created` | `await doActionAll` | `{ userId, email, role, isFirstUser }` — the first sign-in waits for it, so return quickly and hand slow work to [`afterHook()`](#work-after-a-hook) |
 | `user.roleUpdated` | `await doActionAll` | `{ userId, previousRole, newRole }` |
 | `user.profileUpdated` | `void doActionParallel` | `{ userId, fields }` |
 | `user.preferencesUpdated` | `void doActionParallel`. Not for the app's own report of the browser's time zone (v2.19.2) | `{ userId }` |
@@ -313,6 +367,13 @@ The starter template fires these action hooks in the user and admin services. Al
 | `email.failed` | action, `void doActionParallel` from `sendEmail` when the provider threw (v2.16.7) | `{ provider, reason, refused, detail }` — the [reason](/starter-template/email-feature/#when-a-test-fails), whether the mail service turned down the app itself (`refused`, v2.21.23), and a sanitised detail; never the message or the recipient |
 | `email.deliveryConfirmed` | action, `await doActionAll` when an admin types back a [delivery code](/starter-template/email-feature/#proven-delivery) (v2.16.7) | `{ actorId }` |
 | `config.exported` / `config.imported` | action, `await doActionAll` from [ConfigTransfer](/starter-template/config-transfer/#audit) (v2.16.0) — after an export, and after a **real** import commits (never a dry run) | `{ moduleId, actorId, version, items }` / `{ moduleId, actorId, version, fileVersion, strategy, created, updated, deleted, unchanged, skipped, invalid, sections }` — counts only, never the configuration. Both reach the audit trail, for the app's own settings and every module that mounts a ConfigTransfer router |
+| `connection.connected` / `connection.disconnected` | action, `void doActionParallel` from the [service connections](/starter-template/connections/) feature | `{ userId, tenantId, serviceId, connectionId }` plus `reconnected` (the account was already connected, and its access was renewed) or `revoked` (whether the service cancelled the access too: `revoked`, `unsupported` or `failed`). Never a token |
+| `connection.needsReconnect` | action, `void doActionParallel`, once, when a service connection can't be used until the user reconnects it | `{ userId, tenantId, serviceId, connectionId, reason }`, `reason` being `revoked` or `expired`. Pause the work that relies on it, and go on at `connection.connected` with `reconnected: true` |
+| `connection.refreshFailed` | action, `void doActionParallel`, when renewing the access failed. While the service is down it fires once, not at every try | `{ userId, tenantId, serviceId, connectionId, code, temporary }`: the service's error code only |
+| `connection.useChanged` | action, `void doActionParallel`, when a user switched one use of a connected account on or off (v2.18.3) | `{ userId, tenantId, serviceId, connectionId, moduleId, enabled }`. The module named pauses or goes on with that account |
+| `connection.serviceConfigUpdated` | action, `await doActionAll` when an admin saves or removes the app's set-up of a service | `{ actorId?, serviceId, change, secretChanged }`, `change` being `saved` or `removed`. Never the secret |
+| `support.articleUpdated` | action, `await doActionAll` when an admin changes a [help article](/starter-template/help-feature/) (v2.17.0) | `{ actorId?, articleId, moduleId, change, changedFields, hidden }`, `change` being `edited`, `reset`, `kept` or `took-update`. Never the words |
+| `support.settingsUpdated` | action, `await doActionAll` when an admin saves the Support page's settings (v2.17.0) | `{ actorId?, supportEmailSet, securityStatement? }`: whether there is an address, not which |
 | `automation.subscribed` / `automation.unsubscribed` / `automation.paused` | action, `void doActionParallel` from the automation feature (v2.18.15) | `{ userId, tenantId, keyId, subscriptionId, triggerId }` plus `targetHost` (a watch started), `reason` (a watch ended: the tool stopped watching, the person removed it, the key ended, or 410 Gone) or `failures` (paused). Never the address or the secret. All three reach the audit trail |
 | `webhook.received` | action, `void doActionParallel` from the incoming webhooks feature (v2.18.19) | `{ receiverId, moduleId, deliveryId, eventType }`, the first time a provider's incoming webhook to a registered receiver checks out and is kept (never for a repeat). Never what the delivery held |
 | `sms.sent` / `sms.failed` | action, `void doActionParallel` from the SMS feature (v2.18.20) | `{ tenantId, category, to, id }` plus `reason` (failed), with `to` masked. Never the message. Both reach the audit trail |
@@ -334,7 +395,7 @@ The starter template fires these action hooks in the user and admin services. Al
 <Aside type="tip">
 **Awaited vs fire-and-forget (since v1.54.0 every core hook runs BOTH pools):**
 
-- **`await doActionAll`** hooks (`user.created`, `user.roleUpdated`, `user.deleted`, all five `admin.*Updated`) are awaited — the response waits for your async handler, giving read-after-write consistency with the client's post-mutation refetch. Keep these handlers fast: a slow one delays the admin response (handler *errors* are caught inside the dispatcher and never fail the request). This matters most for **`user.created`**: it fires on a new user's first sign-in, and their first screen waits for every handler. Create rows inline if you must, but hand slow work (a welcome email, analytics, calls to other services) to [`enqueueJob()`](/starter-template/jobs-feature/) and return.
+- **`await doActionAll`** hooks (`user.created`, `user.roleUpdated`, `user.deleted`, all five `admin.*Updated`) are awaited — the response waits for your async handler, giving read-after-write consistency with the client's post-mutation refetch. Keep these handlers fast: a slow one delays the admin response (handler *errors* are caught inside the dispatcher and never fail the request). This matters most for **`user.created`**: it fires on a new user's first sign-in, and their first screen waits for every handler. Create rows inline if you must, but do slow work (a welcome email, analytics, calls to other services) afterwards, with [`afterHook()`](#work-after-a-hook).
 - **`void doActionParallel`** hooks (`user.profileUpdated`, `user.preferencesUpdated`, `email.sent`, `notification.created`, `error:unhandled`, `security.dataAccessed`, frontend `theme.changed`) are fire-and-forget — sync handlers still run inline, async handlers run in the background and won't delay the response, but in-flight work can be lost on process exit.
 - Before v1.54.0, `doAction` emissions **silently dropped** `addActionAsync` handlers on ~10 core hooks — those handlers now fire. If yours was registered but never ran, verify it's idempotent under real traffic.
 </Aside>
@@ -359,7 +420,7 @@ Added in v2.15.0 by the auth-webhooks feature (see [Neon Auth webhooks](/starter
 The three admin hooks are recorded in the durable audit trail. `auth.userCreated` is not the app's own `user.created`:
 
 - **`user.created`** fires when the app's `User` row is created, on the person's first authenticated request, and that request waits for it.
-- **`auth.userCreated`** fires when Neon has created the account, for every sign-up path, and nothing waits for it. It can arrive **before** the `User` row exists, and for people who never open the app. Don't assume the row exists, make handlers idempotent on `userId` (a retry that reaches another server instance can fire it twice), and hand slow work to [`enqueueJob()`](/starter-template/jobs-feature/).
+- **`auth.userCreated`** fires when Neon has created the account, for every sign-up path, and nothing waits for it. It can arrive **before** the `User` row exists, and for people who never open the app. Don't assume the row exists, make handlers idempotent on `userId` (a retry that reaches another server instance can fire it twice), and do slow work with [`afterHook()`](#work-after-a-hook).
 
 **Filters**
 
@@ -419,17 +480,16 @@ Here's a complete example of a module using both filters and actions:
 
 ```typescript
 // modules/analytics/hooks.registration.ts
-import { actionRegistry } from '../../config/action.registry.js';
 import { filterRegistry } from '../../config/filter.registry.js';
-import { enqueueJob } from '../../features/jobs/index.js';
+import { afterHook } from '../../features/jobs/index.js';
 
 // Track user creation (action — side effect). The call to the analytics
 // service runs in a job, so the new user's first screen doesn't wait for it.
-actionRegistry.addActionAsync('user.created', 'analytics', async (ctx) => {
-  await enqueueJob('analytics.track-sign-up', {
-    userId: ctx.userId,
-    isFirstUser: ctx.isFirstUser,
-  });
+afterHook('user.created', 'analytics.track-sign-up', {
+  label: 'Counting sign-ups',
+  pick: ({ userId, isFirstUser }) => ({ userId, isFirstUser }),
+  userId: (event) => event.userId,
+  run: ([event]) => analytics.trackSignUp(event),
 });
 
 // Add analytics metadata to profile responses (filter — transforms data)

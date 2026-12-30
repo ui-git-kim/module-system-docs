@@ -493,21 +493,31 @@ await actionRegistry.doActionParallel('documents.document.uploaded', {
 // Depends on no consumer. When nobody subscribes, this is a no-op.
 ```
 
-**Consumer** — any other module subscribes with `addActionAsync` and keeps the callback **O(1)**: validate, then hand off to a [job](/starter-template/jobs-feature/). Do the slow or expensive work in the job handler, not in the callback — the producer *awaits* the fan-out, so a slow callback slows the producer:
+**Consumer** — any other module subscribes with [`afterHook()`](/starter-template/hooks/#work-after-a-hook) (starter v2.23.2). The listener only notes what the work needs, and the work itself runs a moment later as a [job](/starter-template/jobs-feature/), so the producer never waits for it:
 
 ```typescript
-// consuming module's action.registration.ts (side-effect import from index.ts)
-actionRegistry.addActionAsync('documents.document.uploaded', 'my-feature.on-upload', async (ctx) => {
-  const c = ctx as { userId: string; providerId: string; remotePath: string };
-  await enqueueJob('my-feature.process-upload', c, { tenantId: c.userId });
+// consuming module's after-hooks.registration.ts (side-effect import from index.ts)
+import { afterHook } from '../jobs/index.js';
+
+interface Uploaded { userId: string; providerId: string; remotePath: string }
+
+afterHook('documents.document.uploaded', 'my-feature.process-upload', {
+  label: 'Processing uploads',
+  pick: ({ userId, providerId, remotePath }: Uploaded) => ({ userId, providerId, remotePath }),
+  userId: (event) => event.userId,
+  run: async (uploads) => {
+    for (const upload of uploads) await processUpload(upload);
+  },
 });
 ```
+
+Only what must be so when the producer goes on, and takes moments, belongs in an `addActionAsync` callback.
 
 Why this shape works:
 
 - **Loose coupling.** The producer depends on nothing; the consumer depends only on the hook name and payload shape. Either module installs without the other.
 - **Error isolation.** `doActionAll` / `doActionParallel` wrap each handler in try/catch — a throwing consumer is logged, never propagated, so one bad subscriber can't break the producer or its peers.
-- **Back-pressure and durability** live in the [jobs feature](/starter-template/jobs-feature/), not the hook: the callback only enqueues; the worker does the heavy work (and, under `JOBS_RUNNER=pg-boss`, survives restarts).
+- **Back-pressure and durability** live in the [jobs feature](/starter-template/jobs-feature/), not the hook: the listener only notes the event; the job does the heavy work (and, under `JOBS_RUNNER=pg-boss`, survives restarts). Many events become one run for each user, and big work [takes its turn](/starter-template/jobs-feature/#big-work-takes-turns).
 
 **Contract tips:** namespace hook names as `feature.entity.verb` (e.g. `documents.document.uploaded`); make the payload a **stable, documented reference** (ids and paths a consumer resolves on demand, not megabytes of data); and treat the payload shape like a public API — additive changes only.
 
