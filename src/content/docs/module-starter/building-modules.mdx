@@ -732,7 +732,7 @@ export const moduleDefinition: ModuleDefinition = {
 - `--skip-dep-check` goes ahead anyway with a warning (expect build or type errors). `--dry-run` only warns.
 - An app with no readable `VERSION` file gets a warning, not a refusal.
 - `npx --no <module> info` shows the requirement.
-- The range syntax is the same as `depends` (`>=2.16.11`, `^2.16.0`, `>=2.16.1 <3`). The **default template declares `>=2.16.1`** — the release that fixed the [ConfigTransfer](/starter-template/config-transfer/) endpoint its admin page uses. Raise it whenever your templates start using something newer.
+- The range syntax is the same as `depends` (`>=2.16.11`, `^2.16.0`, `>=2.16.1 <3`). The **default template declares `>=2.16.1`** — the release that fixed the [ConfigTransfer](/starter-template/config-transfer/) endpoint its admin page uses. Raise it whenever your templates start using something newer: `afterHook()` for [longer work](#longer-work) needs `>=2.23.2`.
 
 This is an install-time check. Checking the same range when the app starts is the starter's side and is logged on its [upstream issues](/starter-template/upstream-issues/).
 
@@ -1207,30 +1207,41 @@ log.info({ userId, audit: true }, 'Permissions changed');
 
 ## Action Hooks
 
-The starter template fires action hooks at key points in the user and admin services. Your module can listen for these events to perform side effects — analytics, notifications, audit logging, cache invalidation, external API calls, and more.
+The starter and other modules fire action hooks: "this happened". Your module can listen. What it does on hearing one runs **right there**: whoever fired the hook may wait for it, and a hundred changes start it a hundred times at once. So there are two ways, and which one you need depends only on how long it takes.
+
+| | Use it for | How |
+|---|---|---|
+| **A listener** | Only what must be so when the save answers, done in moments: one row that the next screen reads, a cache to clear | `addAction`, `addActionAsync` |
+| **Longer work** | Reading a document, calling another service, sending a message, going through many rows | `afterHook()`, on starter v2.23.2 or newer |
 
 ### Hooking Into Events
 
-Register action callbacks in your module's registration file:
+`ACTION_REGISTRATION` in `src/templates/backend/registrations.ts` has an example of everything below, as comments. To use it, uncomment its line in `src/module.ts` and its import in `INDEX_TEMPLATE`.
 
 <Tabs>
   <TabItem label="Backend">
 ```typescript
 // action.registration.ts
 import { actionRegistry } from '../../config/action.registry.js';
-import { createModuleLogger } from '../../lib/logger.js';
+import { withTenantContext } from '../../lib/owned.js';
+import { afterHook } from '../jobs/index.js';
 
-const log = createModuleLogger('my-module');
-
-// Sync action — fire and forget
-actionRegistry.addAction('user.created', 'my-module-welcome', (ctx) => {
-  log.info({ userId: ctx.userId }, 'New user — queue welcome email');
+// A LISTENER: the user's first screen reads this row, so it must be there.
+actionRegistry.addActionAsync<{ userId: string }>('user.created', 'my-feature-settings', async ({ userId }) => {
+  await withTenantContext(userId, (tx) =>
+    tx.my_feature_settings.upsert({ where: { tenantId: userId }, create: { tenantId: userId, userId }, update: {} }),
+  );
 });
 
-// Async action — awaited before response returns
-actionRegistry.addActionAsync('user.deleted', 'my-module-cleanup', async (ctx) => {
-  await cleanupModuleData(ctx.userId);
-});
+// LONGER WORK: it runs afterwards, as a job. See below for where to call this.
+export function startMyFeatureWork(): void {
+  afterHook('my-feature.item.updated', 'my-feature.follow-item', {
+    label: 'Following changed items', // what the admin reads
+    pick: (context: { userId: string; item: { id: string } }) => ({ userId: context.userId, itemId: context.item.id }),
+    userId: (event) => event.userId,
+    run: (events) => followItems(events.map(({ itemId }) => itemId)),
+  });
+}
 ```
   </TabItem>
   <TabItem label="Frontend">
@@ -1238,43 +1249,43 @@ actionRegistry.addActionAsync('user.deleted', 'my-module-cleanup', async (ctx) =
 // action.registration.ts
 import { actionRegistry } from '@/config/action.registry';
 
-actionRegistry.addAction('settings.saved', 'my-module-sync', (ctx) => {
-  // React to settings changes
+actionRegistry.addAction<{ variables: Record<string, string> }>('theme.changed', 'my-feature-theme-sync', ({ variables }) => {
+  // Bring your own drawing up to date with the new colours
 });
 ```
+
+A browser has no jobs, so a small network call is fine in `addActionAsync` here. Work that must go on when the tab is closed belongs on the server: call your own API, and let a job there do it.
   </TabItem>
 </Tabs>
 
+An account that is deleted needs no hook: `registerDeletionHandler` in `security.registration.ts` erases the module's rows.
+
+### Longer work
+
+Three things run in the background, and each has a `label`, which the admin reads on **Admin → Background tasks**:
+
+- **After a hook:** `afterHook()`. The changes of a moment are gathered, user by user, and the same one twice is there once. [How it works](/starter-template/hooks/#work-after-a-hook).
+- **When somebody asks for it:** `registerJobHandler()`, begun with `enqueueJob()`. Work that takes minutes says `bigWork`, and [takes its turn](/starter-template/jobs-feature/#big-work-takes-turns).
+- **Every so often:** `registerSweep()`. [Sweeps](/starter-template/jobs-feature/#recurring-work-sweeps) run while the app is in use.
+
+**Start them from `init`,** in `module.registration.ts`, so that they stop when an admin switches the module off (from the next restart):
+
+```typescript
+import { startMyFeatureWork } from './action.registration.js';
+// …
+init: () => startMyFeatureWork(),
+```
+
+A module that registers them when its files load works too, but its work goes on while the module is off. Listeners always go on, so what must be so stays so.
+
+**Raise `requires` first.** `afterHook()` and `label` came with starter v2.23.2, so a module that uses them says `requires: { starter: '>=2.23.2' }`. In an app on an older starter the build would stop. `npm run conformance:check` has a note about it ([C34](/module-starter/conformance-contract/#d6--action-hooks-after-crud)).
+
 ### Available Backend Hooks
 
-These hooks are fired by the starter template's user and admin services. All hooks fire **after** the successful database operation.
-
-#### User Service Hooks
-
-| Hook | Execution | Context | Use Cases |
-|------|-----------|---------|-----------|
-| `user.created` | `await doActionAll` | `{ userId, email, role, isFirstUser }` | Welcome email, analytics, initial setup |
-| `user.roleUpdated` | `await doActionAll` (v1.54.0) | `{ userId, previousRole, newRole }` | Permissions sync, audit trail |
-| `user.profileUpdated` | `void doActionParallel` (v1.54.0) | `{ userId, fields }` | Search index update, avatar processing |
-| `user.preferencesUpdated` | `void doActionParallel` (v1.54.0) | `{ userId }` | Theme sync, locale update |
-| `user.deleted` | `await doActionAll` | `{ userId, email, deletionRecord }` | File cleanup, external service teardown |
-
-#### Admin Service Hooks
-
-| Hook | Execution | Context | Use Cases |
-|------|-----------|---------|-----------|
-| `admin.settingsUpdated` | `await doActionAll` (v1.54.0) | `{ settings }` | Cache invalidation, theme sync |
-| `admin.navigationUpdated` | `await doActionAll` (v1.54.0) | `{ overrides }` | Cache invalidation |
-| `admin.toolbarUpdated` | `await doActionAll` (v1.54.0) | `{ overrides }` | Cache invalidation |
-| `user.roleUpdated` | `await doActionAll` (v1.54.0) | `{ userId, previousRole, newRole, updatedBy }` | Same hook as user service — `updatedBy: 'admin'` distinguishes source |
-| `user.deleted` | `await doActionAll` | `{ userId, deletedBy }` | Same hook as user service — `deletedBy` identifies the admin |
-
-<Aside type="tip">
-**Awaited vs fire-and-forget (v1.54.0 — every core hook now runs BOTH handler pools):** `await doActionAll` hooks are awaited — the HTTP response waits for your async handler; use `addActionAsync` there when your module must finish setup or cleanup before the response returns, and keep the handler fast. `void doActionParallel` hooks are fire-and-forget — sync handlers run inline, async handlers run in the background. Before v1.54.0, `doAction` emissions **silently dropped** `addActionAsync` handlers on most of these hooks — if your handler never seemed to fire, it will now; make sure it's idempotent.
-</Aside>
+The starter's own list, with what each hook hands over and whether its save waits for the listeners, is `backend/src/config/hooks.catalog.ts`: `CoreHooks` has the names, `CoreHookContexts` the types. The [Hooks page](/starter-template/hooks/#available-backend-hooks) has the same as tables. A module's own hooks are in that module's docs.
 
 <Aside type="note">
-Admin's `user.roleUpdated` and `user.deleted` fire the **same hook names** as the user service. Modules listen once and handle both sources. Context fields like `updatedBy` and `deletedBy` let you distinguish who triggered the event if needed.
+A user's own action and an admin's fire the **same** `user.roleUpdated` and `user.deleted`. `updatedBy` and `deletedBy` are there only when an admin did it.
 </Aside>
 
 ### Defining Your Own Hooks
@@ -1328,6 +1339,7 @@ npm test        # vitest run — renders templates, boots PGlite, runs tests/*.t
   ```
 
 - **Outside addresses and the Security Statement** (v1.32.16). `outboundUrlProblem`, `checkedLookup`, `checkedRequest`, `sentEncrypted`, `storageServiceFrom` and `securityStatementRegistry` are the starter's own too.
+- **Background work** (v1.32.18) is in the kit: jobs, sweeps, work after a hook and turns. See [below](#background-work-in-a-test).
 - **A module that replaces the security stand-in** through `extraHostStubs` hides everything that is added to it later. If yours was only there for one of the above, delete it. If you need it for something else, let it start with the harness's: `export * from` the files you don't change, `./row-security.js` among them.
 - **GitHub CI is off by default in a module** (v1.32.7). `.github/workflows/scaffold-ci.yml` runs `npm audit` on the packages the module's own commands need (v1.32.16), the template, conformance and parity checks and `npm test` on GitHub, which uses Actions minutes — limited on a private repo. It runs automatically only in the module starter itself. In a module, run it when you want it (Actions → Scaffold CI → Run workflow, or `gh workflow run scaffold-ci.yml`), or switch it on for every push with its own repository variable: `gh variable set SCAFFOLD_CI_AUTO_RUN --body true`. It no longer follows `CI_AUTO_RUN`, the switch a module's own `ci.yml` uses, so turning on your own CI doesn't turn this one on too. When it runs, it is one job on Node 24 (add Node 22 with the "all Node versions" option on a manual run), and a newer push cancels an older run of the same branch.
 - Frontend-only module? The harness renders nothing, the scaffold gives you no `test` script or harness devDependencies, and CI treats the missing script as a pass. The harness files are inert — but if you want them gone entirely, delete them and put the line `tests/harness` (plus `vitest.config.ts`, `tests/tsconfig.json`, `tests/.gitignore`) in `.scaffoldignore` so the backfill doesn't restore them.
@@ -1347,6 +1359,48 @@ export default defineHarnessConfig({ rowSecurity: true });
 - `rowSecurity: false` keeps the old way and stops the note.
 
 Turning it on in a finished module can show real faults. It can also show a stand-in of the module's own that is out of date: a copy of the security stand-in without `withSystemReadContext` makes a clean-up find nothing.
+
+#### Background work in a test
+
+The kit's `features/jobs` is the starter's own code (v1.32.18), so a job, a [sweep](/starter-template/jobs-feature/#recurring-work-sweeps), [work after a hook](/starter-template/hooks/#work-after-a-hook) and [big work](/starter-template/jobs-feature/#big-work-takes-turns) go as in an app: a job begins as soon as it is asked for, and work after a hook a quarter of a second later. A second file, `testing.ts`, lets the test say when:
+
+```typescript
+const jobs = await h.importHost('features/jobs/index.ts');
+const work = await h.importHost('features/jobs/testing.ts');
+const { startMyFeatureWork } = await h.importFeature('action.registration.ts');
+startMyFeatureWork(); // the tests don't run init
+beforeEach(() => work.forgetJobs());
+
+// Work after a hook, now
+await myFeatureService.update(id, actor, { name: 'New' });
+await work.runGathered();
+
+// Look at a job before it runs
+work.holdJobs();
+await myFeatureService.startExport(actor);
+expect(work.enqueuedJobs).toMatchObject([{ name: 'my-feature.export' }]);
+await work.runJobs();
+
+// A sweep, with the starter's own call
+await jobs.runSweepNow('my-feature.tidy-up');
+```
+
+| In `testing.ts` | What it does |
+|---|---|
+| `runGathered()` | Runs the work after a hook now, with everything it sets off, and waits until it is done |
+| `holdJobs()` | From here a job waits |
+| `runJobs()` | Runs what waits, oldest first, with the jobs those set off, and waits until it is done |
+| `enqueuedJobs` | Every job that was asked for, whether or not it ran |
+| `forgetJobs()` | For a `beforeEach`: empties the list, drops what waits, and lets jobs run at once again |
+
+- **A sweep never runs by itself in a test,** and once `testing.ts` is loaded a job for later (`delayMs`) waits for `runJobs()`, so no test waits for a clock.
+- **A job that fails is logged and counted, as in an app,** and doesn't fail your test. `HARNESS_LOG=1` shows it, and `jobs.getWorkStatus()` has it.
+- **The server is never struggling in a test,** unless you say so: `setServerStrain('memory')` in `lib/server-load.ts`. Big work then waits.
+- **Somebody is always using the app in a test,** unless you say no: `setBackendIdle(true)` in `lib/backend-idle.ts`. What waits for somebody (`whenBackendActive`) runs at `setBackendIdle(false)`.
+- `serviceRegistry.getOptional('jobs')` is there once something has imported `features/jobs/index.js`.
+- The durable queue (pg-boss) isn't in the kit.
+
+**A module that wrote its own stand-in keeps it,** because a module's files go over the kit's. To use the kit's instead, delete `features/jobs` **and** `lib/backend-idle.ts` from your stubs folder, and change the names your tests use to the ones above.
 
 ### Installing into a real app
 
