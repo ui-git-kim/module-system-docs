@@ -325,28 +325,25 @@ filterRegistry.register(
 // filter.registration.ts
 import { filterRegistry } from '../../config/filter.registry.js';
 
-// Sync filter
-filterRegistry.register(
-  'api.user.profile.response',
-  'my-feature-mask-email',
-  (profile) => ({
-    ...profile,
-    email: maskEmail(profile.email),
-  }),
+// `email.outbound` is one of the starter's four (see "Backend Hooks — Filters"
+// below). Replies go to one address, unless the email has one of its own.
+filterRegistry.register<{ to: string; replyTo?: string }>(
+  'email.outbound',          // Hook name
+  'my-feature-reply-to',     // Unique ID (prefix with module name)
+  (email) => ({ ...email, replyTo: email.replyTo ?? 'help@example.com' }),
   20
 );
 
-// Async filter (for database lookups, external APIs)
-filterRegistry.registerAsync(
-  'api.user.profile.response',
-  'my-feature-enrich',
-  async (profile, ctx) => {
-    const stats = await getStats(profile.id);
-    return { ...profile, stats };
-  },
+// Async, when it has to look something up: here on another module's own hook.
+filterRegistry.registerAsync<{ items: number }, { userId: string }>(
+  'other-module.limits',
+  'my-feature-limits',
+  async (limits, { userId }) => ({ ...limits, items: limits.items + (await extraItems(userId)) }),
   5
 );
 ```
+
+Always return the value, and don't throw: the registry doesn't catch a filter's error. An email whose filter throws is not sent.
   </TabItem>
 </Tabs>
 
@@ -354,13 +351,13 @@ filterRegistry.registerAsync(
 
 ```typescript
 // Sync
-const displayName = filterRegistry.apply('user.displayName', user.name, { user });
+const title = filterRegistry.apply('my-feature.item.title', item.title, { item });
 
-// Async (backend)
-const response = await filterRegistry.applyAsync('api.user.profile.response', profile, ctx);
+// Apply all — sync then async (backend). The usual one: it reaches every filter.
+const limits = await filterRegistry.applyAll('my-feature.limits', { items: 100 }, { userId });
 
-// Apply all — sync then async (backend)
-const result = await filterRegistry.applyAll('hook.name', data, ctx);
+// The async ones only (backend)
+const checked = await filterRegistry.applyAsync('my-feature.limits', { items: 100 }, { userId });
 ```
 
 ### Filter Methods
@@ -450,17 +447,18 @@ afterHook('user.created', 'my-feature.welcome', {
 ### Triggering Actions
 
 ```typescript
-// Sync only
-actionRegistry.doAction('user.loggedIn', { user, method: 'email' });
+// A module fires its own hooks. The usual one reaches every listener:
+// sync first, then async (backend)
+await actionRegistry.doActionAll('my-feature.item.created', { userId, item });
+
+// Sync only: skips every addActionAsync listener
+actionRegistry.doAction('my-feature.item.opened', { itemId });
 
 // Async sequentially
-await actionRegistry.doActionAsync('settings.saved', { settings });
-
-// All — sync first, then async (backend)
-await actionRegistry.doActionAll('user.created', { user, req });
+await actionRegistry.doActionAsync('my-feature.item.archived', { itemId });
 
 // Async in parallel (backend)
-await actionRegistry.doActionParallel('notifications.send', { notifications });
+await actionRegistry.doActionParallel('my-feature.items.imported', { userId, itemIds });
 ```
 
 ### Action Methods
@@ -577,15 +575,21 @@ Fired from the admin-service code paths (admin acting on another user or setting
 
 Since **v1.57.0** the backend also fires job-lifecycle hooks from both runners: `job.completed` and `job.failed` (`void doActionParallel`, context `{ jobName, jobId?, attempt, runner, tenantId?, error? }`) — subscribe to `job.failed` to notify on background-work failures. The full backend catalogue with typed contexts is `backend/src/config/hooks.catalog.ts` (`CoreHooks` / `CoreHookContexts`).
 
-### Backend Hooks — Filters (Not Yet Wired)
+### Backend Hooks — Filters
 
-| Hook | Type | When | Context |
-|------|------|------|---------|
-| `api.user.profile.response` | Filter | Before sending profile | `{ userId }` |
-| `api.*.response` | Filter | Before any API response | Varies |
+The starter fires four. `CoreFilters` in `backend/src/config/hooks.catalog.ts` has their names, `CoreFilterValues` and `CoreFilterContexts` the types.
 
-<Aside type="note">
-Filter hooks need concrete consumers — code that calls `filterRegistry.apply()` with real data. Action hooks are wired first because they are fire-and-forget side effects. Filter hooks will be wired as the template adds data transformation points.
+| Hook | What a filter can change | Context |
+|------|--------------------------|---------|
+| `email.outbound` | An email before it is sent: `{ to, subject, text, html?, from?, replyTo?, attachments? }`. Not asked for one with a code or a person's own words ([more](/starter-template/email-feature/#hooks)) | None |
+| `authEmail.outbound` (v2.15.0) | A sign-in email's `{ subject, text, html? }`. It holds a live code or link: never log or store it | `{ type, kind, recipient, preview, variables, … }` |
+| `auth.signupDecision` (v2.15.0) | Whether somebody may sign up: `{ allowed, message?, code?, decidedBy }` | `{ email, authProvider, policy, dryRun, … }` |
+| `auth.emailTypeEnabled` (v2.15.0) | Whether an optional sign-in email is sent: `true` or `false` | `{ type, adminEnabled }` |
+
+The last three are on the starter's [Hooks page](/starter-template/hooks/#neon-auth-webhook-hooks), with their rules.
+
+<Aside type="caution" title="No filter changes an API's answer or a database row">
+Earlier versions of this page, and the example in new modules until v1.32.19, used `api.user.profile.response`. The starter has never fired it, nor any other `api.*`, `service.*` or `db.*` hook, so a filter on one of those never runs. If your module has one, it is dead code.
 </Aside>
 
 ---
@@ -597,9 +601,9 @@ Starter-template-owned hooks follow the patterns in the table below. **Module-fi
 | Pattern | Location | Examples |
 |---------|----------|----------|
 | `theme.{event}` | Frontend | `theme.cssVariables` (filter), `theme.changed` (action) — the only **wired** frontend hooks (the old `user.*` / `dashboard.*` / `nav.*` patterns were removed in v1.57.0; see the caution above) |
-| `api.{feature}.{action}.response` | Backend | `api.user.profile.response` |
-| `service.{feature}.{method}` | Backend | `service.user.getProfile` |
-| `auth.{event}` | Both | `auth.login`, `auth.failed` |
+| `{entity}.{event}` | Backend, actions | `user.created`, `email.sent`, `job.failed`, `auth.signedIn` |
+| `{entity}.{direction}` | Backend, filters on a message | `email.outbound`, `authEmail.outbound` |
+| `{domain}.{decision}` | Backend, filters whose value is the decision | `auth.signupDecision`, `auth.emailTypeEnabled` |
 | `{module-id}.{entity}.{event}` | Module-owned | `billing.subscription.created`, `my-feature.item.updated` |
 
 ---
