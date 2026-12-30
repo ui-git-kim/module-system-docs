@@ -1,0 +1,193 @@
+---
+title: Background Tasks
+description: The icon beside the bell that shows work going on after the user left the page. A module registers its tasks once, and the starter draws the list, the buttons and the message in the bell.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Some work goes on after the user leaves the page: a long document being read, an export, research. The **Background tasks** icon, beside the bell, shows all of it in one list, whichever module does the work (v2.23.0). A module says what its tasks are. The starter draws them, asks before one is stopped, and says in the bell when they finish.
+
+<Aside type="caution" title="Never a progress panel of your own">
+A module with work that outlives the page registers it here. A floating progress box, a "still working" toast or a notification for each finished file is a second place for the same thing.
+</Aside>
+
+## What the user sees
+
+- **The icon** is quiet when nothing runs, has a number while tasks run, and shows **!** when one needs the user.
+- **The list** has three parts: **Needs you**, **Running** and **Finished**. Each task has its name, what it is doing, how far it is, and the buttons it can take: **Pause**, **Go on**, **Stop**, **Try again**. Clicking a task goes to its page. On a phone the list is a sheet from the bottom.
+- **Stop asks first**, in the module's own words. Pause doesn't.
+- **Clear finished** takes the finished ones away. Otherwise they go after a day (the admin can change that). The work itself is never touched.
+- **The bell says it once:** "12 documents are done, 2 need you". One message for each kind of task, brought up to date while it is unread, and marked as read when the list is opened (not for a module that couldn't be read then).
+- **It never says "Nothing is running" when it can't know.** When a module can't be read, the list names it and says it may not be complete.
+
+## Adding your module's work
+
+### 1. Say what your tasks are
+
+```typescript
+// backend/src/features/my-feature/background-tasks.registration.ts
+// Side-effect import from index.ts.
+import { exportService } from './export.service.js';
+
+// On a starter older than v2.23.0 the import fails and nothing is registered.
+const BACKGROUND_TASKS = '../background-tasks/index.js';
+try {
+  const { backgroundTasksRegistry } = await import(BACKGROUND_TASKS);
+  backgroundTasksRegistry.register({
+    id: 'my-feature.exports',                      // '<module>.<kind>'. Never change it
+    label: 'Exports',                              // what people call this kind
+    counted: { one: 'export', many: 'exports' },   // for "3 exports are done"
+    list: (userId: string, { since }: { since: Date }) => exportService.tasksOf(userId, since),
+    stop: (userId: string, taskId: string) => exportService.stop(userId, taskId),
+    tryAgain: (userId: string, taskId: string) => exportService.startAgain(userId, taskId),
+  });
+} catch {
+  // An older starter: the work goes on as before, without the list.
+}
+```
+
+`list` answers every task of that user that is waiting, going, paused or needs them, and those that ended after `since`:
+
+```typescript
+{
+  id: run.id,                    // your own id. Never a title: it is written in the log
+  title: 'Accounts 2026.xlsx',   // read each time, never saved by the starter
+  state: 'going',
+  percent: 40,                   // leave it out when you don't know: the bar then moves by itself
+  doing: 'Reading sheet 3 of 8',
+  startedAt: run.startedAt,
+  endedAt: run.endedAt,          // give it for every task that ended
+  href: `/exports/${run.id}`,    // a page of this app
+  canStop: true,
+  stopAsks: 'What it has read so far is kept.',
+}
+```
+
+| `state` | On screen | Buttons it can have |
+|---------|-----------|---------------------|
+| `waiting` | Waiting | Pause, Stop |
+| `going` | Running | Pause, Stop |
+| `paused` | Paused | Go on, Stop |
+| `needs-you` | Needs you, with `why` | Try again, Stop |
+| `done` | Done | |
+| `failed` | Failed, with `why` | Try again |
+| `stopped` | Stopped | Try again |
+
+A button shows when the task says it can (`canPause`, `canStop`, `canTryAgain`) **and** the module gave the function (`pause`, `goOn`, `stop`, `tryAgain`). `needs-you` is neither a failure nor done: the task waits for an answer only the user has.
+
+### 2. Say when one ends
+
+```typescript
+import { serviceRegistry } from '../../config/service.registry.js';
+
+// After your own record of it is saved. Never throws, and there is nothing to wait for.
+serviceRegistry.getOptional('backgroundTasks')?.ended({
+  userId,
+  provider: 'my-feature.exports',
+  taskId: run.id,
+  state: 'done',        // or 'needs-you', 'failed', 'stopped'
+});
+```
+
+That is the message in the bell. Call it each time a task ends or starts to need the user; a task that first needed them and is done later counts once, as done. **Don't call `notify()` for the same thing.**
+
+When work begins by itself (a feed, a set time), call `began({ userId, provider })`, and the user's open page finds it within a minute. An app on more than one server may only show it once the user comes back to the tab or opens the list.
+
+### 3. Show it at once
+
+When a page starts the work, tell the list as soon as the server has answered:
+
+```tsx
+import { noteBackgroundTask } from '@/features/background-tasks';
+
+await exportsApi.start(options);
+noteBackgroundTask();
+```
+
+### Work the page does itself
+
+Sending files, for one, stops when the tab is closed. `startTabTask` puts it in the same list with **Keep this tab open**, and the browser asks before the tab is closed while it is unfinished.
+
+```tsx
+import { startTabTask } from '@/features/background-tasks';
+
+const task = startTabTask({
+  title: `${files.length} files`,
+  moduleId: 'my-feature',
+  onStop: () => {
+    upload.abort();
+    task.end({ state: 'stopped' });
+  },
+  stopAsks: 'Files already sent stay.',
+});
+
+upload.onProgress((percent) => task.update({ percent }));
+upload.done.then(
+  () => task.end({ state: 'done' }),
+  () => task.end({ state: 'failed', why: 'The connection was lost.' }),
+);
+```
+
+It can take `onPause`, `onGoOn` and `onTryAgain` too. These tasks are kept in the tab's memory only, and are forgotten at sign-out.
+
+## What to keep to
+
+- **Read and change that user's rows only.** Every function is given the signed-in user's id. The starter also looks in the user's own list before it runs a button, so an id that isn't theirs is refused whatever your function checks.
+- **Keep `list` cheap: one trip to the database.** While something is going it is asked every 15 seconds, and every 5 with the list open.
+- **Give `endedAt` for what ended, and never a date in the future.** It decides when the task leaves the list.
+- **Answer from what you saved, not from memory,** so a task is still there after the server restarts. Work that was cut off by a restart is `failed`, with a `why`.
+- **A pause may take a moment.** Note that it was asked, and answer `paused` once the work has stopped. Until then the row says "Pausing…".
+- **Write for the user.** `doing`, `why` and `stopAsks` are shown as they are.
+
+## When the list is read
+
+Each reading asks every module, so the list is left alone when there is nothing to see:
+
+| | How often |
+|---|---|
+| The app opens, or the user comes back to the tab | Once |
+| Something is waiting or going | Every 15 seconds; every 5 with the list open |
+| Nothing is, and the list is open | Every 15 seconds |
+| Nothing is, and the list is closed | Not at all. The bell's own check, once a minute, says when something changed |
+| A module couldn't be read | Every minute |
+
+It stops when the tab is hidden and when the app [hibernates](/starter-template/data-fetching/#hibernation-idle-tabs-stop-polling). Each module gets 5 seconds to answer; one that takes longer is left out and named. At most 100 tasks are listed, and the rest are counted.
+
+## What is kept
+
+The starter saves no task and no title. It keeps three things for a user, in their preferences and notifications:
+
+- up to when they pressed **Clear finished**, for each kind;
+- which kinds they don't want in the bell (`backgroundTasksQuiet`);
+- the message in the bell, which holds numbers and never a name. To count each task once it keeps a short fingerprint of the task's id.
+
+## Settings
+
+**Admin → Background tasks** shows which kinds there are, and never anybody's tasks: a name can be the name of a private document. Its settings:
+
+| Setting | Starting value |
+|---------|----------------|
+| Show the icon when nothing is running | On |
+| Keep finished tasks in the list for | 1 day (1 hour to 7 days) |
+| Say it in the bell | On |
+
+Each user has a switch for each kind in **Settings → Preferences → Background tasks**. The section isn't there until a module has registered a kind.
+
+## The API
+
+Always the signed-in user's own tasks. No user id is read from a request.
+
+| Endpoint | Purpose |
+|----------|---------|
+| `GET /api/v1/background-tasks` | The list |
+| `POST /api/v1/background-tasks/act` | `{ kind, id, action }`, with `action` = `pause`, `go-on`, `stop` or `try-again` |
+| `POST /api/v1/background-tasks/clear` | `{ upTo: { <kind>: <date> } }`: for each kind, take away what had ended by then |
+| `POST /api/v1/background-tasks/seen` | `{ kinds, readAt }`: the list was opened, as it was read then, so the bell's messages about these kinds are read |
+| `GET /api/v1/admin/background-tasks` | The kinds (admins) |
+| `GET`, `PUT /api/v1/admin/background-tasks/settings` | The settings (admins) |
+
+## Background task or background job?
+
+A **background task** is what the user sees in the list. A [background job](/starter-template/jobs-feature/) is how the server runs work later. One task can take many jobs, and most jobs (sending an email, clearing old rows) are nobody's task and never show here.
+
+What comes next, taking turns with big work and an admin page of what the server is doing, is on the [roadmap](/starter-template/roadmap/#background-tasks-taking-turns-then-tidying-the-hooks).

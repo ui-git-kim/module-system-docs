@@ -176,6 +176,10 @@ export default defineConfig({
                   slug: "starter-template/notifications-feature",
                 },
                 {
+                  label: "Background Tasks",
+                  slug: "starter-template/background-tasks",
+                },
+                {
                   label: "Storage Usage",
                   slug: "starter-template/usage-feature",
                 },

@@ -98,7 +98,7 @@ src/content/docs/
 ├── reference/
 │     base-registry-api, cli-commands, glossary, registries-api, types
 └── starter-template/
-      index, admin-feature, architecture, archive-audit, auth-feature, base-registry, breadcrumbs,
+      index, admin-feature, architecture, archive-audit, auth-feature, background-tasks, base-registry, breadcrumbs,
       changelog, colour-picker, config-transfer, configuration, connections, create-script,
       dashboard-feature, data-fetching, data-table, database, developer-workflow, device-tokens,
       email-feature, features, header-toolbar, help-feature, hooks, icon-picker, jobs-feature,
