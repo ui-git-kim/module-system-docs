@@ -1,6 +1,6 @@
 ---
 title: Jobs Feature
-description: The foundation-owned background-jobs seam — import-time handler registration, one enqueueJob entry point, an in-process default, and a durable pg-boss adapter path.
+description: The foundation-owned background-jobs seam — import-time handler registration, one enqueueJob entry point, big work that takes turns, an in-process default, and a durable pg-boss adapter path.
 ---
 
 import { Aside, Steps } from '@astrojs/starlight/components';
@@ -20,7 +20,7 @@ Durability, retries and scheduling are delegated to a real queue (pg-boss — Po
 - **Graceful shutdown drains jobs.** SIGTERM/SIGINT now fires the **`app.shutdown` action** (the foundation's shutdown seam, bounded by `SHUTDOWN_TIMEOUT`) *before* the database disconnects; the jobs feature registers its drain there, so in-flight jobs finish their writes.
 
 <Aside type="tip" title="Should the user see it?">
-A background job is how the server runs work later. When a person is waiting for the result, show it in the [Background tasks](/starter-template/background-tasks/) list too (v2.23.0).
+A background job is how the server runs work later. When a person is waiting for the result, show it in the [Background tasks](/starter-template/background-tasks/) list too (v2.23.0). When it takes minutes, or a good part of the server, let it [take its turn](#big-work-takes-turns).
 </Aside>
 
 ## Registering a handler and enqueueing
@@ -46,6 +46,87 @@ if (!result.queued) {
 
 Job names follow `{feature}.{job}`. Payloads must be JSON-serialisable (durable adapters round-trip them through Postgres). `EnqueueOptions` carries `delayMs`, `retryLimit` (honoured by durable adapters; the inline runner runs once), the durable-adapter retry-spacing knobs `retryDelaySeconds` (seconds before the first retry) and `retryBackoff` (exponential backoff between retries, defaulting to `true` whenever `retryLimit > 0`), and `tenantId` (audit context for failure logs).
 
+## Big work takes turns
+
+**Since v2.23.1.** Reading a long document or making an export takes a good part of the server for minutes. When every module begins such work by itself, ten of them run at once and the app is slow for everybody. So big work waits in one line, whichever module it belongs to.
+
+**What is big?** Work that takes longer than about half a minute, or a lot of memory. An email, a small update or a clean-up isn't, and shouldn't wait behind somebody's documents.
+
+### A job that is big work
+
+Say so when you register it:
+
+```typescript
+import { registerJobHandler } from '../jobs/index.js';
+
+registerJobHandler<{ runId: string; userId: string }>('my-feature.export', makeExport, {
+  bigWork: {
+    userId: (data) => data.userId,                         // whose it is. null: the app's own
+    stillWaiting: () => exportService.stillWaiting(),      // see below
+  },
+});
+```
+
+Then enqueue every one of them at once, as before. They begin when it is their turn. A starter older than v2.23.1 ignores the third argument, so they all begin at once there.
+
+**`stillWaiting`** answers the data of each job that hadn't begun when the server stopped, oldest first, from your own rows. The starter asks once at every start and puts them back in line. Without it, what waited at a restart is lost, unless the app uses the durable runner, which keeps its jobs itself and isn't asked.
+
+A job can come twice this way. Begin it only when its row still says that it waits, and mark that in the same statement:
+
+```typescript
+async function makeExport({ runId }: { runId: string }) {
+  const { count } = await prisma.exportRun.updateMany({
+    where: { id: runId, status: 'WAITING' },
+    data: { status: 'RUNNING', startedAt: new Date() },
+  });
+  if (count === 0) return; // it was begun already, or stopped while it waited
+  // …
+}
+```
+
+### Big work that is no job
+
+A sweep that works through a pile, or a module with a queue of its own, asks for a turn for each lot:
+
+```typescript
+import { inTurn } from '../jobs/index.js';
+
+await inTurn({ kind: 'my-feature.import', userId, signal }, () => importOneLot(lot));
+```
+
+It answers what the work answers and throws what the work throws. When `signal` is aborted while it waits, it leaves the line and throws the signal's reason. When the server stops first, it throws `TurnsClosedError`: leave the row as it was, so it is found again.
+
+<Aside type="caution" title="Never wait for a turn in a request">
+It can take minutes to come. Answer the request, and show the work in the [Background tasks](/starter-template/background-tasks/) list with `state: 'waiting'` and `doing: 'Waiting for its turn'`.
+</Aside>
+
+Big work inside big work is part of it, and takes no second place.
+
+### While it is paused, and when it takes long
+
+```typescript
+import { stepAside, stillGoing } from '../jobs/index.js';
+
+await stepAside(() => untilTheUserGoesOn(run)); // gives its place to the next one meanwhile
+stillGoing();                                   // now and then, in work that can take more than an hour
+```
+
+- **`stepAside`** is for where the whole of the work waits, such as while its user paused it. When it goes on, it goes before anything new. When the server stops meanwhile, it throws `TurnsClosedError`, because nobody could go on with it: end the work there, and leave its row as paused if it can be picked up again, or as cut off.
+- **`stillGoing`** tells the line that the work is alive. Work that says nothing for an hour gives its place back, so that one that hangs doesn't hold up everybody. It isn't stopped: it only stops counting.
+
+A module that must run on older starters looks for the three on the `jobs` service: `serviceRegistry.getOptional('jobs')?.inTurn`.
+
+### Who goes next
+
+- **A few run at once** (2 to begin with), and at most so many of one user. Both are the admin's, on [Admin → Background tasks](/starter-template/background-tasks/#settings).
+- **Each user gets a fair turn.** The next place goes to whoever has the least running, then to whoever had their last turn longest ago. Somebody's hundred documents don't hold up somebody else's one.
+- **New big work waits while the server is struggling:** busy without a pause for ten seconds, or almost out of memory. What runs goes on. When it goes on struggling for two minutes with nothing running, one begins all the same, so that a small server gets it done too.
+- **The backend stays awake** while a user's big work runs or waits, also when they closed the app ([idle mode](/starter-template/data-fetching/#the-backends-idle-mode)). Paused work and the app's own work don't keep it awake.
+
+What it does, measured with 20 heavy pieces of work begun at the same moment: a small request took 1.7 seconds to answer when they all ran at once, and 0.09 seconds when they took turns. The whole pile took about as long either way (18.7 and 19.7 seconds), and the two users who had only one each were done after 3.7 seconds instead of 18.7.
+
+**Each server has a line of its own.** An app on two servers runs twice as many.
+
 ## Enabling the durable runner (pg-boss)
 
 <Steps>
@@ -59,6 +140,15 @@ Since v2.14.2 the auto-wired runner also:
 - **Warns on a pooled URL.** If the URL it ends up with is a Neon `-pooler` host, it logs a warning at boot: pg-boss creates its schema with DDL, which belongs on a direct connection, not the transaction-mode pooler. Set `DIRECT_DATABASE_URL` (or `DATABASE_URL_UNPOOLED`) to the same host without `-pooler`.
 - **Gives up on a stalled connection with the app.** Its pool gets `DB_CONNECT_TIMEOUT_MS` as `connectionTimeoutMillis` (see [Connection limits and timeouts](/starter-template/database/#connection-limits-and-timeouts)).
 - **Honours `channel_binding`.** pg-boss runs on node-postgres, which ignores that URL parameter, so the runner sets `enableChannelBinding` when the URL asks for it.
+
+[Big work](#big-work-takes-turns) takes turns on this runner too, by the same settings. It was tried with pg-boss 12. What is different here:
+
+- **It waits in two places.** Of each kind, up to 10 jobs of one user and 14 in all are taken out of the database, and wait for their turn in the server. The rest waits in the database, so the "waiting" on the admin page can be lower than what there is.
+- **It is picked up within about 10 seconds,** not 2: each kind of big work asks the database less often.
+- **A job may run for 23 hours** instead of pg-boss's usual 15 minutes. A sign of life every half minute says that its server is still there.
+- **At shutdown,** what hadn't begun goes back into the database with the retries it had left.
+- **Paused work keeps the worker it has,** although it gives its turn away. A user who pauses ten of a kind gets no more of that kind until one goes on or stops. Where that matters, end the job when it is paused and enqueue it again when it goes on.
+- **`stillWaiting` isn't asked.** When you move an app from the inline runner to pg-boss, let what waits finish first.
 
 `createPgBossJobRunner()` takes the two pool settings as optional `connectionTimeoutMillis` and `enableChannelBinding` options, for an app that wires the runner itself.
 
@@ -80,7 +170,7 @@ Run pg-boss on a paid plan, or stay on the inline runner. Raising pg-boss's poll
 The foundation registers three handlers itself:
 
 - `http.close` (order 5): the HTTP server stops accepting and in-flight requests finish.
-- `jobs.drain` (order 10): in-flight jobs complete, chained follow-up jobs included.
+- `jobs.drain` (order 10): in-flight jobs complete, chained follow-up jobs included. Big work that still waits for its turn isn't begun, and paused work ends. It takes at most three quarters of the time there is (v2.23.1), so that what comes after it still runs.
 - `audit.flush` (order 90, v2.14.0): the durable or compliance audit sink writes the rows it still has queued, until the shutdown deadline. See [Durable & compliance storage](/starter-template/system/#durable--compliance-storage-p2p3).
 
 Handlers registered with `addActionAsync` (as all three foundation handlers are) run one at a time, lowest order first. Any sync `addAction` handlers run before all of them, whatever their order, so register a shutdown flush with `addActionAsync`. A repeated SIGTERM/SIGINT skips the drain and force-exits. Any feature or module can register its own flush:
@@ -146,9 +236,9 @@ The first sweep is the service connections keep-alive (`connections.keep-alive`,
 
 - **Cron-style schedules at a set time of day** — a sweep runs every so often, not at 9am. For exact timing use the runner's native scheduling through the adapter escape hatch (pg-boss has `schedule()`).
 - **Retries on the inline runner** — retry semantics belong to a durable queue; faking them in-process would hide the durability gap.
-- **Concurrency caps / backpressure on the inline runner** — every enqueue starts immediately. If an HTTP-reachable path can enqueue at attacker-controlled rates, rate-limit that route (the global limiter already applies) or use the durable runner, whose worker pool bounds concurrency.
-- **A jobs dashboard** — pg-boss's tables are queryable; admin surfacing can come later.
+- **Concurrency caps on the inline runner for ordinary jobs** — only [big work](#big-work-takes-turns) waits for a turn; every other enqueue starts immediately. If an HTTP-reachable path can enqueue at attacker-controlled rates, rate-limit that route (the global limiter already applies) or use the durable runner, whose worker pool bounds concurrency.
+- **A jobs dashboard** — Admin → Background tasks shows how much big work runs and waits. A page of everything that runs, waits and fails is on the [roadmap](/starter-template/roadmap/#background-tasks-tidying-the-hooks).
 
 Other ready-made adoption candidates already in the codebase: lifted-legal-hold erasure of `preserved` data, grace-period account deletion, and the audit-prune interval. (The deletion cascade's retry was adopted in v2.13.0 — see [above](#the-account-deletion-retry-job).)
 
-The seam is stateless in the foundation — the inline runner holds jobs only in memory, and pg-boss's schema is provider-owned infrastructure — so it registers a security manifest declaring only the `job.failed` audit event, and needs no deletion handler.
+The seam is stateless in the foundation — the inline runner and the line for big work hold jobs only in memory, and pg-boss's schema is provider-owned infrastructure — so it registers a security manifest declaring only the `job.failed` audit event, and needs no deletion handler.
