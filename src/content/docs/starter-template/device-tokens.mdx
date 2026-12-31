@@ -38,7 +38,7 @@ Signed-in web app                 Backend                          Companion (de
      ▼
                     ─POST /auth/devices/enrol (PUBLIC)─►  verify + consume enrolment token →
                                                           create device row →
-                                                          { deviceToken, refreshToken, userId,
+                                                          { deviceToken, refreshToken, userId, email,
                                                             apiBaseUrl, expiresAt }
      Companion stores deviceToken + refreshToken in the OS keychain;
      sends deviceToken as Bearer on every API call.
@@ -55,7 +55,7 @@ All live in the backend `auth` feature, mounted at `/api/v1/auth/devices`.
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | `POST` | `/auth/devices/pair` | Web session | Mint a one-time enrolment token for the signed-in user. Body `{ deviceName?, platform? }` → `{ enrolmentToken, expiresAt }` (companion-agnostic — the code + expiry only; a consumer module builds its own deep link from the code). Rate-limited per user. |
-| `POST` | `/auth/devices/enrol` | Public | Body `{ enrolmentToken, deviceName?, platform? }`. Verify + **consume** the enrolment token, create the device → `{ deviceToken, refreshToken, userId, apiBaseUrl, expiresAt }`. Rate-limited; generic errors. |
+| `POST` | `/auth/devices/enrol` | Public | Body `{ enrolmentToken, deviceName?, platform? }`. Verify + **consume** the enrolment token, create the device → `{ deviceToken, refreshToken, userId, email, apiBaseUrl, expiresAt }`. `email` (v2.23.6) says whose account it now is: show it, so somebody who used a code of the wrong account sees that. Rate-limited; generic errors. |
 | `POST` | `/auth/devices/refresh` | Public | Body `{ refreshToken }`. Rotate → `{ deviceToken, refreshToken, expiresAt }`; the presented refresh token is invalidated. Rate-limited. |
 | `GET` | `/auth/devices` | Web session | List the caller's devices: `{ id, name, platform, createdAt, lastSeenAt, status }` (never token material). |
 | `POST` | `/auth/devices/:id/revoke` | Web session | Revoke one device (scoped to the user). `DELETE /auth/devices/:id` is an alias. |
@@ -117,7 +117,8 @@ The `enrol` / `refresh` endpoints (whose callers present a token in the body, no
 - **Enrolment token:** single-use, ~10 min TTL, bound to the minting user, consumed **atomically** (a Serializable transaction marks `usedAt` so a concurrent redeem fails).
 - **Device (access) token:** ~1 h TTL; verified by hashed lookup on every request.
 - **Refresh token:** ~90 d **sliding** expiry, **rotated on every refresh** — the old refresh token's hash is overwritten, so a replayed refresh token fails.
-- **Reuse detection** (v2.13.0): every refresh token a device rotates *away from* is kept, as a hash, in `AuthDeviceRetiredToken`. If **any** of them is presented again, two parties hold the token family (one of them stole it), so the device is **revoked**, `device.refreshReuse` fires, and the caller gets 401. The whole history is checked, not just the last token, so a thief who refreshes twice in a row is still caught. A replay within **30 seconds** of that token's rotation (`REFRESH_REUSE_GRACE_MS`) is only rejected, not treated as theft. That covers a client retrying a refresh whose response it lost. A refresh that collides with a concurrent one is retried (`REFRESH_TX_ATTEMPTS`), so a thief refreshing in a loop can't block the revoke.
+- **Reuse detection** (v2.13.0): every refresh token a device rotates *away from* is kept, as a hash, in `AuthDeviceRetiredToken`. If **any** of them is presented again, two parties hold the token family (one of them stole it), so the device is **revoked**, `device.refreshReuse` fires, and the caller gets 401. The whole history is checked, not just the last token, so a thief who refreshes twice in a row is still caught. Within **30 seconds** of a token's rotation (`REFRESH_REUSE_GRACE_MS`) a replay is not treated as theft. A refresh that collides with a concurrent one is retried (`REFRESH_TX_ATTEMPTS`), so a thief refreshing in a loop can't block the revoke.
+- **A lost answer** (v2.23.6): when a computer goes to sleep during a refresh, it still holds the old refresh token. Presented again within those 30 seconds, it gets a **fresh pair**, as long as nobody has used the pair that got lost. That one stops working. Once it has been used, the old token is only rejected. Until v2.23.6 it always was, and the person had to link the computer again.
 - **Revoke = instant:** revoking sets `status = 'revoked'`; the next request 401s. No cache.
 - **Retention** (v2.13.0): a background prune every 6 hours deletes enrolment rows a day after they expire, devices 90 days after they were revoked or their refresh token expired (such a device can never authenticate again; kept while the person has a [hold](/getting-started/record-integrity/#holds) on their records, v2.20.0), and retired tokens 90 days after their rotation (by then the token had expired anyway). The windows are the `*_RETENTION_MS` constants and `REFRESH_TTL_MS`.
 
@@ -171,7 +172,7 @@ It is composed entirely from the shared `settings-blocks` (`SectionHeader`, `Tab
 
 1. **Deliver the credential.** The `pair` response returns `{ enrolmentToken, expiresAt }` — a one-time code + expiry. A **consumer module** that owns the companion (e.g. Document Management) delivers it: it builds its own deep link from the code (`<its-own-scheme>://enrol?token=…`), shows the code for the user to paste, or bundles a config file with the download. The starter names no scheme.
 
-2. **Enrol.** The companion POSTs the enrolment token to `/auth/devices/enrol` and stores the returned `deviceToken` + `refreshToken` in the OS keychain. It also gets `apiBaseUrl` for subsequent calls.
+2. **Enrol.** The companion POSTs the enrolment token to `/auth/devices/enrol` and stores the returned `deviceToken` + `refreshToken` in the OS keychain. It also gets `apiBaseUrl` for subsequent calls, and `email` to show which account it was linked to (v2.23.6; undefined on an older starter).
 
 3. **Call the API.** Send `Authorization: Bearer <deviceToken>` on every request. All APIs (Document Management included) work as the signed-in user, at `role: 'user'`.
 
@@ -195,7 +196,7 @@ It is composed entirely from the shared `settings-blocks` (`SectionHeader`, `Tab
 - Enrolment single-use + short TTL, consumed atomically; `pair` rate-limited per user.
 - Public `enrol` / `refresh` rate-limited per IP, **generic errors** (never reveal whether a token exists), HTTPS only.
 - Device tokens are **non-admin**, scoped to the user, and individually **revocable** (instant). They can't delete or export the account, or step up.
-- A replayed, rotated-out refresh token (any of them, not just the last) **revokes the device**, after a 30-second grace window for lost-response retries.
+- A replayed, rotated-out refresh token (any of them, not just the last) **revokes the device**, after a 30-second grace window in which a lost answer is made good.
 - Credential lifecycle events reach the audit trail: `device.paired`, `device.enrolled`, `device.refreshReuse` and `device.revoked` (ids only, never token material). `device.refreshed` fires about hourly per device, so it stays a hook and a log line, not an audit row.
 - Stale enrolments and long-dead devices are pruned. Device rows are erased on account deletion and included in the personal-data export (without any hash).
 
