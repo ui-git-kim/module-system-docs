@@ -1,7 +1,7 @@
 ---
 title: Integration
 description: How other modules depend on and integrate with Cognitive Pipeline
-lastUpdated: 2026-12-28
+lastUpdated: 2026-12-30
 sidebar:
   order: 3
 ---
@@ -158,7 +158,7 @@ Cognitive Pipeline fires these action hooks, which other modules can listen to. 
 | `cognitive-pipeline.config.imported` | An admin imports configuration from JSON | `{ userId, importedKeys, warnings }` |
 | `cognitive-pipeline.extraction.visual-completed` | Vision model analysis finishes | `{ contentType, analysisLength, tokensUsed }` |
 | `cognitive-pipeline.extraction.screenshot-taken` | A URL screenshot is captured | `{ url, screenshotSize }` |
-| `cognitive-pipeline.rss.polled` | An RSS feed poll cycle completes | `{ sourceId, feedUrl, entriesFound, entriesNew, entriesSkipped, entriesIngested }` |
+| `cognitive-pipeline.rss.polled` | The feeds of a source were checked | `{ sourceId, feedUrl, entriesFound, entriesNew, entriesSkipped, entriesIngested }`. `entriesIngested` is 0 for a check that nobody asked for: those are taken in after it (v2.2.94) |
 | `cognitive-pipeline.rss.entryDetected` | A new entry is detected in a polled feed | `{ sourceId, entry: { id, title, link, publishedDate, description } }` |
 
 ### Context Type Details
@@ -258,9 +258,43 @@ interface SourceDeletedContext {
 
 ### Background tasks in the header (v2.2.92)
 
-In an app on starter v2.23.0 or later, the module registers five kinds in the starter's [`backgroundTasksRegistry`](/starter-template/background-tasks/): `cognitive-pipeline.documents`, `.entries`, `.batches`, `.looks` and `.library`. It registers nothing on an older starter, and shows its own message there when **Process document** is done.
+The module registers five kinds in the starter's [`backgroundTasksRegistry`](/starter-template/background-tasks/): `cognitive-pipeline.documents`, `.entries`, `.batches`, `.looks` and `.library`.
 
 A job is told to the bell when `cognitive-pipeline.run.over` is said, so after its record is saved and its linked entries are filled. Don't send a message of your own for the same thing. What it means for the person is under [In the header](/modules/cognitive-pipeline/usage/#in-the-header-v2292).
+
+### Big work takes turns (v2.2.93)
+
+The module's big work waits in the starter's [one line for big work](/starter-template/jobs-feature/#big-work-takes-turns). What it asks a turn for, by the name an admin sees under **What the server is doing**:
+
+| Name | What it is |
+|---|---|
+| `cognitive-pipeline.document` | A document, or a web page that is read again for an entry (a job) |
+| `cognitive-pipeline.ingest` | What was sent to a source that [queues its work](/modules/cognitive-pipeline/configuration/#processing-mode-v1150) (a job) |
+| `cognitive-pipeline.fill-linked` | Filling the linked entries after a run that had no turn of its own |
+| `cognitive-pipeline.conversation` | One conversation |
+| `cognitive-pipeline.feed-entry` | One new entry of a feed that is checked by itself |
+| `cognitive-pipeline.library` | The files of one example of a library |
+| `cognitive-pipeline.look` | Reading the document of a look on the canvas |
+
+A call to `ingest()` from another module takes no turn by itself. When yours is big work, ask for one around it (`inTurn` on the `jobs` service): the run inside is then part of it, with what it goes on with after it has answered.
+
+### What follows a moment later (v2.2.94)
+
+Whoever fires a hook waits for its listeners. So what takes longer than a moment is a job of its own, through the starter's [`afterHook()`](/starter-template/hooks/#work-after-a-hook). Events of one person that come together are done together.
+
+| Job | After | What it does |
+|---|---|---|
+| `cognitive-pipeline.suggest` | `cognitive-pipeline.ingest.completed` | Puts what the documents look like, and what the engine's check finds, in the Suggestions inbox |
+| `cognitive-pipeline.propose-types` | `cognitive-pipeline.ingest.completed` | Suggests or adds the types the engine proposed, by the source's **Ontology Growth** |
+| `cognitive-pipeline.put-in-documents` | `documents.document.uploaded` | Finds the source that takes a file in, and makes a job of it |
+| `cognitive-pipeline.filled-by-ai` | `structure.node.created`, `.updated`, `.restored`, `.merged`, `.duplicated`, with `source: 'ai-fill'` | Has the entries embedded and compared again |
+| `cognitive-pipeline.deleted-entries` | `structure.node.deleted` | Counts them no more, unless they are back by then |
+| `cognitive-pipeline.check-feed` | `cognitive-pipeline.source.created`, `.updated` | Checks the feeds of that source, once it has been left alone for a few seconds and when something of its feeds was changed |
+
+- **Only ids are passed on.** A file that has no id yet, on somebody's own storage, is the one exception: it is passed on by where it is.
+- **Each can be done twice** and comes to the same, and asks how things are by then. A document that was kept out of AI meanwhile is left out.
+- **One that goes wrong doesn't cost the others.** The admin sees it under **Admin → Background tasks**, without its name or where it is.
+- **Never this way:** what keeps something out of AI or takes it out, a field that becomes a Secret, and an entry that is deleted for good. Those are listeners of their own, which begin at once and wait for no turn. For a document that is kept out, clearing what AI made of it goes on right after the switch has answered, with an hourly look behind it.
 
 ### Listening to Action Hooks
 
@@ -326,7 +360,7 @@ The module has no inbox of its own. `cognitive-pipeline.suggestions.ts` register
 
 - **Kind ids and choices are stored** with every suggestion and answer, so never change one.
 - **To act on an answer,** listen to Structure's `structure.suggestion.answered`, or ask for it here: the module's own `answer` only says that nothing was joined.
-- **When:** on `cognitive-pipeline.ingest.completed` (the engine's check at most once a minute for each section), and when Structure asks (`refresh`).
+- **When:** on `cognitive-pipeline.ingest.completed` (a moment later, and the engine's check once for all the documents of a section that came together, v2.2.94), and when Structure asks (`refresh`).
 - **The engine's five kinds are replaced** by each check, in the section it ran in. An empty result takes them out, so a check that failed, or that the **Proactive Insights** switch stopped, replaces nothing.
 - **Put no name in a reason.** The engine's texts have their names taken out first.
 - **An older Structure** has no inbox: nothing is suggested, and the Engine tab says an update is needed.
@@ -362,6 +396,8 @@ An entry of each attachment (v2.2.82) is the step `make-entries`, right after `f
 
 The entries a document links to, and its attachments, are filled by the step `fill-linked` (v2.2.82), the last one, in `cognitive-pipeline.linked-entries.ts`. **It runs after `cognitive-pipeline.ingest.completed`,** in the same process, so a listener to that action finds the document's own entry done, and the linked ones perhaps not yet. `populate.linked.isGoing` on the job is `true` while it goes on. A link field makes what it names in `cognitive-pipeline.entry-links.ts`, through Structure's `createNode` with `unfinished: true`. A Structure that doesn't know that option refuses an entry without its required fields, and the name is suggested.
 
+Whose entry it is, is decided in `cognitive-pipeline.what-stays.ts` (v2.2.103): by the notes of where each entry came from, so one that isn't noted as made of this document counts as there already. The engine asks before it writes a relationship (`mayConnect`, engine 2.0.12), and what isn't written is only counted. With `ask`, it is Structure's own `suggestConnection`: a pending connection that a yes makes live. Whether a value is certain is decided in `cognitive-pipeline.certain.ts`, on top of the rules of Check what we know. Fields are read through `readFields`, which gets the judge as an option: a value that isn't certain counts as not found, and comes back with `whyNot` when nothing better was. **Anything new that puts AI's reading in a field passes the judge, and anything new that writes on an entry a document names asks whose it is first.**
+
 What connects two entries (v2.2.30) is the step `compare`, in `cognitive-pipeline.compare.ts`, called **Find & connect** on the canvas. The older step `find-connect`, `config.findConnect` and its operation are gone since v2.2.82; `findConnect` on a job from before stays. The settings are one row, `compare`. Who an entry is compared with comes from three searches: by meaning, by what it is connected with, and by date, 150 at most, all in its own primary scope. Those it is connected with already are left out, but for the connection types with `connected: true` in the settings (v2.2.58): `connectedBy` says by which types, and `isLookedFor` which may still be asked about. `alike()` makes the number, and the Engine tab has the same sum, so a dial can be moved without asking the server. The connection is made with `suggestConnection` or, by itself, with the origin `discovered`, and its `data` has `alike` (0 to 100) and `by` (what each thing gave, 0 to 1, `null` when it couldn't be said). `result.compared` on the job has the counts.
 
 What AI may add (v2.2.29) is the step `new-entries`, in `cognitive-pipeline.new-entries.ts`. The engine is told what it may add (`newEntities`), and what it hands back in `notAdded` stays in `ctx.notAdded`: these are names from the content, so they never go on the job. A suggestion has the name in its title and its payload, in Structure. `result.newEntries` on the job has the counts, and a key for each one suggested, a SHA-256 of the person, the primary scope, the node type and the name. An answer finds the entries that mentioned it by that key.
@@ -381,17 +417,16 @@ Cognitive Pipeline itself listens to these hooks from other modules:
 | Hook | Handler ID | Behaviour |
 |------|-----------|-----------|
 | `structure.node.created`, `.updated`, `.restored`, `.merged`, `.duplicated`, `structure.nodes.bulkCreated` | `cognitive-pipeline-entry-embedding` | Looks at that person's entries at the next sweep, while **Embed entries** is on (v2.2.13) |
-| `structure.node.deleted` | `cognitive-pipeline-entry-embedding` | The entry is counted no more (v2.2.13) |
 | `structure.node.keepOutOfAiChanged` | `cognitive-pipeline-kept-out-entries` | What AI made of the documents of the entries that are kept out now is moved to Deleted (v2.2.54). A changed condition or switch is found by an hourly look, once it is an hour old, since Structure doesn't name the entries then |
-| The same hooks, and `structure.node.deleted` | `cognitive-pipeline-entry-meaning`, `cognitive-pipeline-entry-compare` | Gives an entry somebody added or changed its turn for its Meaning (v2.2.46) and for comparing (v2.2.47), while an admin has that on |
+| The hooks of the first row | `cognitive-pipeline-entry-meaning`, `cognitive-pipeline-entry-compare` | Gives an entry somebody added or changed its turn for its Meaning (v2.2.46) and for comparing (v2.2.47), while an admin has that on |
 | `structure.node.valuesEncrypted` | `cognitive-pipeline-entry-embedding` | A field became a Secret: the entries named are embedded again without the value (v2.2.14) |
 | `communications.reading.changed` | `cognitive-pipeline-message-reading` | Goes over that person's texts and emails at the next sweep: reads what is new, forgets what went or is kept out of AI (v2.2.18) |
 | `documents.document.aiHidden`, `documents.document.aiAllowed`, `documents.document.deleted` | `cognitive-pipeline-kept-out-documents` | Asks Document Management about that document. Kept out of AI: what AI made of it is cleared (v2.2.72). Let in again: the jobs no longer say it is kept out. It is done after Document Management has gone on, and an hourly look finds what was missed, both ways |
-| `documents.document.uploaded` | `cognitive-pipeline-auto-ingest` | Queues an auto-ingest for a source that opts in, filed into the section of the event's `nodeId` (checked through Structure first) |
+| `documents.document.uploaded` | `cognitive-pipeline.put-in-documents` | Takes the file in for a source that opts in, filed into the section of the entry it was put on, which is read through Structure first. It is done [a moment later](#what-follows-a-moment-later-v2294) |
 
-Internally, the RSS poller also subscribes (async) to the module's own `cognitive-pipeline.source.created` / `source.updated` / `source.deleted` hooks to start, reconfigure, or stop feed polling as sources change — no app restart required.
+A source that is added or changed has its feeds checked [a moment later](#what-follows-a-moment-later-v2294). No app restart is needed.
 
-The same three source hooks also drive **Document Management upload folders**. Each source has an admin-configurable **Upload folder** on the Upload node in the pipeline canvas (config path `acquisition.uploadFolder`). That one setting decides where the source's files land in storage everywhere:
+The source hooks `cognitive-pipeline.source.created`, `source.updated` and `source.deleted` also drive **Document Management upload folders**. Each source has an admin-configurable **Upload folder** on the Upload node in the pipeline canvas (config path `acquisition.uploadFolder`). That one setting decides where the source's files land in storage everywhere:
 
 - **cognitive-pipeline's own ingest uploads** (the ingest form and the backend upload path) are stored in the configured folder, falling back to the default `Ingested/` when it is blank.
 - **files uploaded to the source's node through Document Management directly** — when [Document Management](/document-management/) is installed, Cognitive Pipeline registers the *configured* folder to Document Management's `nodeUploadLocationRegistry` (its server-side analog of Structure's node-tab registry) for that source's node type (`nodeType === source.slug`), so a direct upload defaults into the same place. A **blank** folder registers nothing, so the module never invents a folder the admin did not choose.
@@ -403,8 +438,10 @@ The handler above deliberately **retains** ingest jobs when a Structure node is 
 
 - Cognitive Pipeline ships a `security.registration.ts` manifest (`securityRegistry.register` declaring the module's data categories) **and** an `owned` account-erasure deletion handler that hard-deletes the subject's `cog_ingest_source` / `cog_ingest_job` / `cog_ingest_config` / `cog_ingest_mapping` / `cog_ingest_rss_entry` rows plus the engine's `cog_working_memory_event` / `cog_processing_log` / `cog_intelligence_log` / `cog_intelligence_discovery` rows (the engine's records are `structure_node` rows, erased by Structure's own handler) — so it **participates** in the foundation's [deletion cascade](/starter-template/security-feature/#deletion-cascade).
 - Node deletion and account deletion are therefore intentionally different: a removed Structure node leaves its ingest history intact, while account erasure purges all of the user's cognitive-pipeline and engine data.
-- From v2.2.13 the handler also erases `cog_ingest_entry_embedding` rows, from v2.2.18 `cog_ingest_message_piece` rows, from v2.2.46 `cog_ingest_entry_meaning` rows, from v2.2.47 `cog_ingest_entry_compare` rows, from v2.2.51 `cog_ingest_origin` rows, and from v2.2.63 `cog_ingest_outline` rows.
+- From v2.2.13 the handler also erases `cog_ingest_entry_embedding` rows, from v2.2.18 `cog_ingest_message_piece` rows, from v2.2.46 `cog_ingest_entry_meaning` rows, from v2.2.47 `cog_ingest_entry_compare` rows, from v2.2.51 `cog_ingest_origin` rows, from v2.2.63 `cog_ingest_outline` rows, from v2.2.104 `cog_ingest_draft` rows, and from v2.2.106 `cog_ingest_reading` rows.
 - **What is where in a long document** (`cog_ingest_outline`, v2.2.63) goes with its entry on `structure.node.purged`, and earlier when AI may not read the document any more: the entry is kept out of AI, or one made from the document's words, or the one it was uploaded on. While the person's records are on hold it stays, and the hourly look takes it after that.
+- **A draft that waits** (`cog_ingest_draft`, v2.2.104) holds a document's text. It goes when its run is over, when it waited too long (looked at once an hour), and when the document, or the entry it is for, is kept out of AI. Its values for a field that becomes a Secret are taken out.
+- **What was read of a document** (`cog_ingest_reading`, v2.2.106) holds its words, for as many days as the source says after it was last used. It goes at once when Document Management says that the document is kept out of AI, is opened again or is deleted, and the hourly look takes what that missed: it asks `getDocument`, and a document that is gone or in the Trash counts as deleted. Nothing is kept of a document that is kept out of AI or deleted, or while that can't be told. The name of the file isn't kept with it. While the person's records are on hold it stays.
 - **What is noted of an entry** (`cog_ingest_origin`, v2.2.51) follows it too: it stays while the entry is in Structure's bin, and goes on `structure.node.purged`, unless the person's records are on hold. On `structure.node.valuesEncrypted` the fingerprints and the words go, because either could give a Secret away. That names the entries that held a value, so the module also looks for itself, when a node type or a field template is changed or imported and once an hour (v2.2.53): a field that was empty can have words here. The words (`words`, v2.2.53) are what a document or a page says there, never a message, and they are in the export.
 - From v2.1.2 the handler also erases `cog_ingest_suggestion`, `cog_ingest_ontology_proposal` and `cog_ingest_ai_op` rows (the last was missed before), and deleting a source takes its mappings and feed entries with it: they carry no owner of their own, so left behind no later erasure could find them.
 </Aside>

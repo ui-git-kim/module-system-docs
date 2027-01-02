@@ -3,7 +3,7 @@ title: Registry Reference
 description: Complete reference for all registries in the starter template
 ---
 
-import { Tabs, TabItem, Aside, Card, CardGrid } from '@astrojs/starlight/components';
+import { Tabs, TabItem, Aside, Badge, Card, CardGrid } from '@astrojs/starlight/components';
 
 The starter template provides a comprehensive set of registries for extending your application. This page documents every registry, its API, and usage patterns.
 
@@ -560,7 +560,7 @@ notificationPreferencesRegistry.register({
 
 ### Language Options Registry
 
-Add language options to the Preferences page.
+Every language the browser knows is on the Preferences page already (v2.23.8). Register one to put it near the top, or for a language the browser doesn't know.
 
 ```typescript
 import { languageOptionsRegistry } from '@/config/language-options.registry';
@@ -1113,6 +1113,9 @@ interface RouteConfig {
                              // (bytes, or a string like '32mb'). Parsed after
                              // auth AND `middleware`. Default: unset (see
                              // "Request bodies" below).
+  bodyTimeLimitMs?: number;  // v2.23.7 — how long a body may take to arrive
+                             // here, in ms, at most an hour. Default: the
+                             // server's own limit (REQUEST_TIMEOUT).
 }
 ```
 
@@ -1204,6 +1207,24 @@ routeRegistry.register({
 <Aside type="caution">
 With `bodyLimit` set, the route's `middleware` runs **before** the body is read, so it sees no `req.body`. Without `bodyLimit`, an authed route's middleware sees the body as before.
 </Aside>
+
+#### Big uploads on a slow connection
+
+<Badge text="v2.23.7" variant="tip" /> Every request has to arrive within `REQUEST_TIMEOUT` (30 seconds to begin with). At 20 Mbps that is about 75 MB, so a big file on an ordinary connection is cut off. A route that takes one asks for longer:
+
+```typescript
+routeRegistry.register({
+  path: '/documents/upload',        // the upload alone, not the whole feature
+  router: uploadRoutes,
+  feature: 'documents',
+  bodyTimeLimitMs: 30 * 60_000,     // half an hour; an hour is the most
+});
+```
+
+- **Only for people who are signed in.** Until the sign-in check has let a request in, it has the usual time. `registerPublic` has no such setting.
+- **The most specific route decides**, as with `bodyLimit`. The time is counted from when the request began.
+- **What takes too long is answered with 408.**
+- **What stands in front of the app has limits of its own.** Cloudflare, for one, takes only so many megabytes in one request, depending on the plan. For files of any size, upload in parts or straight to the file store.
 
 ---
 
@@ -1653,6 +1674,22 @@ supportRegistry.register({
 
 ---
 
+## supportKeeperRegistry (backend)
+
+Added in v2.23.11. A module that keeps the messages people send with the Support page's contact form, so that an admin can answer them in the app. With none registered, or none switched on, each message is emailed and the app keeps no copy.
+
+```typescript
+supportKeeperRegistry.register({
+  id: 'tasks.tickets', moduleId: 'tasks', label: 'Tickets', adminUrl: '/admin/tickets',
+  isOn: () => settings.tickets,
+  keep: async (message) => ({ url: `/support/tickets/${(await saveTicket(message)).id}` }),
+});
+```
+
+The fields, what the starter does when a module fails, and what a module takes on with the messages are in [When a module keeps the messages](/starter-template/help-feature/#when-a-module-keeps-the-messages).
+
+---
+
 ## securityStatementRegistry (backend)
 
 Added in v2.20.0, with a new shape in v2.21.0. What each module adds to the app's one-page [Security Statement](/starter-template/help-feature/#the-security-statement): the plain **label** people see, and **answers** to a short list of questions. The starter writes every word of the page, so a module never registers a sentence. Exported by the security feature; register through a guarded dynamic import so an older starter skips it.
@@ -1714,58 +1751,62 @@ The module keeps the value and applies it at once; the change goes on the record
 
 > For a comprehensive guide to filters and actions, see [Filter & Action Hooks](/starter-template/hooks/).
 
-Transform data at hook points. Filters run in a pipeline where each filter receives the output of the previous one.
+Transform data at hook points. Filters run in a pipeline where each filter receives the output of the previous one. A filter runs only where something applies it: the starter applies the ones in `config/hooks.catalog.ts` (`CoreFilters`), and a module applies its own.
 
 <Tabs>
   <TabItem label="Frontend">
 ```typescript
 import { filterRegistry } from '@/config/filter.registry';
 
-// Transform user display name
+// Put an item's number in front of the title that My Feature shows
 filterRegistry.register(
-  'user.displayName',        // Hook name
-  'titles-module',           // Unique ID
-  (name, ctx) => {           // Transform function
-    return ctx.user.title ? `${ctx.user.title} ${name}` : name;
+  'my-feature.item.title',     // Hook name
+  'my-module.numbered-title',  // Unique ID for this filter
+  (title: string, ctx: { item: Item }) => {  // Transform function
+    return ctx.item.number ? `${ctx.item.number} ${title}` : title;
   },
-  5  // Order (lower = earlier)
+  5  // Order (lower = earlier in pipeline)
 );
 
-// Apply filters
-const displayName = filterRegistry.apply(
-  'user.displayName',
-  user.name,
-  { user }
+// Apply filters: in My Feature, where the title is shown
+const title = filterRegistry.apply(
+  'my-feature.item.title',
+  item.title,
+  { item }
 );
 ```
   </TabItem>
   <TabItem label="Backend">
 ```typescript
 import { filterRegistry } from '../../config/filter.registry.js';
+import type { SignupDecision, SignupDecisionContext } from '../auth-webhooks/index.js';
+import type { EmailMessage } from '../email/index.js';
 
-// Synchronous filter
-filterRegistry.register(
-  'api.user.profile.response',
-  'privacy-module',
-  (profile) => ({ ...profile, email: maskEmail(profile.email) }),
-  20  // Run late
+// Sync filter: give an email that has no reply address one
+filterRegistry.register<EmailMessage>(
+  'email.outbound',
+  'my-feature.reply-to',
+  (email) => ({ ...email, replyTo: email.replyTo ?? 'help@example.com' }),
+  20
 );
 
-// Async filter (for DB lookups, external calls)
-filterRegistry.registerAsync(
-  'api.user.profile.response',
-  'enrichment-module',
-  async (profile, ctx) => {
-    const stats = await statsService.getUserStats(profile.id);
-    return { ...profile, stats };
+// Async filter (for database lookups or external calls): let somebody who was
+// invited sign up, also when sign-ups are closed
+filterRegistry.registerAsync<SignupDecision, SignupDecisionContext>(
+  'auth.signupDecision',
+  'my-feature.invited',
+  async (decision, ctx) => {
+    if (decision.allowed || !ctx.email) return decision;
+    const isInvited = await invites.hasOpenInvite(ctx.email);
+    return isInvited ? { allowed: true, decidedBy: 'my-feature' } : decision;
   }
 );
 
-// Apply all filters (sync + async)
-const response = await filterRegistry.applyAll(
-  'api.user.profile.response',
-  profileData,
-  { req }
+// Apply all filters (sync + async) of a hook of your own
+const view = await filterRegistry.applyAll(
+  'my-feature.item.view',
+  item,
+  { userId }
 );
 ```
   </TabItem>
@@ -1775,14 +1816,10 @@ const response = await filterRegistry.applyAll(
 
 | Pattern | Examples |
 |---------|----------|
-| Frontend: `user.{property}` | `user.displayName`, `user.avatarUrl` |
-| Frontend: `dashboard.{element}` | `dashboard.widgets`, `dashboard.layout` |
-| Frontend: `nav.{section}.items` | `nav.main.items`, `nav.user.items` |
-| Backend: `api.{feature}.{action}.response` | `api.user.profile.response` |
-| Backend: `api.{feature}.{action}.request` | `api.user.update.request` |
-| Backend: `service.{feature}.{method}` | `service.user.getProfile` |
-| Backend: `{entity}.{direction}` (message pipelines) | `email.outbound`, `authEmail.outbound` |
-| Backend: `{domain}.{decision}` (v2.15.0; the value is the decision) | `auth.signupDecision`, `auth.emailTypeEnabled` |
+| Frontend: `{feature}.{what}` | `theme.cssVariables`, the one the starter applies there ([Theme Utilities](/starter-template/theme/)) |
+| Backend: `{entity}.{direction}` (something on its way) | `email.outbound` — an outgoing [email message](/starter-template/email-feature/#hooks); `authEmail.outbound` — a rendered Neon Auth email (v2.15.0) |
+| Backend: `{domain}.{decision}` (a decision modules may change; the value **is** the decision) | `auth.signupDecision`, `auth.emailTypeEnabled` (v2.15.0) |
+| Either side: `{module-id}.{entity}.{what}` | `my-feature.item.title`, a filter that module applies itself |
 
 **Methods:**
 
@@ -1812,40 +1849,43 @@ Execute side effects at hook points. Unlike filters, actions don't transform dat
   <TabItem label="Frontend">
 ```typescript
 import { actionRegistry } from '@/config/action.registry';
+import type { CoreHookContexts } from '@/config/hooks.catalog';
 
-// Analytics tracking
-actionRegistry.addAction('user.loggedIn', 'analytics', (ctx) => {
-  trackEvent('login', { userId: ctx.user.id });
+// Redraw a chart when the theme's colours change
+actionRegistry.addAction('theme.changed', 'my-feature.redraw-chart', (ctx: CoreHookContexts['theme.changed']) => {
+  redrawChart(ctx.variables);
 });
 
-// Show notification
-actionRegistry.addAction('settings.saved', 'notifications', (ctx) => {
-  showToast('Settings saved successfully');
+// Listen to a hook that another module fires itself
+actionRegistry.addAction('my-feature.item.opened', 'my-module.recent', (ctx: { itemId: string }) => {
+  rememberOpened(ctx.itemId);
 });
 
-// Execute all actions for a hook
-actionRegistry.doAction('user.loggedIn', { user, method: 'email' });
+// Execute all actions for a hook of your own
+actionRegistry.doAction('my-feature.item.opened', { itemId });
 ```
   </TabItem>
   <TabItem label="Backend">
 ```typescript
 import { actionRegistry } from '../../config/action.registry.js';
+import type { CoreHookContexts } from '../../config/hooks.catalog.js';
 
 // Sync action
-actionRegistry.addAction('user.created', 'audit', (ctx) => {
-  auditLog.record('USER_CREATED', { userId: ctx.user.id });
+actionRegistry.addAction('user.created', 'my-feature.audit', (ctx: CoreHookContexts['user.created']) => {
+  auditLog.record('USER_CREATED', { userId: ctx.userId });
 });
 
-// Async action
-actionRegistry.addActionAsync('order.completed', 'email', async (ctx) => {
-  await sendOrderConfirmationEmail(ctx.order, ctx.user);
+// Async action: quick, since whoever fired the hook may wait for it.
+// Slow work goes in afterHook().
+actionRegistry.addActionAsync('user.roleUpdated', 'my-feature.permissions', async (ctx: CoreHookContexts['user.roleUpdated']) => {
+  await syncPermissions(ctx.userId, ctx.newRole);
 });
 
-// Execute all actions (sync first, then async)
-await actionRegistry.doActionAll('user.created', { user, req });
+// Execute all actions of a hook of your own (sync first, then async)
+await actionRegistry.doActionAll('my-feature.item.created', { itemId, userId });
 
 // Execute async actions in parallel (for independent operations)
-await actionRegistry.doActionParallel('notifications.send', { notifications });
+await actionRegistry.doActionParallel('my-feature.items.imported', { itemIds, userId });
 ```
   </TabItem>
 </Tabs>
@@ -1854,11 +1894,12 @@ await actionRegistry.doActionParallel('notifications.send', { notifications });
 
 | Pattern | Examples |
 |---------|----------|
-| `{entity}.{event}` | `user.loggedIn`, `user.loggedOut`, `user.created` |
-| `{feature}.{action}` | `settings.saved`, `theme.changed` |
-| `{component}.{lifecycle}` | `dashboard.mounted`, `modal.opened` |
-| `before:{action}` | `before:save`, `before:delete` |
-| `after:{action}` | `after:save`, `after:delete` |
+| Frontend: `{feature}.{event}` | `theme.changed`, the one the starter fires there |
+| Backend: `{entity}.{event}` | `user.created`, `email.sent`, `auth.signedIn` |
+| Backend: `error:{type}` | `error:unhandled` |
+| Either side: `{module-id}.{entity}.{event}` | `my-feature.item.created`, which that module fires itself |
+
+[Every hook the starter fires](/starter-template/hooks/#available-backend-hooks) is in `config/hooks.catalog.ts`. A name that isn't there, and that no module fires, never comes.
 
 **Methods:**
 
@@ -1955,6 +1996,7 @@ When the app imports the feature (in `main.tsx` or `app.ts`), registrations happ
 | `backgroundTasksRegistry` | The kinds of work the Background tasks list shows (v2.23.0) | Custom |
 | `keepTimesRegistry` | The kinds of things an admin can set a keeping time for (v2.22.8) | BaseRegistry |
 | `supportRegistry` | Help articles, categories and merge fields (v2.17.0) | Custom |
+| `supportKeeperRegistry` | A module that keeps the contact form's messages (v2.23.11) | BaseRegistry |
 | `securitySettingsRegistry` | A module's own security setting on the admin Security page (v2.21.0) | BaseRegistry |
 | `securityStatementRegistry` | Each module's label and answers for the Security Statement (v2.20.0, new shape in v2.21.0) | BaseRegistry |
 | `connectionsRegistry` | Outside services and what each module needs from them (v2.18.0) | Custom |

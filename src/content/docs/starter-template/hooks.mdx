@@ -18,7 +18,7 @@ Both are available on frontend and backend. The action registry is identical on 
 | **Purpose** | Transform data | Run side effects |
 | **Returns** | Modified value (same type) | Nothing |
 | **Pipeline** | Each filter receives previous output | Independent execution |
-| **Example** | Modify a user's display name | Send an email after user creation |
+| **Example** | Give every email a reply address | Send an email after user creation |
 
 ## A hook only says that something happened
 
@@ -72,6 +72,8 @@ A module that must run on older starters looks for it first: `serviceRegistry.ge
 
 Filters let modules transform data at defined hook points. Each filter receives the output of the previous filter, creating a pipeline.
 
+A filter runs only where something **applies** it. The starter applies [four on the backend and one on the frontend](#the-typed-hook-catalogue-v1570), and a module can apply filters of its own. Registering for any other name does nothing, and nothing says so. No filter changes what an API answers or what goes into the database.
+
 ### Registering a Filter
 
 <Tabs>
@@ -79,12 +81,12 @@ Filters let modules transform data at defined hook points. Each filter receives 
 ```typescript
 import { filterRegistry } from '@/config/filter.registry';
 
-// Transform user display name (e.g., add title prefix)
+// Put an item's number in front of the title that My Feature shows
 filterRegistry.register(
-  'user.displayName',      // Hook name
-  'titles-module',         // Unique ID for this filter
-  (name, ctx) => {         // Transform function
-    return ctx.user.title ? `${ctx.user.title} ${name}` : name;
+  'my-feature.item.title',     // Hook name
+  'my-module.numbered-title',  // Unique ID for this filter
+  (title: string, ctx: { item: Item }) => {  // Transform function
+    return ctx.item.number ? `${ctx.item.number} ${title}` : title;
   },
   5  // Order (lower = earlier in pipeline)
 );
@@ -93,22 +95,26 @@ filterRegistry.register(
   <TabItem label="Backend">
 ```typescript
 import { filterRegistry } from '../../config/filter.registry.js';
+import type { SignupDecision, SignupDecisionContext } from '../auth-webhooks/index.js';
+import type { EmailMessage } from '../email/index.js';
 
-// Sync filter
-filterRegistry.register(
-  'api.user.profile.response',
-  'privacy-module',
-  (profile) => ({ ...profile, email: maskEmail(profile.email) }),
+// Sync filter: give an email that has no reply address one
+filterRegistry.register<EmailMessage>(
+  'email.outbound',
+  'my-feature.reply-to',
+  (email) => ({ ...email, replyTo: email.replyTo ?? 'help@example.com' }),
   20
 );
 
-// Async filter (for database lookups or external calls)
-filterRegistry.registerAsync(
-  'api.user.profile.response',
-  'enrichment-module',
-  async (profile, ctx) => {
-    const stats = await statsService.getUserStats(profile.id);
-    return { ...profile, stats };
+// Async filter (for database lookups or external calls): let somebody who was
+// invited sign up, also when sign-ups are closed
+filterRegistry.registerAsync<SignupDecision, SignupDecisionContext>(
+  'auth.signupDecision',
+  'my-feature.invited',
+  async (decision, ctx) => {
+    if (decision.allowed || !ctx.email) return decision;
+    const isInvited = await invites.hasOpenInvite(ctx.email);
+    return isInvited ? { allowed: true, decidedBy: 'my-feature' } : decision;
   }
 );
 ```
@@ -117,27 +123,29 @@ filterRegistry.registerAsync(
 
 ### Applying Filters
 
+This is how a module lets others change something of its own.
+
 <Tabs>
   <TabItem label="Frontend">
 ```typescript
-// In a component or utility
-const displayName = filterRegistry.apply(
-  'user.displayName',
-  user.name,
-  { user }  // Optional context passed to all filters
+// In My Feature, where the title is shown
+const title = filterRegistry.apply(
+  'my-feature.item.title',
+  item.title,
+  { item }  // Optional context passed to all filters
 );
 ```
   </TabItem>
   <TabItem label="Backend">
 ```typescript
 // Sync only
-const result = filterRegistry.apply('hook.name', value, context);
+const view = filterRegistry.apply('my-feature.item.view', item, { userId });
 
 // Async only
-const result = await filterRegistry.applyAsync('hook.name', value, context);
+const view = await filterRegistry.applyAsync('my-feature.item.view', item, { userId });
 
 // All filters (sync first, then async)
-const result = await filterRegistry.applyAll('hook.name', value, context);
+const view = await filterRegistry.applyAll('my-feature.item.view', item, { userId });
 ```
   </TabItem>
 </Tabs>
@@ -173,13 +181,14 @@ const result = await filterRegistry.applyAll('hook.name', value, context);
 
 | Pattern | Examples |
 |---------|----------|
-| Frontend: `user.{property}` | `user.displayName`, `user.avatarUrl` |
-| Frontend: `dashboard.{element}` | `dashboard.widgets` |
-| Frontend: `theme.cssVariables` | CSS variable injection |
-| Backend: `api.{feature}.{action}.response` | `api.user.profile.response` |
-| Backend: `api.{feature}.{action}.request` | `api.user.update.request` |
-| Backend: `{entity}.{direction}` (message pipelines) | `email.outbound` — transform an outgoing [email message](/starter-template/email-feature/#hooks); `authEmail.outbound` — a rendered Neon Auth email (v2.15.0) |
+| Frontend: `{feature}.{what}` | `theme.cssVariables`, the one the starter applies there ([Theme Utilities](/starter-template/theme/)) |
+| Backend: `{entity}.{direction}` (something on its way) | `email.outbound` — an outgoing [email message](/starter-template/email-feature/#hooks); `authEmail.outbound` — a rendered Neon Auth email (v2.15.0) |
 | Backend: `{domain}.{decision}` (a decision modules may change; the value **is** the decision) | `auth.signupDecision`, `auth.emailTypeEnabled` (v2.15.0) |
+| Either side: `{module-id}.{entity}.{what}` | `my-feature.item.title`, a filter that module applies itself |
+
+<Aside type="caution" title="Hooks that never were">
+Until v2.23.3 this page also named `user.*`, `dashboard.*` and `api.*` filters, and a "signed in" hook on the frontend. The starter has never fired any of them, so code that copied those examples never runs. Signing in is `auth.signedIn`, on the backend.
+</Aside>
 
 ---
 
@@ -193,31 +202,33 @@ Actions let modules run side effects at defined hook points. Unlike filters, act
   <TabItem label="Frontend">
 ```typescript
 import { actionRegistry } from '@/config/action.registry';
+import type { CoreHookContexts } from '@/config/hooks.catalog';
 
-// Analytics tracking when user logs in
-actionRegistry.addAction('user.loggedIn', 'analytics', (ctx) => {
-  trackEvent('login', { userId: ctx.user.id });
+// Redraw a chart when the theme's colours change
+actionRegistry.addAction('theme.changed', 'my-feature.redraw-chart', (ctx: CoreHookContexts['theme.changed']) => {
+  redrawChart(ctx.variables);
 });
 
-// Show toast when settings are saved
-actionRegistry.addAction('settings.saved', 'notifications', (ctx) => {
-  showToast('Settings saved successfully');
+// Listen to a hook that another module fires itself
+actionRegistry.addAction('my-feature.item.opened', 'my-module.recent', (ctx: { itemId: string }) => {
+  rememberOpened(ctx.itemId);
 });
 ```
   </TabItem>
   <TabItem label="Backend">
 ```typescript
 import { actionRegistry } from '../../config/action.registry.js';
+import type { CoreHookContexts } from '../../config/hooks.catalog.js';
 import { afterHook } from '../jobs/index.js';
 
 // Sync action (fire-and-forget)
-actionRegistry.addAction('user.created', 'audit', (ctx) => {
+actionRegistry.addAction('user.created', 'my-feature.audit', (ctx: CoreHookContexts['user.created']) => {
   auditLog.record('USER_CREATED', { userId: ctx.userId });
 });
 
 // Async action (awaited when using doActionAll): the new user's first
 // screen waits for it, so only what must be there by then.
-actionRegistry.addActionAsync('user.created', 'my-feature.settings', async (ctx) => {
+actionRegistry.addActionAsync('user.created', 'my-feature.settings', async (ctx: CoreHookContexts['user.created']) => {
   await prisma.myFeatureSettings.create({ data: { userId: ctx.userId } });
 });
 
@@ -234,31 +245,33 @@ afterHook('user.created', 'my-feature.welcome-email', {
 
 ### Firing Actions
 
+A module fires hooks of its own, named after itself. The starter's are the starter's to fire.
+
 <Tabs>
   <TabItem label="Frontend">
 ```typescript
 // Fire all sync actions
-actionRegistry.doAction('user.loggedIn', { user, method: 'email' });
+actionRegistry.doAction('my-feature.item.opened', { itemId });
 
 // The frontend registry also supports async actions
-await actionRegistry.doActionAll('user.loggedIn', { user, method: 'email' });
+await actionRegistry.doActionAll('my-feature.item.opened', { itemId });
 ```
   </TabItem>
   <TabItem label="Backend">
 ```typescript
 // All actions (sync first, then async sequentially) — the right default
 // for hooks modules subscribe to
-await actionRegistry.doActionAll('user.created', { userId, email, role });
+await actionRegistry.doActionAll('my-feature.item.created', { itemId, userId });
 
 // Fire-and-forget from a sync context: sync handlers run inline, async
 // handlers run in parallel in the background (errors caught internally)
-void actionRegistry.doActionParallel('notifications.send', { items });
+void actionRegistry.doActionParallel('my-feature.items.imported', { itemIds, userId });
 
 // Sync pool only — dev-warns if async handlers would be skipped
-actionRegistry.doAction('cache.invalidated', { keys });
+actionRegistry.doAction('my-feature.cache.cleared', { keys });
 
 // Async pool only (sequential) — dev-warns if sync handlers would be skipped
-await actionRegistry.doActionAsync('user.created', { userId, email });
+await actionRegistry.doActionAsync('my-feature.item.created', { itemId, userId });
 ```
   </TabItem>
 </Tabs>
@@ -306,6 +319,21 @@ import { CoreHooks, type CoreHookContexts } from '@/config/hooks.catalog';
 ```
 
 The string **values** are the contract (they never change outside the deprecation cycle); the constants are conveniences — plain string hook names keep working forever. Each entry's JSDoc names the dispatch semantics and the emitting call site.
+
+The frontend's lists the filter it applies too, `theme.cssVariables` (v2.23.3).
+
+**The browser has an `auth.signedOut` of its own** (v2.23.6, `CoreHooks.authSignedOut`), so a module can drop what it keeps in memory for a person:
+
+```typescript
+import { actionRegistry } from '@/config/action.registry';
+import { CoreHooks, type CoreHookContexts } from '@/config/hooks.catalog';
+
+actionRegistry.addAction(CoreHooks.authSignedOut, 'my-module.forget', (_ctx: CoreHookContexts['auth.signedOut']) => {
+  forgetDrafts();
+});
+```
+
+It runs when somebody signs out in this tab, and before the app is drawn for somebody else. `userId` is `null` when the tab never showed them the app. It can run twice for one person, so a listener only forgets: it asks the server for nothing. The cached data, the step-up grant and the messages on screen are cleared by the app itself. For what the **server** should do, listen to the backend's `auth.signedOut`.
 
 Since v2.15.0 the backend catalogue also lists the **filters** the template applies: `CoreFilters` (names), `CoreFilterValues` (the value each one transforms) and `CoreFilterContexts` (its context), for `email.outbound`, `authEmail.outbound`, `auth.signupDecision` and `auth.emailTypeEnabled`:
 
@@ -455,7 +483,7 @@ filterRegistry.registerAsync<SignupDecision, SignupDecisionContext>(
 
 ### Frontend Hooks
 
-The frontend action registry currently fires the `theme.changed` hook via `void doActionParallel` — async subscribers run fire-and-forget, sync subscribers inline (see [Theme Utilities](/starter-template/theme/)). Additional frontend hooks are planned.
+The frontend action registry currently fires the `theme.changed` hook via `void doActionParallel` — async subscribers run fire-and-forget, sync subscribers inline (see [Theme Utilities](/starter-template/theme/)). The one filter applied there is `theme.cssVariables`. Everything else is fired on the backend, signing in and out included.
 
 ---
 
@@ -479,27 +507,25 @@ The default order is **50** if not specified. Lower numbers execute first.
 Here's a complete example of a module using both filters and actions:
 
 ```typescript
-// modules/analytics/hooks.registration.ts
+// backend/src/features/my-feature/hooks.registration.ts
 import { filterRegistry } from '../../config/filter.registry.js';
-import { afterHook } from '../../features/jobs/index.js';
+import type { EmailMessage } from '../email/index.js';
+import { afterHook } from '../jobs/index.js';
 
 // Track user creation (action — side effect). The call to the analytics
 // service runs in a job, so the new user's first screen doesn't wait for it.
-afterHook('user.created', 'analytics.track-sign-up', {
+afterHook('user.created', 'my-feature.track-sign-up', {
   label: 'Counting sign-ups',
   pick: ({ userId, isFirstUser }) => ({ userId, isFirstUser }),
   userId: (event) => event.userId,
   run: ([event]) => analytics.trackSignUp(event),
 });
 
-// Add analytics metadata to profile responses (filter — transforms data)
-filterRegistry.register(
-  'api.user.profile.response',
-  'analytics',
-  (profile) => ({
-    ...profile,
-    lastActiveAt: analyticsCache.getLastActive(profile.id),
-  }),
+// Give an email that has no reply address one (filter — transforms data)
+filterRegistry.register<EmailMessage>(
+  'email.outbound',
+  'my-feature.reply-to',
+  (email) => ({ ...email, replyTo: email.replyTo ?? 'help@example.com' }),
   60  // Run after core filters
 );
 ```

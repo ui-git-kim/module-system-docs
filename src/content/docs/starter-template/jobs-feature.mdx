@@ -3,7 +3,7 @@ title: Jobs Feature
 description: The foundation-owned background-jobs seam — import-time handler registration, one enqueueJob entry point, work after a hook, big work that takes turns, an in-process default, and a durable pg-boss adapter path.
 ---
 
-import { Aside, Steps } from '@astrojs/starlight/components';
+import { Aside, Badge, Steps } from '@astrojs/starlight/components';
 
 The starter ships background jobs as a **foundation feature** (`backend/src/features/jobs/`, backend only — a sibling to `auth`, `user`, `admin` and [`email`](/starter-template/email-feature/), **not a module**). It is a **seam, not a job system**: a handler registry, one `enqueueJob()` entry point, an honest in-process default, and a durable adapter that is one env key away.
 
@@ -47,6 +47,8 @@ if (!result.queued) {
   log.warn({ detail: result.detail }, 'Export not queued');
 }
 ```
+
+**A job takes nothing along from the request that asked for it** (v2.23.4): not whose it was, and not what its user allowed for that one save. What it needs to know goes in its data. With a durable runner it was always so. A sweep that its timer begins takes nothing along either. `runSweepNow()` is different: the sweep it begins is a part of whoever calls it, big work included.
 
 Job names follow `{feature}.{job}`. Payloads must be JSON-serialisable (durable adapters round-trip them through Postgres). `EnqueueOptions` carries `delayMs`, `retryLimit` (honoured by durable adapters; the inline runner runs once), the durable-adapter retry-spacing knobs `retryDelaySeconds` (seconds before the first retry) and `retryBackoff` (exponential backoff between retries, defaulting to `true` whenever `retryLimit > 0`), and `tenantId` (audit context for failure logs).
 
@@ -110,8 +112,10 @@ A sweep that works through a pile, or a module with a queue of its own, asks for
 ```typescript
 import { inTurn } from '../jobs/index.js';
 
-await inTurn({ kind: 'my-feature.import', userId, signal }, () => importOneLot(lot));
+await inTurn({ kind: 'my-feature.import', label: 'Importing files', userId, signal }, () => importOneLot(lot));
 ```
+
+**`label`** (v2.23.4) says what this kind of work does, in words, on [Admin → Background tasks](/starter-template/background-tasks/#what-the-server-is-doing). Give the same words each time, and never a title or whose it is. Without them the admin reads the `kind`. TypeScript refuses it on a starter older than v2.23.4, so ask for that version when you use it.
 
 It answers what the work answers and throws what the work throws. When `signal` is aborted while it waits, it leaves the line and throws the signal's reason. When the server stops first, it throws `TurnsClosedError`: leave the row as it was, so it is found again.
 
@@ -120,6 +124,48 @@ It can take minutes to come. Answer the request, and show the work in the [Backg
 </Aside>
 
 Big work inside big work is part of it, and takes no second place.
+
+### Work that gives its place back every few seconds
+
+<Badge text="v2.23.7" variant="tip" /> A long piece of work that keeps its place until it is done holds up everybody behind it. `takeTurns()` lets it go on in short turns, and lets the next one in between them. Write the work as a generator that says `yield` wherever it could stop for a moment:
+
+```typescript
+import { takeTurns } from '../jobs/index.js';
+
+const result = await takeTurns(
+  { kind: 'my-feature.import', label: 'Importing files', userId, signal },
+  (async function* () {
+    let imported = 0;
+    for (const file of files) {
+      await importOne(file);
+      imported += 1;
+      yield; // may stop here, and goes on when its next turn comes
+    }
+    return imported;
+  })(),
+);
+
+if (result.done) report(result.value);
+```
+
+- **A turn is ten seconds** (`turnMs` changes it). It ends at the first `yield` after that, so keep what lies between two of them short.
+- **`{ done: false }`** means that `signal` stopped it before it was finished, or that the server is stopping. What was done stays done.
+- **`const waited = yield`** says whether others had a turn meanwhile. What you read before may have changed then, so read it again.
+- **One line for the admin**, however many turns it takes.
+- **In a job, leave `bigWork` out** and call `takeTurns()` in the handler with the job's own name as the `kind`. A job with `bigWork` has a place already, and keeps it: inside other big work this goes straight on.
+- **Hold nothing open over a `yield`**, such as a transaction: the next turn can be minutes away.
+
+### Something new, begun from inside big work
+
+What big work asks for counts as a part of it, and passes everybody who waits. That is right for a step of the same work. For something new, such as a next import begun by the last step of this one, use `onItsOwn()` (v2.23.7):
+
+```typescript
+import { onItsOwn } from '../jobs/index.js';
+
+onItsOwn(() => void startNextImport(nextId)); // waits in the line like any other
+```
+
+A job from `enqueueJob()` is always on its own, so it needs this no more.
 
 ### While it is paused, and when it takes long
 
@@ -241,7 +287,7 @@ What a sweep is, and isn't:
 - **One run at a time** per sweep. A tick while one runs is skipped; `runSweepNow(name)` while one runs joins it.
 - **It pauses while the backend is idle** ([idle mode](/starter-template/data-fetching/#the-backends-idle-mode)): a tick then runs once on the next request, however many were missed, so a sweep never keeps the database compute awake.
 - **The first run comes shortly after start**, so a backend that restarts often still runs its sweeps.
-- **A run that throws is logged** and the next tick tries again. `getSweepStatus()` gives each sweep's last run and outcome. Since v2.23.2 its `lastError` is the error's kind, code and place, never its words; an error whose message is a code (`throw new Error('nothing_answered')`) has that one.
+- **A run that throws is logged**, told to the [error reports](/getting-started/error-tracking/) when it begins to fail or fails in another way (v2.23.7), and the next tick tries again. `getSweepStatus()` gives each sweep's last run and outcome. Since v2.23.2 its `lastError` is the error's kind, code and place, never its words; an error whose message is a code (`throw new Error('nothing_answered')`) has that one.
 - **At shutdown** the timers stop, a running sweep's `signal` is aborted, and the jobs drain waits for it (within the shutdown timeout).
 
 Sweeps start with `startJobRunner()` (whatever the runner does, so a broken durable adapter doesn't stop them) and stop with the jobs drain on `app.shutdown`. Timers are unref'd.
@@ -256,7 +302,8 @@ The first sweep is the service connections keep-alive (`connections.keep-alive`,
 
 **Since v2.23.2.** Every job, every sweep and all big work is counted from when the server starts: how many run, wait, went well and failed, and whether the latest one failed. An admin reads it on [Admin → Background tasks](/starter-template/background-tasks/#what-the-server-is-doing); in code it is `getWorkStatus()`.
 
-- **Give each a `label`:** what it does, in words, such as "Sending notification emails". Without one the admin reads its name in the code.
+- **Give each a `label`:** what it does, in words, such as "Sending notification emails". Jobs, sweeps and work after a hook have one, and so has `inTurn()` (v2.23.4). Without one the admin reads its name in the code.
+- **One piece of work is counted once.** A job or a sweep that calls `inTurn()` with its own name as the `kind` is one line, and counts as waiting until its turn comes (sweeps since v2.23.4). With another name, that work has a line of its own.
 - **Numbers only.** Never whose work it is or what it is about. A failure is kept as its kind, its code and its place in the code.
 - **Stopped isn't failed.** When a user stops the work, let the handler end, or throw the `signal`'s own reason from `inTurn()`. Anything else it throws counts as a failure.
 - **Paused work doesn't run:** while it is in `stepAside()` it counts neither as running nor as waiting.

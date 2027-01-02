@@ -404,21 +404,16 @@ Do NOT `import { documentManagementService } from '../../features/document-manag
 
 ### Resolving the service (soft dependency)
 
-If Document Management is optional for your module, ask `has()` first and read it with `getDynamic()`. Document Management looks for Structure the same way:
+If Document Management is optional for your module, ask for it with `getOptional()` and say which part of it you use. You get `undefined` in an app that doesn't have it. Document Management looks for Structure the same way:
 
 ```typescript
 // backend/src/features/my-feature/my-feature.service.ts
 import { serviceRegistry } from '../../config/service.registry.js';
 import type { DocumentManagementServiceInterface } from './types.js';
 
-/** Another module's service, or undefined in an app that doesn't have it. */
-function optionalService<T>(name: string): T | undefined {
-  return serviceRegistry.has(name) ? serviceRegistry.getDynamic<T>(name) : undefined;
-}
-
 export const myFeatureService = {
   async maybeAttachFiles(nodeId: string, userId: string) {
-    const docs = optionalService<DocumentManagementServiceInterface>('document-management');
+    const docs = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 
     if (!docs?.isAvailable()) {
       return [];               // degrade gracefully — module not installed
@@ -429,8 +424,10 @@ export const myFeatureService = {
 };
 ```
 
-<Aside type="caution" title="Not with get(), nor with getOptional() before starter v2.22.11">
-`serviceRegistry.get('document-management')` throws if the module is not installed — use it only when you have declared `requiredModules: ['document-management']`. `serviceRegistry.getOptional('document-management')` takes any name since starter v2.22.11. Before that it took only names that an installed module declares, so an app **without** Document Management wouldn't build (`TS2345`). `has()` and `getDynamic()` take any name on every starter. The examples on this page use the small `optionalService` above, and `DocumentManagementServiceInterface` stands for the part of the service your module uses, written in your module.
+<Aside type="caution" title="Not with get(), and always with the type">
+`serviceRegistry.get('document-management')` throws if the module is not installed — use it only when you have declared `requiredModules: ['document-management']`. Give `getOptional()` the type, as above: without it, an app **without** Document Management doesn't build. `DocumentManagementServiceInterface` stands for the part of the service your module uses, written in your module.
+
+This needs starter v2.22.11 or later. On an older one, ask `serviceRegistry.has(name)` first and read it with `serviceRegistry.getDynamic<T>(name)`.
 </Aside>
 
 ### Storage usage (v1.18.1+)
@@ -447,7 +444,7 @@ interface DocumentManagementUsage {
   generatedAt: string;              // ISO timestamp
 }
 
-const dm = optionalService<DocumentManagementServiceInterface>('document-management');
+const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 const usage = dm ? await dm.getUsage(userId) : null;
 ```
 
@@ -550,19 +547,27 @@ These hooks are emitted by the Document Management service itself, so they alway
 
 ## Structure Hook Subscriptions
 
-Document Management is a **standalone** module — Structure is optional and detected at runtime. When Structure *is* installed, the module keeps its document links and references in sync with node lifecycle events by subscribing to four Structure action hooks: `structure.node.purged`, `archived`, `restored` (v1.37.0+) and `moved`. All four are registered at priority `20` and are completely inert when Structure is absent (nothing emits the hooks).
+Document Management is a **standalone** module — Structure is optional and detected at runtime. When Structure *is* installed, the module keeps its document links and references in step with it by subscribing to Structure's hooks. They are completely inert when Structure is absent (nothing emits the hooks).
+
+Since v1.41.2 there are two ways it listens:
+
+- **At once,** with `addActionAsync`, for what must be so the moment it happens: the links of entries that are deleted permanently, and [whatever keeps a document out of AI](#keeping-documents-out-of-ai-v1320) when one entry changes.
+- **As a job that follows,** with the starter's [`afterHook`](/starter-template/hooks/#work-after-a-hook), for what may take a while. What happens together is gathered into one job, whoever made the change waits for none of it, and an admin sees the job by its name.
 
 | Subscribed hook | Context | What Document Management does |
 |-----------------|---------|-------------------------------|
-| `structure.node.purged` | `{ userId, ids, count }` | Since v1.20.0. Calls `handleNodesPurged(userId, ids, count)`: each listed entry's links are removed, each in an `unlink` version of the document by `{ kind: 'module', module: 'structure' }`. When `count` is more than `ids` lists (Structure caps it at 500), `sweepPurgedNodeLinks` asks Structure's `existingNodeIds` (v1.89.35+) which linked entries still exist and detaches the rest. Without that method it detaches nothing. Until v1.19.x this was done on `structure.node.deleted`, which now means an entry went to Structure's trash: its links stay so a restore brings them back. |
-| `structure.node.archived` | `{ userId, node }` | Calls `handleNodeArchived(node.id, userId)` — archives the node's **active** documents, each in an `archive` version by Structure (a document in the trash stays there). Since v1.37.0 a document that is also linked to an entry still in use stays as it is, and an admin can switch the whole thing off (**Archive an entry's documents with it**, on to begin with). When Structure can't say whether the other entries are archived, the document stays as it is too. |
-| `structure.node.restored` | `{ userId, node }` | Since v1.37.0. Calls `handleNodeRestored(node.id, userId)`: the documents Structure archived with the entry are active again, each in an `update` version by Structure. One that somebody has changed since stays as it is; a stay in the trash, or the app's own move of its file to a computer, is no change. |
-| `structure.node.moved` | `{ userId, node, oldParentId, newParentId }` | Calls `handleNodeMoved(node.id, userId)` — nulls `lastSyncedAt` on the linked documents so cached context is refreshed on next access. |
+| `structure.node.purged` | `{ userId, ids, count }` | **At once.** Since v1.20.0. Calls `handleNodesPurged(userId, ids, count)`: each listed entry's links are removed, each in an `unlink` version of the document by `{ kind: 'module', module: 'structure' }`. When `count` is more than `ids` lists (Structure caps it at 500), `sweepPurgedNodeLinks` asks Structure's `existingNodeIds` (v1.89.35+) which linked entries still exist and detaches the rest. Without that method it detaches nothing. Until v1.19.x this was done on `structure.node.deleted`, which now means an entry went to Structure's trash: its links stay so a restore brings them back. |
+| `structure.node.archived` | `{ userId, node }` | **As a job** (v1.41.2+; at once before). Archives the entry's **active** documents, each in an `archive` version by Structure (a document in the trash stays there). Since v1.37.0 a document that is also linked to an entry still in use stays as it is, and an admin can switch the whole thing off (**Archive an entry's documents with it**, on to begin with). When Structure can't say whether the other entries are archived, the document stays as it is too. |
+| `structure.node.restored` | `{ userId, node }` | **In the same job.** Since v1.37.0. The documents Structure archived with the entry are active again, each in an `update` version by Structure. One that somebody has changed since stays as it is; a stay in the trash, or the app's own move of its file to a computer, is no change. |
+| `structure.nodeType.updated`, `.deleted` and `.imported`, `structure.fieldTemplate.updated` and `.deleted`, `structure.config.imported` | Structure's own | **As a job.** What is kept out of AI may be another set of documents now, so everybody's are looked at again. It waits for nobody's turn. A change of a type's looks or name does nothing. |
+
+An entry that is archived and brought back before the job runs ends as it is by then: the job asks Structure how each entry is now, and goes by that.
 
 This is the relevant slice of `action.registration.ts`:
 
 ```typescript
 import { actionRegistry } from '../../config/action.registry.js';
+import { afterHook } from '../jobs/index.js';
 import { documentManagementService } from './document-management.service.js';
 
 // Remove document links when entries are deleted PERMANENTLY. Context: { userId, ids, count }
@@ -577,44 +582,24 @@ actionRegistry.addActionAsync(
   20
 );
 
-// Archive linked documents when a node is archived (unless an admin switched that
-// off, and never one also linked to an entry still in use).  Context: { userId, node }
-actionRegistry.addActionAsync(
-  'structure.node.archived',
-  'document-management-node-archived',
-  async (context) => {
-    const { userId, node } = context as { userId: string; node: { id: string } };
-    await documentManagementService.handleNodeArchived(node.id, userId);
-  },
-  20
-);
-
-// An entry came back: so do the documents that were archived because of it and
-// have not been changed since.  Context: { userId, node }
-actionRegistry.addActionAsync(
-  'structure.node.restored',
-  'document-management-node-restored',
-  async (context) => {
-    const { userId, node } = context as { userId: string; node?: { id: string } };
-    if (node?.id) await documentManagementService.handleNodeRestored(node.id, userId);
-  },
-  20
-);
-
-// Refresh cached context when a node moves parent.  Context: { userId, node, oldParentId, newParentId }
-actionRegistry.addActionAsync(
-  'structure.node.moved',
-  'document-management-node-moved',
-  async (context) => {
-    const { userId, node } = context as { userId: string; node: { id: string } };
-    await documentManagementService.handleNodeMoved(node.id, userId);
-  },
-  20
+// An entry was archived, or came back: so do its documents. A person's entries that
+// change together are one run.  Context of both: { userId, node }
+afterHook<{ userId?: string; node?: { id?: string } }, { userId: string; nodeId: string; isBack: boolean }>(
+  ['structure.node.archived', 'structure.node.restored'],
+  'document-management.archive-with-entries',
+  {
+    label: 'Archiving documents with their entries, and bringing them back',
+    // Ids only: what is picked is kept with the job.
+    pick: ({ userId, node }, hook) =>
+      userId && node?.id ? { userId, nodeId: node.id, isBack: hook === 'structure.node.restored' } : null,
+    userId: (event) => event.userId,
+    run: (events) => documentManagementService.handleNodesArchivedOrBack(events[0].userId, events),
+  }
 );
 ```
 
 <Aside type="tip" title="Soft Structure detection at the data layer too">
-Beyond these hooks, the service also asks for Structure with `optionalService('structure')` inside `linkDocument` to verify a node exists before creating a `doc_node_link`. If Structure is absent, that check is skipped and links are created without node validation. Your module gets the same graceful-degradation behaviour for free if you follow the pattern above.
+Beyond these hooks, the service also asks for Structure with `serviceRegistry.getOptional()` inside `linkDocument` to verify a node exists before creating a `doc_node_link`. If Structure is absent, that check is skipped and links are created without node validation. Your module gets the same graceful-degradation behaviour for free if you follow the pattern above.
 </Aside>
 
 ### Linking into an isolation section (v1.18.2+)
@@ -1007,7 +992,7 @@ export {};
 **2. Ask, switch your AI off for the run, then read:**
 
 ```typescript
-const dm = optionalService<DocumentManagementServiceInterface>('document-management');
+const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 // For this document: true when nothing keeps it out, or an admin allows your module what does.
 // Throws 503 (ai_state_unknown) when that can't be told right now: try again later.
 if (!(await dm.mayReadWithoutAi('my-module', { ownerId, documentId }))) return;   // kept out of AI, and not allowed: stop here
@@ -1063,7 +1048,7 @@ A list reads as its first item, so a later "several files" option can store an a
 A module with a button on the same card (AI Chat's **Chat PDF**, AI Core's **Summary**) reads the file through the service, with the same rules as a person opening it:
 
 ```typescript
-const dm = optionalService<DocumentManagementServiceInterface>('document-management');
+const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 if (dm) {
   // With no fieldId: the type's first Document field that holds a file.
   // NotFoundError when viewerId may not open it; 403 kept_out_of_ai when it is kept out of AI.
@@ -1109,7 +1094,8 @@ Outside of Structure, Document Management registers itself with the standard sta
 | `serviceRegistry.register` (backend) | `'document-management'` → `documentManagementService` |
 | `usageRegistry.register` (backend) | `moduleId: document-management`, `label: Documents` (v1.36.0): the account page's Storage card |
 | `timestampStores.register` (backend) | `moduleId: document-management`, `label: Documents`: the versions waiting for an independent timestamp, for the app's one timestamp service |
-| `registerSweep` (backend) | `document-management.upkeep` (v1.36.0): the module's daily clean-up |
+| `registerSweep` (backend) | `document-management.upkeep` (v1.36.0), **Daily tidy-up of documents** to an admin (v1.41.2): the module's daily clean-up |
+| `registerJobHandler` and `afterHook` (backend) | v1.41.2: `document-management.clear-previews`, `.archive-with-entries`, `.check-kept-out` and `.delete-kept-out-copies`. What each is to an admin: [Work in the background](/document-management/usage/#work-in-the-background-v1412) |
 | `keepTimesRegistry.register` (backend) | `id: document-management.documents`, `label: Documents`, `hasTrash: true` (v1.40.0): the row where an admin says how long documents [have to be kept](/document-management/history/#documents-that-have-to-be-kept-v1400) |
 
 ```typescript
@@ -1263,7 +1249,7 @@ Document Management passes `nodeId` through **without checking it**. Over HTTP i
 actionRegistry.addActionAsync('documents.document.uploaded', 'my-module-file-under-node', async (ctx) => {
   const { userId, nodeId } = ctx as { userId: string; nodeId: string | null };
   if (!nodeId) return;
-  const structure = optionalService<{ getNode?: (id: string, userId: string, options?: { isSystem?: boolean; includeChildren?: boolean }) => Promise<unknown> }>('structure');
+  const structure = serviceRegistry.getOptional<{ getNode?: (id: string, userId: string, options?: { isSystem?: boolean; includeChildren?: boolean }) => Promise<unknown> }>('structure');
   const node = await structure?.getNode?.(nodeId, userId, { isSystem: true, includeChildren: false }).catch(() => null);
   if (!node) return; // not the user's node (or Structure absent): ignore the claim
   // ...file the derived records in that node's isolation section
@@ -1373,7 +1359,7 @@ It wraps the module's own `useUpload` / `useUploadToDefault` hooks and reports t
 | `nodeId` | `string?` | The Structure node the upload is for. With no `folder`, the file goes in the upload folder set for the node's type. Not used with `providerId`. It doesn't link the file to the node: do that with the `documentId`. |
 | `reference` | `boolean?` | v1.18.3+. Make each upload a document of its own: `onUploaded` always gets a `documentId`, new for every upload, and no file is replaced (v1.18.4+). Applies to default-provider uploads. Not used with `providerId` or `global`. |
 | `global` | `boolean?` | Upload a [global file](#global-uploads-admin) instead. For admins only: the server refuses anyone else. Not used with `providerId`. |
-| `multiple` | `boolean?` | Let the person choose several files at once (default `false`). They upload one after another and stop at the first failure. The admin's **Max files per upload** is the most at a time. |
+| `multiple` | `boolean?` | Let the person choose several files at once (default `false`). They upload one after another. One that is refused doesn't stop the rest, and can be tried again (v1.38.0+). The admin's **Max files per upload** is the most at a time. |
 | `showLimit` | `boolean?` | Show the size limit under the button, as "Up to 50 MB" (default `false`). It is always in the button's tooltip. |
 | `label` | `string?` | Trigger button label (default `Upload`). |
 | `accept` | `string?` | `accept` attribute forwarded to the file input (MIME/extension filter). Without it, the kinds of file the admin accepts. |
@@ -1387,6 +1373,8 @@ It wraps the module's own `useUpload` / `useUploadToDefault` hooks and reports t
 | `onUploaded` | `(result: DocumentUploadResult) => void \| Promise<void>` | Called after each file, and waited for, with `{ path, providerId, size, mimeType, documentId, staged, keptEarlier }`. `keptEarlier` (v1.32.2+): a file of that name was already there and stayed, and this one is beside it, at `path`. Always so since v1.35.1, whatever the storage. |
 
 `DocumentUploadProps` and `DocumentUploadResult` are exported from the same barrel.
+
+**In the Background tasks list (v1.41.2+).** Once sending takes longer than two seconds, the button puts one line in the header's [Background tasks](/starter-template/background-tasks/) list, with **Stop**. The files go on when the person opens another page, so `onUploaded` can be called after your own component is gone. The hooks put nothing there: with `useUploadToDefault` and the others, show a line of your own with `startTabTask`, and pass a `signal` to stop.
 
 <Aside type="caution" title="Declare the dependency — this is a compile-time coupling">
 Unlike the backend service (resolved at **runtime** via `serviceRegistry`, so absence degrades gracefully), the component is a direct `@/features/document-management` import resolved at **build time**. A consuming module must therefore declare a version-pinned dependency in its `module.ts`, and the build cannot succeed if Document Management is absent — it is a **hard** frontend coupling:
@@ -1550,7 +1538,7 @@ Every error body is `{ error, code }`, and `error` is written to be shown to the
 Store `{ documentId, fileName }` with your own record, for example on a chat message. On the backend, resolve and read it through the service. Both calls are scoped to the user, so another user's id reads as not found:
 
 ```typescript
-const dm = optionalService<DocumentManagementServiceInterface>('document-management');
+const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 if (dm) {
   const doc = await dm.getDocument(documentId, userId); // null when missing or not this user's
   if (doc) {
@@ -1703,7 +1691,7 @@ On the backend the same list is `listUploadFolders(userId, path?, { offset?, lim
 Document Management makes Word (.docx) documents from Structure nodes: from an admin's Word template, or as an automatic summary. People use it from the node's **Documents** tab (see [Usage](/document-management/usage/#making-word-documents-from-nodes)); another module can call it too.
 
 ```typescript
-const dm = optionalService<DocumentManagementServiceInterface>('document-management');
+const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 if (dm?.generateDocument) {
   const templates = await dm.listGenerationTemplatesFor('job'); // [] when none
   const made = await dm.generateDocument(userId, {
@@ -1743,7 +1731,7 @@ How it works:
 When your module makes something from a file the person chose (a summary, a letter, a table), offer to save it in the folder that file is in: on their computer, their own storage, or their folder on the app's.
 
 ```typescript
-const dm = optionalService<DocumentManagementServiceInterface>('document-management');
+const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 if (typeof dm?.saveBeside === 'function') {
   const place = await dm.canSaveBeside(documentId, userId);
   // { storage: 'Work files (Studio PC)', folder: 'Autumn launch', canSave: true, message: null, … }
@@ -1771,7 +1759,7 @@ if (typeof dm?.saveBeside === 'function') {
 A long PDF is more than an AI call should take whole. Another module can ask for it in parts by page, find out once what each part covers, and from then on send only the part a question needs. Document Management does the splitting and keeps track of which part holds which pages of the original; working out what each part covers is the consumer's (ai-chat calls that its map).
 
 ```typescript
-const dm = optionalService<DocumentManagementServiceInterface>('document-management');
+const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
 if (typeof dm?.splitDocument === 'function') {
   const split = await dm.splitDocument(documentId, userId, {
     maxPages: 40,           // what one call can carry
@@ -1823,7 +1811,7 @@ For another module:
 - **Read a document's history and check it** (for example a Tasks timeline that shows the same written times and integrity status):
 
   ```typescript
-  const dm = optionalService<DocumentManagementServiceInterface>('document-management');
+  const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
   const history = await dm?.getDocumentHistory?.(documentId, userId); // versions, oldest first
   const check = await dm?.checkDocumentIntegrity?.(documentId, userId, { file: false });
   // check.ok, check.breaks: [{ seq, reason: 'gap' | 'link' | 'hash' | 'seal' | 'live' | 'timestamp' | 'file' }]
@@ -1846,7 +1834,7 @@ For another module:
 - **Deleting permanently, and what has to be kept.** `purgeDocuments(userId, ids?)` deletes documents in the trash for good, and is the only way to. It is on the registered service, not in `DocumentManagementServiceInterface`. Since v1.40.0 it leaves out what an admin says has to be kept for longer, and never fails because of that:
 
   ```typescript
-  const dm = serviceRegistry.getOptional('document-management');
+  const dm = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
   const done = await dm?.purgeDocuments(userId, ids);
   // { purged: 3, skipped: 2, waiting: 0, filesKept: 0, kept: 2 }
   // kept: only there when some had to stay. keptUntil (ISO): only when it is exactly one.
@@ -2079,8 +2067,8 @@ function UploadStatus() {
 - File downloads and the bulk zip use `responseType: 'blob'`, so their error body arrives as a `Blob`. The module's download calls parse a JSON error body back onto the error first, so the helper still shows the server's reason. Those two calls also opt out of the shared API client's 30-second request timeout, because large bodies can take longer.
 - Stable `code` values worth handling: `endpoint_not_allowed` (400), `conflict` (409), `forbidden` (403, including the linked-device refusal on the app storage), `read_only` (403), `share_not_allowed` (403, v1.39.0+: an admin chooses who may make share links, and this person isn't one of them), `name_not_allowed` (400, v1.37.4+: no file on the linked computer can have that name; v1.37.5+: also a name a Samba or Windows share refuses), `name_too_long` (400, v1.37.5+), `policy_disabled`, `engine_disabled` and `limit_reached` (403, v1.37.4+: why somebody can't add a storage connection; it was `forbidden` before, and the words are the same), `not_found` (404), `storage_not_found` (404, v1.37.0+: the storage itself isn't one of the person's, which a missing file or folder is told from), `too_large` (413), `provider_unavailable` (503) and `keep_time_unreadable` (503, v1.40.0+: how long documents have to be kept can't be read, so nothing was deleted; the starter's own code).
 
-<Aside type="caution" title="Host requirement: starter v2.22.10 or later">
-The module asks for starter v2.22.10 or later (`requires` in its `module.ts`; v2.21.0 before v1.40.0), and `init` and `update` refuse an older app before they change anything. What this section uses is older than that. The generated frontend imports `getApiErrorMessage` from `@/lib/api`, which the starter exports from v2.13.0. Since v1.18.3 the admin page registration also passes `preload`, which the starter's admin pages registry accepts from v2.13.1. On an older starter, `tsc` or `vite build` fails with "has no exported member getApiErrorMessage". The generated backend routes also import `attachRole` from the starter's auth middleware (`middleware/auth.middleware.js`), which current starters provide.
+<Aside type="caution" title="Host requirement: starter v2.23.2 or later">
+The module asks for starter v2.23.2 or later (`requires` in its `module.ts`; v2.22.10 before v1.41.2, and v2.21.0 before v1.40.0), and `init` and `update` refuse an older app before they change anything. What this section uses is older than that. The generated frontend imports `getApiErrorMessage` from `@/lib/api`, which the starter exports from v2.13.0. Since v1.18.3 the admin page registration also passes `preload`, which the starter's admin pages registry accepts from v2.13.1. On an older starter, `tsc` or `vite build` fails with "has no exported member getApiErrorMessage". The generated backend routes also import `attachRole` from the starter's auth middleware (`middleware/auth.middleware.js`), which current starters provide.
 </Aside>
 
 ---
@@ -2094,7 +2082,7 @@ A common pattern for processing modules such as `cognitive-pipeline` or `ai-chat
 
 ```typescript
 // backend/src/features/cognitive-pipeline/cognitive-pipeline.service.ts
-import { optionalService } from './optional-service.js'; // the small function above, in a file of its own
+import { serviceRegistry } from '../../config/service.registry.js';
 
 export const cognitivePipelineService = {
   async ingestProviderFile(
@@ -2103,7 +2091,7 @@ export const cognitivePipelineService = {
     remotePath: string,
     fileName: string,
   ) {
-    const docs = optionalService<DocumentManagementServiceInterface>('document-management');
+    const docs = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
     if (!docs?.isAvailable()) {
       throw new Error('Document Management is required to ingest provider files');
     }
@@ -2142,11 +2130,11 @@ export const cognitivePipelineService = {
 
 ```typescript
 // backend/src/features/ai-chat/ai-chat.tools.ts
-import { optionalService } from './optional-service.js'; // the small function above, in a file of its own
+import { serviceRegistry } from '../../config/service.registry.js';
 
 // An AI tool that lets the assistant read a node's documents
 export async function readNodeDocuments(nodeId: string, userId: string) {
-  const docs = optionalService<DocumentManagementServiceInterface>('document-management');
+  const docs = serviceRegistry.getOptional<DocumentManagementServiceInterface>('document-management');
   if (!docs?.isAvailable()) return { available: false, documents: [] };
 
   const refs = await docs.getDocumentsForNode(nodeId, userId);
@@ -2429,8 +2417,8 @@ The `doc_recent_access` row is written before the file is opened, so a pull that
 
 Use this when building a module that integrates with Document Management:
 
-- [ ] **Dependency declared** — `requiredModules: ['document-management']` for a hard dependency, or `has()` and `getDynamic()` with an `isAvailable()` check for a soft one.
-- [ ] **Service access via the registry** — `serviceRegistry.get('document-management')`, or `has()` and `getDynamic()` when it may be missing, never a direct feature-folder import.
+- [ ] **Dependency declared** — `requiredModules: ['document-management']` for a hard dependency, or `getOptional()` with an `isAvailable()` check for a soft one.
+- [ ] **Service access via the registry** — `serviceRegistry.get('document-management')`, or `serviceRegistry.getOptional<…>('document-management')` when it may be missing, never a direct feature-folder import.
 - [ ] **Public interface only where possible** — prefer the `DocumentManagementServiceInterface` methods; treat anything beyond them (e.g. `createDocument`) as tighter coupling.
 - [ ] **Event subscriptions** — `addActionAsync` on the `documents.*` hooks you care about, with priority 30+ (the module's own subscriptions run at 20).
 - [ ] **Provenance** — pass `computeHash: true` when creating references if you may need to show later that a file hasn't changed, and persist the returned `contentHash`.
